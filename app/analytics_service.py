@@ -124,31 +124,39 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
     )
     on_time_rate = round((prod_stats["on_time"] / prod_stats["delivered"]) * 100, 1) if prod_stats and prod_stats["delivered"] else 100.0
 
+    att_filter = "WHERE work_date >= %s" if since_date else ""
+    att_params: tuple = (since_date,) if since_date else ()
     att_stats = query_one(
-        """
+        f"""
         SELECT
             COUNT(*) AS total_days,
             COUNT(*) FILTER (WHERE status IN ('present', 'late', 'half_day')) AS attended_days,
             COUNT(*) FILTER (WHERE status = 'present') AS on_time_days,
             COALESCE(SUM(ot_minutes), 0) / 60.0 AS total_ot
         FROM attendance_days
-        """
+        {att_filter}
+        """,
+        att_params,
     )
     att_rate = round((att_stats["attended_days"] / att_stats["total_days"]) * 100, 1) if att_stats and att_stats["total_days"] else 100.0
     punctuality_rate = round((att_stats["on_time_days"] / att_stats["attended_days"]) * 100, 1) if att_stats and att_stats["attended_days"] else 100.0
 
-    # 1. Client Profitability Matrix + Burn Rate
+    # 1. Client Profitability Matrix + Burn Rate (respects date_range across sub-tables)
+    d3_filter = "AND d3.created_at >= %s" if since_dt else ""
+    d4_filter = "AND d4.created_at >= %s" if since_dt else ""
+    profit_params = inv_params + pi_params + deliv_params + deliv_params
     profit_rows = query_all(
-        """
+        f"""
         SELECT c.id, c.company_name, c.billing_currency,
-               COALESCE((SELECT SUM(i.total_bdt_invoice_date) FROM invoices i WHERE i.client_id = c.id AND i.status <> 'voided'), 0) AS rev_bdt,
-               COALESCE((SELECT SUM(pi.amount_bdt) FROM pay_items pi JOIN projects p2 ON p2.id = pi.project_id WHERE p2.client_id = c.id AND pi.status <> 'voided'), 0) AS cost_bdt,
+               COALESCE((SELECT SUM(i.total_bdt_invoice_date) FROM invoices i WHERE i.client_id = c.id AND i.status <> 'voided' {inv_date_filter}), 0) AS rev_bdt,
+               COALESCE((SELECT SUM(pi.amount_bdt) FROM pay_items pi JOIN projects p2 ON p2.id = pi.project_id WHERE p2.client_id = c.id AND pi.status <> 'voided' {pi_date_filter}), 0) AS cost_bdt,
                COALESCE((SELECT SUM(p3.sold_hours) FROM projects p3 WHERE p3.client_id = c.id AND p3.status = 'active'), 0) AS sold_hours,
-               COALESCE((SELECT SUM(GREATEST(d3.logged_hours, d3.estimated_hours * CASE WHEN d3.stage='final_delivery' THEN 1.0 ELSE 0.5 END)) FROM deliverables d3 WHERE d3.client_id = c.id), 0) AS consumed_hours,
-               COALESCE((SELECT COUNT(*) FROM deliverables d4 WHERE d4.client_id = c.id), 0) AS deliv_count
+               COALESCE((SELECT SUM(GREATEST(d3.logged_hours, d3.estimated_hours * CASE WHEN d3.stage='final_delivery' THEN 1.0 ELSE 0.5 END)) FROM deliverables d3 WHERE d3.client_id = c.id {d3_filter}), 0) AS consumed_hours,
+               COALESCE((SELECT COUNT(*) FROM deliverables d4 WHERE d4.client_id = c.id {d4_filter}), 0) AS deliv_count
         FROM clients c
         ORDER BY rev_bdt DESC
-        """
+        """,
+        profit_params,
     )
     client_profitability = []
     for r in profit_rows:
@@ -241,14 +249,17 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
             "bookings": _conv(max(e_bdt, mrr_bdt), curr, usd_rate),
             "kind": "actual",
         })
+    hist_earned = sum(float(r["earned_bdt"] or 0) for r in rev_cash_months[-6:])
+    hist_cash = sum(cash_months.get(r["ym"], 0.0) for r in rev_cash_months[-6:])
+    collection_ratio = min(1.0, max(0.0, hist_cash / hist_earned)) if hist_earned > 0 else 1.0
     now_dt = datetime.now(timezone.utc)
     for m_off in (1, 2, 3):
         f_dt = now_dt + timedelta(days=30 * m_off)
         bookings_vs_earned.append({
             "period": f_dt.strftime("%Y-%m (Proj)"),
             "earned": _conv(mrr_bdt, curr, usd_rate),
-            "cash_collected": _conv(mrr_bdt * 0.92, curr, usd_rate),
-            "bookings": _conv(mrr_bdt + (booked_bdt * 0.25), curr, usd_rate),
+            "cash_collected": _conv(mrr_bdt * collection_ratio, curr, usd_rate),
+            "bookings": _conv(mrr_bdt, curr, usd_rate),
             "kind": "forecast",
         })
 

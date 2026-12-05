@@ -505,13 +505,53 @@ def process_queued_integration_events(limit: int = 25) -> dict[str, int]:
 class GoogleDriveAdapter:
     @staticmethod
     def ensure_client_folder(client_name: str, project_title: str) -> dict[str, Any]:
-        active, _sec, cfg = _provider_active("google_drive", "INTEGRATION_GDRIVE_ENABLED")
+        active, sec, cfg = _provider_active("google_drive", "INTEGRATION_GDRIVE_ENABLED")
         if not active:
             return {"enabled": False, "simulated": False, "folder_url": "", "message": "Google Drive integration disabled; paste folder link manually."}
         slug = re.sub(r"[^a-zA-Z0-9]+", "-", f"{client_name}-{project_title}").strip("-").lower()
         subfolders = cfg.get("template_folders") or ["01_Raw_Footage", "02_Project_Files", "03_Exports", "04_Thumbnails"]
         if isinstance(subfolders, str):
             subfolders = [s.strip() for s in subfolders.split(",") if s.strip()]
+        conn = get_connection_raw("google_drive")
+        sandbox = bool(conn["sandbox_mode"]) if conn else True
+        token = (sec.get("access_token") or "").strip()
+
+        if not sandbox and token:
+            meta_payload: dict[str, Any] = {
+                "name": f"{client_name} - {project_title}",
+                "mimeType": "application/vnd.google-apps.folder",
+            }
+            if cfg.get("root_folder_id"):
+                meta_payload["parents"] = [str(cfg["root_folder_id"]).strip()]
+            status_code, raw = safe_http_request(
+                "https://www.googleapis.com/drive/v3/files?fields=id,webViewLink",
+                method="POST",
+                data=json.dumps(meta_payload).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                timeout=12,
+            )
+            if status_code >= 400:
+                err_txt = raw.decode("utf-8", "replace")[:240]
+                record_integration_event("google_drive", "provision_folder", {"client": client_name, "project": project_title}, status="failed", error_message=f"HTTP {status_code}: {err_txt}")
+                return {"enabled": True, "simulated": False, "status": "failed", "folder_url": "", "message": f"Google Drive API error HTTP {status_code}"}
+            parsed = json.loads(raw.decode("utf-8"))
+            folder_id = parsed.get("id") or ""
+            folder_url = parsed.get("webViewLink") or (f"https://drive.google.com/drive/folders/{folder_id}" if folder_id else "")
+            record_integration_event(
+                "google_drive",
+                "provision_folder",
+                {"client": client_name, "project": project_title, "folder_id": folder_id, "folder_url": folder_url, "simulated": False},
+                status="sent",
+            )
+            return {
+                "enabled": True,
+                "simulated": False,
+                "status": "sent",
+                "folder_url": folder_url,
+                "subfolders": subfolders,
+                "message": "Google Drive folder created via Drive v3 API.",
+            }
+
         folder_url = f"https://drive.google.com/drive/folders/sz-{slug[:24]}"
         record_integration_event(
             "google_drive",
@@ -525,7 +565,7 @@ class GoogleDriveAdapter:
             "status": "simulated",
             "folder_url": folder_url,
             "subfolders": subfolders,
-            "message": "Simulated Drive folder template generated (live Drive folder creation requires OAuth Drive API worker).",
+            "message": "Simulated Drive folder template generated (disable sandbox_mode with OAuth access_token for live Drive API).",
         }
 
 
@@ -533,23 +573,56 @@ class HubSpotAdapter:
     @staticmethod
     def sync_leads(dry_run: bool = True) -> dict[str, Any]:
         active, sec, cfg = _provider_active("hubspot")
-        if not active or not (sec.get("private_app_token") or sec.get("access_token")):
+        token = (sec.get("private_app_token") or sec.get("access_token") or "").strip()
+        if not active or not token:
             record_integration_event("hubspot", "lead_sync", {"dry_run": dry_run}, status="disabled")
             return {"ok": False, "status": "disabled", "synced": 0, "message": "HubSpot adapter disabled or missing token."}
 
         leads = query_all("SELECT id, lead_name, brand_name, contact_email, estimated_budget, stage FROM leads ORDER BY id DESC LIMIT 20")
+        conn = get_connection_raw("hubspot")
+        sandbox = bool(conn["sandbox_mode"]) if conn else True
+
+        if not dry_run and not sandbox:
+            inputs = [
+                {
+                    "idProperty": "email",
+                    "id": (l["contact_email"] or f"lead-{l['id']}@storyzenic.local").strip().lower(),
+                    "properties": {
+                        "email": (l["contact_email"] or f"lead-{l['id']}@storyzenic.local").strip().lower(),
+                        "firstname": (l["lead_name"] or "").strip(),
+                        "company": (l["brand_name"] or "").strip(),
+                    },
+                }
+                for l in leads
+                if l.get("contact_email")
+            ]
+            if inputs:
+                status_code, raw = safe_http_request(
+                    "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+                    method="POST",
+                    data=json.dumps({"inputs": inputs}).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    timeout=15,
+                )
+                if status_code >= 400:
+                    err_txt = raw.decode("utf-8", "replace")[:240]
+                    record_integration_event("hubspot", "lead_sync", {"lead_count": len(inputs)}, status="failed", error_message=f"HTTP {status_code}: {err_txt}")
+                    return {"ok": False, "simulated": False, "status": "failed", "synced": 0, "message": f"HubSpot API error HTTP {status_code}"}
+            record_integration_event("hubspot", "lead_sync", {"lead_count": len(inputs), "portal_id": cfg.get("portal_id", ""), "simulated": False}, status="sent")
+            return {"ok": True, "simulated": False, "status": "sent", "synced": len(inputs), "message": f"Synced {len(inputs)} CRM leads to HubSpot API."}
+
         record_integration_event(
             "hubspot",
             "lead_sync",
             {"dry_run": dry_run, "lead_count": len(leads), "portal_id": cfg.get("portal_id", ""), "simulated": True},
-            status="simulated" if dry_run else "queued",
+            status="simulated",
         )
         return {
             "ok": True,
             "simulated": True,
-            "status": "simulated" if dry_run else "queued",
+            "status": "simulated",
             "synced": len(leads),
-            "message": f"Prepared {len(leads)} CRM leads for HubSpot ({'dry-run/simulated' if dry_run else 'queued'}).",
+            "message": f"Prepared {len(leads)} CRM leads for HubSpot (dry-run/simulated).",
         }
 
 

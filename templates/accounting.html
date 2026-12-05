@@ -38,6 +38,7 @@
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <a class="br-btn" href="/bi">Open Deep Financial BI</a>
       <a class="br-btn" href="/vendors">Vendors &amp; Accounts Payable →</a>
+      <button class="br-btn" type="button" onclick="closeFiscalPeriod()">Lock Fiscal Period</button>
     </div>
   </div>
 </div>
@@ -45,7 +46,7 @@
 <div class="sz-panel" id="tab-invoices">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Invoice #</th><th>Client</th><th>Milestone</th><th class="sz-num">FX Amount</th><th class="sz-num">Rate</th><th class="sz-num">BDT Value</th><th>Status</th><th>Actions</th></tr></thead>
+      <thead><tr><th scope="col">Invoice #</th><th scope="col">Client</th><th scope="col">Milestone</th><th scope="col" class="sz-num">FX Amount</th><th scope="col" class="sz-num">Rate</th><th scope="col" class="sz-num">BDT Value</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
       <tbody>
         {% for inv in invoices %}
         <tr>
@@ -63,6 +64,7 @@
               <button class="br-btn" style="padding:4px 8px;font-size:11px;" data-sz-chatter="1" data-entity="invoice" data-id="{{ inv.id }}" data-label="{{ inv.invoice_number }}">Chatter</button>
               {% if inv.status in ['draft', 'sent', 'partial'] %}
               <button class="br-btn br-btn-primary" data-action="open-settle" data-id="{{ inv.id }}" data-inv-number="{{ inv.invoice_number }}" data-currency="{{ inv.currency }}" data-remaining="{{ inv.total_amount - inv.paid_fx - (inv.credited_fx or 0) }}" data-fx="{{ inv.fx_rate_to_bdt }}">Settle</button>
+              <button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" onclick="issueCreditNote({{ inv.id }}, '{{ inv.currency }}')">Credit Note</button>
               <button class="br-btn br-btn-danger" onclick="requestVoid({{ inv.id }})">Void</button>
               {% elif inv.status == 'voided' %}
               <span style="font-size:11px;color:var(--br-out);">{{ inv.void_reason }}</span>
@@ -83,7 +85,7 @@
 <div class="sz-panel" id="tab-payments">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Date</th><th>Invoice</th><th>Client</th><th>Channel</th><th class="sz-num">Received FX</th><th class="sz-num">Actual BDT</th><th class="sz-num">Fee BDT</th><th class="sz-num">FX Gain/Loss</th></tr></thead>
+      <thead><tr><th scope="col">Date</th><th scope="col">Invoice</th><th scope="col">Client</th><th scope="col">Channel</th><th scope="col" class="sz-num">Received FX</th><th scope="col" class="sz-num">Actual BDT</th><th scope="col" class="sz-num">Fee BDT</th><th scope="col" class="sz-num">FX Gain/Loss</th><th scope="col">Reconcile</th></tr></thead>
       <tbody>
         {% for p in payments %}
         <tr>
@@ -96,6 +98,13 @@
           <td class="sz-num">{{ p.gateway_fee_bdt }}</td>
           <td class="sz-num">
             <span class="br-badge {% if p.fx_gain_loss_bdt >= 0 %}ok{% else %}bad{% endif %}">{{ p.fx_gain_loss_bdt }} BDT</span>
+          </td>
+          <td>
+            {% if p.reconciled_at %}
+            <span class="br-badge ok">{{ p.statement_ref or 'Reconciled' }}</span>
+            {% else %}
+            <button class="br-btn" type="button" style="padding:3px 8px;font-size:11px;" onclick="reconcilePayment({{ p.id }})">Reconcile</button>
+            {% endif %}
           </td>
         </tr>
         {% else %}
@@ -350,6 +359,51 @@ function requestVoid(id) {
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
       window.szToast('Void request submitted for approval #' + res.j.approval_id, 'warn');
+    });
+}
+function issueCreditNote(invId, curr) {
+  var amt = prompt('Credit Note amount (' + curr + '):');
+  if (!amt) return;
+  var reason = prompt('Reason for credit note:', 'Scope adjustment');
+  if (!reason) return;
+  window.szFetch('/accounting/api/credit-notes', {
+    method: 'POST',
+    body: JSON.stringify({ invoice_id: invId, amount_fx: amt, reason: reason, refund_channel: 'ar_credit' })
+  }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Credit note failed', 'error');
+      window.szToast('Credit note issued');
+      location.reload();
+    });
+}
+function reconcilePayment(payId) {
+  var ref = prompt('Bank/Wise statement reference:');
+  if (!ref) return;
+  var prc = prompt('Export PRC / C-Form reference (optional):', '') || '';
+  window.szFetch('/accounting/api/payments/' + payId + '/reconcile', {
+    method: 'POST',
+    body: JSON.stringify({ statement_ref: ref, prc_reference: prc })
+  }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Reconcile failed', 'error');
+      window.szToast('Payment reconciled');
+      location.reload();
+    });
+}
+function closeFiscalPeriod() {
+  var pk = prompt('Period key to lock (YYYY-MM):', new Date().toISOString().slice(0, 7));
+  if (!pk) return;
+  var parts = pk.split('-');
+  if (parts.length !== 2) return window.szToast('Use YYYY-MM format', 'error');
+  var y = Number(parts[0]), m = Number(parts[1]);
+  var endDay = new Date(y, m, 0).getDate();
+  window.szFetch('/accounting/api/periods', {
+    method: 'POST',
+    body: JSON.stringify({ period_key: pk, fiscal_year: 'FY' + y, start_date: pk + '-01', end_date: pk + '-' + String(endDay).padStart(2, '0'), status: 'closed' })
+  }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed to lock period', 'error');
+      window.szToast('Period ' + pk + ' locked');
     });
 }
 

@@ -37,6 +37,16 @@
       </div>
       {% endif %}
 
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle);display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <a class="br-btn" href="/change-password">Change Password</a>
+        {% if current_user.totp_enabled %}
+        <span class="br-badge ok">2FA Active</span>
+        <button class="br-btn br-btn-danger" type="button" onclick="disableMfa()">Disable 2FA</button>
+        {% else %}
+        <button class="br-btn br-btn-primary" type="button" onclick="setupMfa()">Enable 2FA (Authenticator)</button>
+        {% endif %}
+      </div>
+
       <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border-subtle);">
         <div style="font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--text-muted);margin-bottom:8px;">Optional AI Gateway Adapters (Disabled by Default)</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -72,7 +82,7 @@
 <div class="sz-panel" id="tab-approvals">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>ID</th><th>Entity</th><th>Action</th><th>Creator</th><th>Reason</th><th>Created</th><th>Decision</th></tr></thead>
+      <thead><tr><th scope="col">ID</th><th scope="col">Entity</th><th scope="col">Action</th><th scope="col">Creator</th><th scope="col">Reason</th><th scope="col">Created</th><th scope="col">Decision</th></tr></thead>
       <tbody>
         {% for a in approvals %}
         <tr id="appr-row-{{ a.id }}">
@@ -104,7 +114,7 @@
 <div class="sz-panel" id="tab-directory">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Code</th><th>Name</th><th>Designation</th><th>Dept</th><th>Type</th><th>Mode</th><th>Device ID</th><th class="sz-num">Capacity</th></tr></thead>
+      <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Designation</th><th scope="col">Dept</th><th scope="col">Type</th><th scope="col">Mode</th><th scope="col">Device ID</th><th scope="col" class="sz-num">Capacity</th>{% if current_user.designation_code == 'owner' %}<th scope="col">Action</th>{% endif %}</tr></thead>
       <tbody>
         {% for e in employees %}
         <tr>
@@ -116,6 +126,13 @@
           <td>{{ e.attendance_mode }}</td>
           <td>{{ e.device_user_id or '—' }}</td>
           <td class="sz-num">{{ e.weekly_capacity_hours }}h/wk</td>
+          {% if current_user.designation_code == 'owner' %}
+          <td>
+            {% if e.user_id and e.user_id != current_user.id %}
+            <button class="br-btn br-btn-danger" type="button" style="padding:3px 8px;font-size:11px;" onclick="deactivateUser({{ e.user_id }}, '{{ e.full_name | e }}')">Offboard</button>
+            {% endif %}
+          </td>
+          {% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -199,6 +216,45 @@ function saveSetting(key) {
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
       window.szToast('Saved setting: ' + key);
+    });
+}
+function setupMfa() {
+  window.szFetch('/api/auth/mfa/setup', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d.ok) return window.szToast(d.error || 'MFA setup failed', 'error');
+      var code = prompt('Add secret to Authenticator app:\n' + d.secret + '\n\nEnter 6-digit code to activate 2FA:');
+      if (!code) return;
+      return window.szFetch('/api/auth/mfa/enable', { method: 'POST', body: JSON.stringify({ code: code }) })
+        .then(function (r2) { return r2.json().then(function (j2) { return { ok: r2.ok, j: j2 }; }); })
+        .then(function (res2) {
+          if (!res2.ok) return window.szToast(res2.j.error || 'Invalid code', 'error');
+          window.szToast('2FA enabled!');
+          location.reload();
+        });
+    });
+}
+function disableMfa() {
+  var pw = prompt('Confirm current password:');
+  if (!pw) return;
+  var code = prompt('Enter current 6-digit authenticator code:');
+  if (!code) return;
+  window.szFetch('/api/auth/mfa/disable', { method: 'POST', body: JSON.stringify({ current_password: pw, code: code }) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast('2FA disabled');
+      location.reload();
+    });
+}
+function deactivateUser(uid, name) {
+  if (!confirm('Deactivate ' + name + ' and immediately revoke all active sessions & tokens?')) return;
+  window.szFetch('/admin/api/users/' + uid + '/deactivate', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast('User deactivated & tokens revoked');
+      location.reload();
     });
 }
 

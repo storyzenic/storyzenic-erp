@@ -38,6 +38,14 @@
 
 <div class="sz-grid-2">
   <div class="br-card">
+    <h3 style="margin:0 0 12px;font-size:15px;">Request Leave</h3>
+    <form id="leave-form" class="sz-form-grid" style="margin-bottom:18px;padding-bottom:16px;border-bottom:1px solid var(--border-subtle);">
+      <div class="sz-field"><label for="lv-date">Leave Date</label><input id="lv-date" class="br-input" type="date" name="leave_date" required></div>
+      <div class="sz-field"><label for="lv-type">Leave Type</label><select id="lv-type" class="br-input" name="leave_type"><option value="casual">Casual</option><option value="sick">Sick</option><option value="annual">Annual</option><option value="unpaid">Unpaid</option></select></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="lv-reason">Reason</label><input id="lv-reason" class="br-input" name="reason" placeholder="Personal / medical reason" required></div>
+      <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Submit Leave Request</button></div>
+    </form>
+
     <h3 style="margin:0 0 12px;font-size:15px;">Request Shift Swap</h3>
     <form id="swap-form" class="sz-form-grid">
       <div class="sz-field"><label>Requester</label><select class="br-input" name="requester_id">{% for e in employees %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}</select></div>
@@ -83,6 +91,21 @@
 
 {% block extra_scripts %}
 <script>
+document.getElementById('leave-form').onsubmit = function (e) {
+  e.preventDefault();
+  var f = this;
+  window.szFetch('/leave-calendar/api/leaves', {
+    method: 'POST',
+    body: JSON.stringify({
+      leave_date: f.leave_date.value,
+      leave_type: f.leave_type.value,
+      reason: f.reason.value
+    })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok) { window.szToast('Leave request submitted'); location.reload(); }
+    else window.szToast(d.error || 'Failed', 'error');
+  });
+};
 document.getElementById('swap-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;

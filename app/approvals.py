@@ -126,6 +126,8 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
     payload = approval["payload_json"] or {}
 
     if etype == "employee_bank" and eid:
+        from app.crypto_vault import encrypt_sensitive_field
+
         cur.execute(
             """
             UPDATE employees
@@ -135,16 +137,16 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
                 bank_routing_number = COALESCE(%s, bank_routing_number),
                 wallet_provider = COALESCE(%s, wallet_provider),
                 wallet_number = COALESCE(%s, wallet_number),
-                updated_at = (NOW() AT TIME ZONE 'UTC')
+                updated_at = NOW()
             WHERE id = %s
             """,
             (
                 payload.get("bank_name"),
                 payload.get("bank_account_name"),
-                payload.get("bank_account_number"),
-                payload.get("bank_routing_number"),
+                encrypt_sensitive_field(payload.get("bank_account_number")),
+                encrypt_sensitive_field(payload.get("bank_routing_number")),
                 payload.get("wallet_provider"),
-                payload.get("wallet_number"),
+                encrypt_sensitive_field(payload.get("wallet_number")),
                 eid,
             ),
         )

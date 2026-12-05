@@ -309,15 +309,28 @@ def admin_panel():
             """
         )
         approvals = list_pending_approvals()
-        if user["designation_code"] not in (ROLE_OWNER, "accounts"):
-            for e in employees:
-                if e.get("bank_account_number"):
-                    v = str(e["bank_account_number"])
+        from app.crypto_vault import decrypt_sensitive_field
+        for e in employees:
+            if e.get("bank_account_number"):
+                v = decrypt_sensitive_field(str(e["bank_account_number"]))
+                if user["designation_code"] not in (ROLE_OWNER, "accounts"):
                     e["bank_account_number"] = ("••••" + v[-4:]) if len(v) > 4 else "••••"
-                if e.get("wallet_number"):
-                    v = str(e["wallet_number"])
+                else:
+                    e["bank_account_number"] = v
+            if e.get("wallet_number"):
+                v = decrypt_sensitive_field(str(e["wallet_number"]))
+                if user["designation_code"] not in (ROLE_OWNER, "accounts"):
                     e["wallet_number"] = ("••••" + v[-4:]) if len(v) > 4 else "••••"
+                else:
+                    e["wallet_number"] = v
     my_emp = query_one("SELECT * FROM employees WHERE user_id = %s", (user["id"],))
+    if my_emp:
+        from app.crypto_vault import decrypt_sensitive_field
+        my_emp = dict(my_emp)
+        if my_emp.get("bank_account_number"):
+            my_emp["bank_account_number"] = decrypt_sensitive_field(str(my_emp["bank_account_number"]))
+        if my_emp.get("wallet_number"):
+            my_emp["wallet_number"] = decrypt_sensitive_field(str(my_emp["wallet_number"]))
     settings = query_all("SELECT * FROM system_settings ORDER BY key")
     return render_template(
         "admin.html",

@@ -34,6 +34,7 @@ services:
       ALLOW_MOCK_OAUTH: "false"
       SESSION_COOKIE_SECURE: "1"
       TRUST_PROXY: "1"
+      ENCRYPT_EMPLOYEE_BANK_PII: "1"
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     # Bound internal-only behind Caddy (no 0.0.0.0:5050 host port bypass)
     expose:

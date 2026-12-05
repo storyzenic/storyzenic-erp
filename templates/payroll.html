@@ -22,7 +22,7 @@
 <div class="sz-panel active" id="tab-items">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Person</th><th>Source</th><th>Project</th><th>Description</th><th class="sz-num">Amount (BDT)</th><th>Budget Guard</th><th>Status</th><th>Action</th></tr></thead>
+      <thead><tr><th scope="col">Person</th><th scope="col">Source</th><th scope="col">Project</th><th scope="col">Description</th><th scope="col" class="sz-num">Amount (BDT)</th><th scope="col">Budget Guard</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
       <tbody>
         {% for i in items %}
         <tr>
@@ -54,7 +54,7 @@
 <div class="sz-panel" id="tab-runs">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Month</th><th>Run Date</th><th class="sz-num">Total Disbursed (BDT)</th><th>Status</th><th>Finalized At</th><th>Action</th></tr></thead>
+      <thead><tr><th scope="col">Month</th><th scope="col">Run Date</th><th scope="col" class="sz-num">Total Disbursed (BDT)</th><th scope="col">Status</th><th scope="col">Finalized At</th><th scope="col">Action</th></tr></thead>
       <tbody>
         {% for r in runs %}
         <tr>

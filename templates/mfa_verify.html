@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ request.cookies.get('theme', 'dark') }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Two-Factor Verification — {{ app_name }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
+</head>
+<body style="padding-left:0;">
+  <main style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;">
+    <div class="br-card" style="width:min(420px,100%);padding:28px;">
+      <h1 style="margin:0 0 8px;font-size:20px;">Two-Factor Authentication</h1>
+      <p style="font-size:13px;color:var(--text-secondary);margin:0 0 18px;">
+        Enter the 6-digit code from your authenticator app to complete sign-in.
+      </p>
+      {% if error %}
+      <div class="br-badge bad" style="display:block;padding:8px 10px;margin-bottom:14px;">{{ error }}</div>
+      {% endif %}
+      <form method="POST" action="/mfa-verify" style="display:flex;flex-direction:column;gap:12px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="sz-field">
+          <label for="mfa-code">6-Digit Authenticator Code</label>
+          <input id="mfa-code" class="br-input" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
+        </div>
+        <button class="br-btn br-btn-primary" type="submit">Verify &amp; Sign In</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

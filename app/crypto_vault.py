@@ -100,6 +100,33 @@ def mask_secret(value: str) -> str:
     return "••••••••" + v[-4:]
 
 
+def encrypt_sensitive_field(value: str | None) -> str | None:
+    """Encrypt a single PII string with enc:v1: prefix when ENCRYPT_EMPLOYEE_BANK_PII=1."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw or raw.startswith("enc:v1:"):
+        return raw
+    if os.environ.get("ENCRYPT_EMPLOYEE_BANK_PII", "0").strip().lower() not in ("1", "true", "yes"):
+        return raw
+    tok = _derive_fernet().encrypt(raw.encode("utf-8")).decode("utf-8")
+    return f"enc:v1:{tok}"
+
+
+def decrypt_sensitive_field(value: str | None) -> str:
+    """Transparently decrypt an enc:v1:-prefixed PII string (or return plaintext unchanged)."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith("enc:v1:"):
+        return raw
+    try:
+        return _derive_fernet().decrypt(raw[7:].encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError) as exc:
+        _logger.warning("PII field decryption failed (%s)", exc.__class__.__name__)
+        return ""
+
+
 def summarize_masked_credentials(secrets_dict: dict[str, str]) -> str:
     if not secrets_dict:
         return ""

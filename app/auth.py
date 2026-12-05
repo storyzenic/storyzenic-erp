@@ -130,16 +130,23 @@ def login():
                 (user["id"],),
             )
         session.clear()
-        session["user_id"] = user["id"]
-        session["session_version"] = int(user.get("session_version") or 1)
         session["csrf_token"] = secrets.token_urlsafe(32)
         session.permanent = True
+        default_url = "/portal" if user["designation_code"] == "client" else "/"
+        next_dest = _safe_next_url(request.args.get("next"), default_url)
+
+        if user.get("totp_enabled") and user.get("totp_secret_encrypted"):
+            session["mfa_pending_user_id"] = user["id"]
+            session["mfa_pending_next"] = next_dest
+            return redirect(url_for("auth.mfa_verify_page"))
+
+        session["user_id"] = user["id"]
+        session["session_version"] = int(user.get("session_version") or 1)
 
         log_audit("login_success", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
         if user.get("force_pw_change"):
             return redirect(url_for("auth.change_password_page"))
-        default_url = "/portal" if user["designation_code"] == "client" else "/"
-        return redirect(_safe_next_url(request.args.get("next"), default_url))
+        return redirect(next_dest)
 
     return render_template("login.html", error=error)
 
@@ -314,3 +321,107 @@ def change_password_page():
         dest = "/portal" if user.get("designation_code") == "client" else "/"
         return redirect(dest)
     return render_template("change_password.html", error=None)
+
+
+@auth_bp.route("/mfa-verify", methods=["GET", "POST"])
+def mfa_verify_page():
+    pending_uid = session.get("mfa_pending_user_id")
+    if not pending_uid:
+        return redirect(url_for("auth.login"))
+    if request.method == "POST":
+        from app.crypto_vault import decrypt_credentials
+        from app.mfa import verify_totp
+
+        code = (request.form.get("code") or "").strip()
+        user = query_one(
+            """
+            SELECT u.*, d.code AS designation_code
+            FROM users u
+            JOIN designations d ON d.id = u.designation_id
+            WHERE u.id = %s AND u.status = 'active'
+            """,
+            (pending_uid,),
+        )
+        if not user or not user.get("totp_enabled"):
+            session.clear()
+            return redirect(url_for("auth.login"))
+        sec = decrypt_credentials(user.get("totp_secret_encrypted") or "").get("secret", "")
+        if not verify_totp(sec, code):
+            log_audit("mfa_verify_failed", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
+            return render_template("mfa_verify.html", error="Invalid or expired 6-digit code."), 401
+        next_dest = session.pop("mfa_pending_next", "/")
+        session.pop("mfa_pending_user_id", None)
+        session["user_id"] = user["id"]
+        session["session_version"] = int(user.get("session_version") or 1)
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        log_audit("login_success_mfa", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
+        if user.get("force_pw_change"):
+            return redirect(url_for("auth.change_password_page"))
+        return redirect(_safe_next_url(next_dest, "/"))
+    return render_template("mfa_verify.html", error=None)
+
+
+@auth_bp.route("/api/auth/mfa/setup", methods=["POST"])
+@require_login
+def api_mfa_setup():
+    from app.crypto_vault import encrypt_credentials
+    from app.mfa import generate_totp_secret, provisioning_uri
+
+    user = g.current_user
+    secret = generate_totp_secret()
+    enc = encrypt_credentials({"secret": secret})
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "UPDATE users SET totp_secret_encrypted = %s, totp_enabled = FALSE WHERE id = %s",
+            (enc, user["id"]),
+        )
+    log_audit("mfa_setup_initiated", "user", user["id"])
+    return jsonify({
+        "ok": True,
+        "secret": secret,
+        "otpauth_uri": provisioning_uri(user["email"], secret),
+    })
+
+
+@auth_bp.route("/api/auth/mfa/enable", methods=["POST"])
+@require_login
+def api_mfa_enable():
+    from app.crypto_vault import decrypt_credentials
+    from app.mfa import verify_totp
+
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    code = (data.get("code") or "").strip()
+    row = query_one("SELECT totp_secret_encrypted FROM users WHERE id = %s", (user["id"],))
+    sec = decrypt_credentials((row or {}).get("totp_secret_encrypted") or "").get("secret", "")
+    if not sec:
+        return jsonify({"error": "Run MFA setup first."}), 400
+    if not verify_totp(sec, code):
+        return jsonify({"error": "Invalid 6-digit authenticator code."}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE users SET totp_enabled = TRUE WHERE id = %s", (user["id"],))
+    log_audit("mfa_enabled", "user", user["id"])
+    return jsonify({"ok": True, "totp_enabled": True})
+
+
+@auth_bp.route("/api/auth/mfa/disable", methods=["POST"])
+@require_login
+def api_mfa_disable():
+    from app.crypto_vault import decrypt_credentials
+    from app.mfa import verify_totp
+
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    pw = data.get("current_password") or ""
+    code = (data.get("code") or "").strip()
+    if not verify_password(user["password_hash"], pw):
+        return jsonify({"error": "Current password is incorrect."}), 401
+    row = query_one("SELECT totp_secret_encrypted, totp_enabled FROM users WHERE id = %s", (user["id"],))
+    if row and row["totp_enabled"]:
+        sec = decrypt_credentials(row.get("totp_secret_encrypted") or "").get("secret", "")
+        if not verify_totp(sec, code):
+            return jsonify({"error": "Valid 6-digit authenticator code required."}), 401
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE users SET totp_enabled = FALSE, totp_secret_encrypted = '' WHERE id = %s", (user["id"],))
+    log_audit("mfa_disabled", "user", user["id"])
+    return jsonify({"ok": True, "totp_enabled": False})

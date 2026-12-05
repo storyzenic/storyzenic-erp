@@ -140,7 +140,7 @@
         '<button class="br-iconbtn br-burger" type="button" id="br-burger" aria-label="Menu" title="Menu">' + svg('menu') + '</button>' +
         (back === 'none' ? '' : '<a href="' + esc(back) + '" class="br-iconbtn" aria-label="Back" title="Back">' + svg('back') + '</a>') +
         '<div style="min-width:0;">' +
-          '<div class="sz-crumb" id="sz-crumb"><a href="/" style="color:var(--text-muted);text-decoration:none;">StoryZenic</a><span class="sz-crumb-sep">/</span><strong class="br-title">' + esc(title) + '</strong></div>' +
+          '<div class="sz-crumb" id="sz-crumb"><a href="/" style="color:var(--text-muted);text-decoration:none;">StoryZenic</a><span class="sz-crumb-sep">/</span><h1 class="br-title" style="display:inline;margin:0;font-size:inherit;font-weight:700;">' + esc(title) + '</h1></div>' +
           '<div class="br-sub">' + esc(sub) + '</div>' +
         '</div>' +
       '</div>' +
