@@ -1,5 +1,7 @@
 # StoryZenic Digital ERP — Full QA / QC Report (Phases 1–6)
 
+> **Post-Audit Remediation Update (2026-12-05):** All P0, P1, P2, and P3 audit findings were remediated in migrations `016` through `020` and verified against PostgreSQL 16 (`98 passed, 0 failed, 0 skipped`, `pip-audit` 0 CVEs). Note that `GoogleDriveAdapter.ensure_client_folder()` and dry-run `HubSpotAdapter.sync_leads()` explicitly return `status: "simulated"` until live OAuth API dispatchers are configured; queued Email/Slack/Discord/Telegram events are dispatched with exponential backoff and `dead_letter` handling by `worker.py`.
+
 **Date:** 2026-12-04  
 **Environment:** Windows + WSL2 Docker Compose (`postgres:16-alpine`, Flask 3.1 / Gunicorn 23, Background `worker.py`)  
 **Live ERP URL:** `http://localhost:5050` (`http://127.0.0.1:5050/healthz` → `{"db":true,"status":"ok"}`)  

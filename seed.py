@@ -137,11 +137,7 @@ def run_seed(database_url: str | None = None) -> None:
                             module_group = EXCLUDED.module_group,
                             route_path = EXCLUDED.route_path,
                             icon_key = EXCLUDED.icon_key,
-                            sort_order = EXCLUDED.sort_order,
-                            can_view = EXCLUDED.can_view,
-                            can_create = EXCLUDED.can_create,
-                            can_edit = EXCLUDED.can_edit,
-                            can_approve = EXCLUDED.can_approve
+                            sort_order = EXCLUDED.sort_order
                         """,
                         (m_key, m_title, m_group, m_route, m_icon, m_sort, desig_ids[role_code], v, c, e, a),
                     )

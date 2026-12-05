@@ -22,16 +22,8 @@ To keep `http://localhost:5050` continuously accessible without WSL2 auto-suspen
 .\scripts\keep_erp_live.ps1
 ```
 
-## Seeded Demo Credentials
-| Role | Email | Password |
-|---|---|---|
-| Owner / Admin | `owner@storyzenic.com` | `StoryZenic!2026` |
-| Accounts | `accounts@storyzenic.com` | `Accounts!2026` |
-| Project Manager | `pm@storyzenic.com` | `PM!2026` |
-| Editor 1 | `editor@storyzenic.com` | `Editor!2026` |
-| Editor 2 | `editor2@storyzenic.com` | `Editor!2026` |
-| Business Development | `bd@storyzenic.com` | `BD!2026` |
-| Client Portal | `client@creatorhub.example` | `Client!2026` |
+## Local Development Seed Accounts
+`seed.py` creates local demo users (`owner@storyzenic.com`, `accounts@storyzenic.com`, `pm@storyzenic.com`, `editor@storyzenic.com`, `editor2@storyzenic.com`, `bd@storyzenic.com`, `client@creatorhub.example`) for local development and pytest only. Never run `seed.py` in production; provision real staff accounts with unique passwords (`>= 10` characters) and rotate secrets via `.env`.
 
 ## Running Tests
 ```bash
