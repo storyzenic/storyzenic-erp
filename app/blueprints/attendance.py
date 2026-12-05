@@ -67,7 +67,7 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
     local_start = datetime.combine(work_date, st_time, tzinfo=shift_tz)
     local_end = datetime.combine(work_date + timedelta(days=1 if crosses else 0), en_time, tzinfo=shift_tz)
     window_start_utc = (local_start - timedelta(hours=4)).astimezone(UTC_TZ)
-    window_end_utc = (local_end + timedelta(hours=4)).astimezone(UTC_TZ)
+    window_end_utc = (local_end + timedelta(hours=6)).astimezone(UTC_TZ)
 
     punches = []
     if emp and emp["device_user_id"]:
@@ -117,7 +117,9 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
         ot_min = max(0, worked_min - ot_thresh_min)
 
         half_day_min = int(float(shift["half_day_hours"] if shift else get_setting("attendance", "half_day_hours", 4.5)) * 60)
-        if worked_min > 0 and len(deduped) > 1 and worked_min < half_day_min:
+        if len(deduped) == 1 and work_date < today_dhaka():
+            status = "missing_out"
+        elif worked_min > 0 and len(deduped) > 1 and worked_min < half_day_min:
             status = "half_day"
         elif late_min > 0:
             status = "late"
@@ -159,8 +161,10 @@ def ingest_raw_punches(device: dict, punches: list[dict], clock_drift_seconds: i
 
     with db_cursor(commit=True) as cur:
         for p in punches:
-            duid = str(p["device_user_id"]).strip()
-            raw_ts = p["punch_time_local"]
+            duid = str(p.get("device_user_id") or p.get("badge_number") or "").strip()
+            raw_ts = p.get("punch_time_local") or p.get("punch_time")
+            if not duid or not raw_ts:
+                continue
             dt_local = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else raw_ts
             if dt_local.tzinfo is not None:
                 dt_utc = dt_local.astimezone(UTC_TZ)
@@ -168,7 +172,12 @@ def ingest_raw_punches(device: dict, punches: list[dict], clock_drift_seconds: i
             else:
                 dt_local_naive = dt_local
                 dt_utc = dt_local.replace(tzinfo=dev_tz).astimezone(UTC_TZ)
+            if clock_drift_seconds:
+                dt_utc = dt_utc - timedelta(seconds=clock_drift_seconds)
+                dt_local_naive = dt_local_naive - timedelta(seconds=clock_drift_seconds)
 
+            raw_src = str(p.get("source") or "zk_k40").strip().lower()
+            punch_src = raw_src if raw_src in ("zk_k40", "mock", "manual", "remote") else "zk_k40"
             cur.execute(
                 """
                 INSERT INTO raw_punches (device_id, device_user_id, punch_time_utc, punch_time_local, raw_status, source)
@@ -176,7 +185,7 @@ def ingest_raw_punches(device: dict, punches: list[dict], clock_drift_seconds: i
                 ON CONFLICT (device_id, device_user_id, punch_time_utc) DO NOTHING
                 RETURNING id
                 """,
-                (device["id"], duid, dt_utc, dt_local_naive, int(p.get("raw_status", 0)), p.get("source", "zk_k40")),
+                (device["id"], duid, dt_utc, dt_local_naive, int(p.get("raw_status", p.get("punch_state", 0)) or 0), punch_src),
             )
             if cur.fetchone():
                 inserted += 1
@@ -252,6 +261,43 @@ def api_push_punches():
     rec_cnt = data.get("record_count")
     res = ingest_raw_punches(device, punches, clock_drift_seconds=drift, record_count=rec_cnt)
     log_audit("device_sync_push", "device", device["id"], new_data=res, source="sync_agent")
+    return jsonify({"ok": True, **res})
+
+
+@attendance_bp.route("/api/v1/webhooks/zkteco-pulse", methods=["POST"])
+def webhook_zkteco_pulse():
+    """Signed webhook receiver for ZKTeco-Pulse push events (attendance.punches_synced)."""
+    import hmac as _hmac
+
+    raw = request.get_data()
+    dev_token = request.headers.get("X-Device-Token", "").strip()
+    sig_hdr = request.headers.get("X-ZKTeco-Signature", "").strip()
+    device = None
+    if dev_token:
+        device = query_one("SELECT * FROM devices WHERE api_token_hash = %s", (hash_device_token(dev_token),))
+
+    secret = os.environ.get("ZKTECO_PULSE_WEBHOOK_SECRET", "").strip()
+    if sig_hdr:
+        if not secret:
+            return jsonify({"error": "ZKTECO_PULSE_WEBHOOK_SECRET is not configured"}), 503
+        expected = "sha256=" + _hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        if not _hmac.compare_digest(expected, sig_hdr):
+            return jsonify({"error": "Invalid ZKTeco webhook signature"}), 401
+        if not device:
+            dev_name = request.headers.get("X-Device-Name", "").strip()
+            device = (
+                query_one("SELECT * FROM devices WHERE name = %s", (dev_name,)) if dev_name else None
+            ) or query_one("SELECT * FROM devices ORDER BY id LIMIT 1")
+    elif not device:
+        return jsonify({"error": "Valid X-ZKTeco-Signature or X-Device-Token required"}), 401
+
+    if not device:
+        return jsonify({"error": "No target attendance device configured in ERP"}), 404
+
+    data = request.get_json(silent=True) or {}
+    punches = data.get("punches") or []
+    res = ingest_raw_punches(device, punches, clock_drift_seconds=int(data.get("clock_drift_seconds", 0) or 0))
+    log_audit("zkteco_pulse_webhook_push", "device", device["id"], new_data=res, source="zkteco_pulse")
     return jsonify({"ok": True, **res})
 
 
@@ -372,7 +418,11 @@ def api_map_device_user():
     with db_cursor(commit=True) as cur:
         cur.execute("UPDATE employees SET device_user_id = %s WHERE id = %s", (duid, emp_id))
         cur.execute("SELECT DISTINCT DATE(punch_time_local) AS d FROM raw_punches WHERE device_user_id = %s", (duid,))
+        recompute_dates: set[date] = set()
         for r in cur.fetchall():
-            recompute_attendance_day(cur, int(emp_id), r["d"])
+            recompute_dates.add(r["d"])
+            recompute_dates.add(r["d"] - timedelta(days=1))
+        for d in sorted(recompute_dates):
+            recompute_attendance_day(cur, int(emp_id), d)
     log_audit("device_user_mapped", "employee", emp_id, new_data={"device_user_id": duid})
     return jsonify({"ok": True})

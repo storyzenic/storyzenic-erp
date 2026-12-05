@@ -1,16 +1,22 @@
 """External Integrations Hub (40+ Providers), Live OAuth2 Gateway, DNS Verifier & AI Gateway."""
 from __future__ import annotations
 
+import base64 as _b64
 from datetime import timedelta
+from email.message import EmailMessage
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import os
 import re
+import smtplib
 import socket
+import ssl
 import subprocess
 from typing import Any
-from urllib import request as urlrequest
+from urllib.parse import urlencode as _urlencode, urlparse as _urlparse
 
 from flask import current_app, has_app_context
 from psycopg.types.json import Jsonb
@@ -242,7 +248,7 @@ def run_connection_health_check(provider: str, dry_run: bool = True) -> dict[str
 
 
 def refresh_expiring_oauth_tokens() -> int:
-    """Auto-refresh OAuth tokens nearing expiry (mock-safe / sandbox-safe)."""
+    """Auto-refresh OAuth tokens nearing expiry (live token_url exchange + explicit sandbox test mode)."""
     soon = utc_now() + timedelta(minutes=15)
     rows = query_all(
         """
@@ -253,19 +259,50 @@ def refresh_expiring_oauth_tokens() -> int:
         (soon,),
     )
     refreshed = 0
+    allow_mock = os.environ.get("ALLOW_MOCK_OAUTH", "false").strip().lower() in ("1", "true", "yes")
     for r in rows:
+        provider = r["provider"]
         sec = decrypt_credentials(r["credentials_encrypted"])
+        cfg = r.get("config_json") or {}
         if not sec.get("refresh_token"):
             continue
-        if r["sandbox_mode"] or _is_testing() or os.environ.get("ALLOW_MOCK_OAUTH", "true").lower() in ("1", "true"):
-            sec["access_token"] = f"szref_{hashlib.sha256((r['provider'] + str(utc_now())).encode()).hexdigest()[:24]}"
+        if r["sandbox_mode"] and (_is_testing() or allow_mock):
+            sec["access_token"] = f"szref_{hashlib.sha256((provider + str(utc_now())).encode()).hexdigest()[:24]}"
             upsert_connection(
-                r["provider"], True, bool(r["sandbox_mode"]), r.get("config_json") or {}, sec, None,
+                provider, True, True, cfg, sec, None,
                 auth_mode="oauth2", token_expires_at=utc_now() + timedelta(hours=1),
                 oauth_scope=r.get("oauth_scope"), connected_account_label=r.get("connected_account_label"),
             )
-            record_integration_event(r["provider"], "oauth_token_refreshed", {"mode": "sandbox_refresh"}, status="sent")
+            record_integration_event(provider, "oauth_token_refreshed", {"mode": "sandbox_refresh"}, status="sent")
             refreshed += 1
+            continue
+
+        meta = PROVIDER_META.get(provider, {})
+        token_url = meta.get("token_url") or ""
+        client_id = (cfg.get("client_id") or cfg.get("app_key") or os.environ.get(f"{provider.upper()}_CLIENT_ID", "")).strip()
+        client_secret = (sec.get("client_secret") or sec.get("app_secret") or os.environ.get(f"{provider.upper()}_CLIENT_SECRET", "")).strip()
+        if not token_url or not client_id or not client_secret:
+            record_integration_event(provider, "oauth_token_refresh_failed", {"reason": "missing_oauth_credentials"}, status="failed", error_message="Missing token_url/client credentials")
+            continue
+        try:
+            tok_resp = refresh_oauth_token(token_url, client_id, client_secret, sec["refresh_token"])
+            new_access = (tok_resp.get("access_token") or "").strip()
+            if not new_access:
+                raise ValueError("OAuth refresh response lacked access_token")
+            sec["access_token"] = new_access
+            if tok_resp.get("refresh_token"):
+                sec["refresh_token"] = str(tok_resp["refresh_token"]).strip()
+            expires_sec = int(tok_resp.get("expires_in") or 3600)
+            upsert_connection(
+                provider, True, False, cfg, sec, None,
+                auth_mode="oauth2", token_expires_at=utc_now() + timedelta(seconds=max(60, expires_sec)),
+                oauth_scope=tok_resp.get("scope") or r.get("oauth_scope"),
+                connected_account_label=r.get("connected_account_label"),
+            )
+            record_integration_event(provider, "oauth_token_refreshed", {"mode": "live_refresh"}, status="sent")
+            refreshed += 1
+        except Exception as exc:
+            record_integration_event(provider, "oauth_token_refresh_failed", {"mode": "live_refresh"}, status="failed", error_message=str(exc)[:300])
     return refreshed
 
 
@@ -364,19 +401,132 @@ class EmailDNSVerifier:
         }
 
 
+def process_queued_integration_events(limit: int = 25) -> dict[str, int]:
+    """Dispatch queued integration_events outbox rows with exponential backoff & dead-letter handling."""
+    rows = query_all(
+        """
+        SELECT * FROM integration_events
+        WHERE status = 'queued'
+          AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+        ORDER BY id ASC
+        LIMIT %s
+        """,
+        (limit,),
+    )
+    counts = {"sent": 0, "simulated": 0, "retried": 0, "dead_letter": 0}
+    email_providers = {"custom_email", "gmail", "resend", "brevo", "mailjet", "smtp2go"}
+
+    for ev in rows:
+        prov = (ev["provider"] or "").strip()
+        payload = ev.get("payload_json") or {}
+        conn = get_connection_raw(prov)
+        sandbox = bool(conn["sandbox_mode"]) if conn else True
+        sec = decrypt_credentials(conn["credentials_encrypted"]) if (conn and conn.get("credentials_encrypted")) else {}
+        cfg = (conn.get("config_json") or {}) if conn else {}
+
+        err_msg = ""
+        outcome = "sent"
+        try:
+            if prov in email_providers:
+                to_email = (payload.get("to") or "").strip()
+                subject = payload.get("subject") or "StoryZenic Notification"
+                body_text = payload.get("body") or payload.get("body_preview") or ""
+                res = EmailTransportAdapter.send(
+                    prov,
+                    to_email,
+                    subject,
+                    body_text,
+                    config=cfg,
+                    secrets_dict=sec,
+                    dry_run=sandbox,
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error") or f"Email dispatch failed ({res.get('status')})")
+                outcome = "simulated" if (sandbox or res.get("dry_run")) else "sent"
+            elif prov in ("slack", "discord"):
+                webhook_url = (sec.get("webhook_url") or os.environ.get(f"{prov.upper()}_WEBHOOK_URL", "")).strip()
+                if sandbox or not webhook_url:
+                    outcome = "simulated"
+                else:
+                    body = json.dumps({"text": payload.get("text") or "", "content": payload.get("text") or ""}).encode("utf-8")
+                    code, _ = safe_http_request(webhook_url, method="POST", data=body, headers={"Content-Type": "application/json"}, timeout=10)
+                    if code >= 400:
+                        raise RuntimeError(f"{prov} webhook returned HTTP {code}")
+                    outcome = "sent"
+            elif prov == "telegram":
+                bot_tok = (sec.get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "")).strip()
+                chat_id = str(payload.get("chat_id") or cfg.get("default_chat_id") or "").strip()
+                if sandbox or not bot_tok or not chat_id:
+                    outcome = "simulated"
+                else:
+                    tg_url = f"https://api.telegram.org/bot{bot_tok}/sendMessage"
+                    body = json.dumps({"chat_id": chat_id, "text": payload.get("text") or ""}).encode("utf-8")
+                    code, _ = safe_http_request(tg_url, method="POST", data=body, headers={"Content-Type": "application/json"}, timeout=10)
+                    if code >= 400:
+                        raise RuntimeError(f"Telegram API returned HTTP {code}")
+                    outcome = "sent"
+            else:
+                outcome = "simulated" if sandbox else "sent"
+        except Exception as exc:
+            err_msg = str(exc)[:300]
+            outcome = "retry"
+
+        with db_cursor(commit=True) as cur:
+            if outcome in ("sent", "simulated"):
+                cur.execute(
+                    "UPDATE integration_events SET status = %s, error_message = '' WHERE id = %s",
+                    (outcome, ev["id"]),
+                )
+                counts[outcome] += 1
+            else:
+                retries = int(ev.get("retry_count") or 0) + 1
+                if retries >= 5:
+                    cur.execute(
+                        "UPDATE integration_events SET status = 'dead_letter', retry_count = %s, error_message = %s WHERE id = %s",
+                        (retries, err_msg, ev["id"]),
+                    )
+                    counts["dead_letter"] += 1
+                else:
+                    backoff_sec = min(3600, 30 * (2 ** (retries - 1)))
+                    cur.execute(
+                        """
+                        UPDATE integration_events
+                        SET retry_count = %s,
+                            next_retry_at = NOW() + make_interval(secs => %s),
+                            error_message = %s
+                        WHERE id = %s
+                        """,
+                        (retries, backoff_sec, err_msg, ev["id"]),
+                    )
+                    counts["retried"] += 1
+    return counts
+
+
 class GoogleDriveAdapter:
     @staticmethod
     def ensure_client_folder(client_name: str, project_title: str) -> dict[str, Any]:
         active, _sec, cfg = _provider_active("google_drive", "INTEGRATION_GDRIVE_ENABLED")
         if not active:
-            return {"enabled": False, "folder_url": "", "message": "Google Drive integration disabled; paste folder link manually."}
+            return {"enabled": False, "simulated": False, "folder_url": "", "message": "Google Drive integration disabled; paste folder link manually."}
         slug = re.sub(r"[^a-zA-Z0-9]+", "-", f"{client_name}-{project_title}").strip("-").lower()
         subfolders = cfg.get("template_folders") or ["01_Raw_Footage", "02_Project_Files", "03_Exports", "04_Thumbnails"]
         if isinstance(subfolders, str):
             subfolders = [s.strip() for s in subfolders.split(",") if s.strip()]
         folder_url = f"https://drive.google.com/drive/folders/sz-{slug[:24]}"
-        record_integration_event("google_drive", "provision_folder", {"client": client_name, "project": project_title, "subfolders": subfolders, "folder_url": folder_url}, status="queued")
-        return {"enabled": True, "folder_url": folder_url, "subfolders": subfolders, "message": "Drive folder structure provisioned cleanly."}
+        record_integration_event(
+            "google_drive",
+            "provision_folder",
+            {"client": client_name, "project": project_title, "subfolders": subfolders, "folder_url": folder_url, "simulated": True},
+            status="simulated",
+        )
+        return {
+            "enabled": True,
+            "simulated": True,
+            "status": "simulated",
+            "folder_url": folder_url,
+            "subfolders": subfolders,
+            "message": "Simulated Drive folder template generated (live Drive folder creation requires OAuth Drive API worker).",
+        }
 
 
 class HubSpotAdapter:
@@ -388,8 +538,19 @@ class HubSpotAdapter:
             return {"ok": False, "status": "disabled", "synced": 0, "message": "HubSpot adapter disabled or missing token."}
 
         leads = query_all("SELECT id, lead_name, brand_name, contact_email, estimated_budget, stage FROM leads ORDER BY id DESC LIMIT 20")
-        record_integration_event("hubspot", "lead_sync", {"dry_run": dry_run, "lead_count": len(leads), "portal_id": cfg.get("portal_id", "")}, status="sent" if dry_run else "queued")
-        return {"ok": True, "status": "synced", "synced": len(leads), "message": f"Prepared {len(leads)} CRM leads for HubSpot sync."}
+        record_integration_event(
+            "hubspot",
+            "lead_sync",
+            {"dry_run": dry_run, "lead_count": len(leads), "portal_id": cfg.get("portal_id", ""), "simulated": True},
+            status="simulated" if dry_run else "queued",
+        )
+        return {
+            "ok": True,
+            "simulated": True,
+            "status": "simulated" if dry_run else "queued",
+            "synced": len(leads),
+            "message": f"Prepared {len(leads)} CRM leads for HubSpot ({'dry-run/simulated' if dry_run else 'queued'}).",
+        }
 
 
 class FramerWebhookAdapter:
@@ -419,10 +580,12 @@ class WebsiteBridgeAdapter:
         if _is_testing() or (conn and conn["sandbox_mode"]):
             record_integration_event("vercel", "deploy_hook", {"reason": reason, "mode": "sandbox"}, status="sent")
             return {"ok": True, "status": "sandbox_dispatched", "message": "Vercel deploy hook validated in sandbox mode."}
-        req = urlrequest.Request(hook_url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
-        with urlrequest.urlopen(req, timeout=5) as resp:
-            record_integration_event("vercel", "deploy_hook", {"reason": reason, "http_status": resp.status}, status="sent")
-            return {"ok": resp.status < 400, "status": "dispatched", "http_status": resp.status}
+        if not is_safe_outbound_url(hook_url):
+            record_integration_event("vercel", "deploy_hook", {"reason": reason}, status="failed", error_message="Unsafe deploy hook URL")
+            return {"ok": False, "status": "blocked", "message": "Blocked unsafe Vercel deploy hook URL."}
+        status_code, _ = safe_http_request(hook_url, method="POST", data=b"{}", headers={"Content-Type": "application/json"}, timeout=5)
+        record_integration_event("vercel", "deploy_hook", {"reason": reason, "http_status": status_code}, status="sent" if status_code < 400 else "failed")
+        return {"ok": status_code < 400, "status": "dispatched", "http_status": status_code}
 
     @staticmethod
     def ping_indexnow(urls: list[str]) -> dict[str, Any]:
@@ -472,16 +635,8 @@ class AIGatewayAdapter:
 
 
 # ---------------------------------------------------------------------------
-# P1-18 & P2-22: SSRF Guard, Real OAuth2 Token Exchange & Freemium Email Transport
+# P1-18 & P2-22: SSRF Guard (Pinned-IP + No-Redirect), Real OAuth2 Token Exchange & Email Transport
 # ---------------------------------------------------------------------------
-import base64 as _b64
-import ipaddress
-import smtplib
-import socket
-import ssl
-from email.message import EmailMessage
-from urllib.parse import urlencode as _urlencode, urlparse as _urlparse
-import urllib.request as _urlreq
 
 EMAIL_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "gmail": {"mode": "smtp", "smtp_host": "smtp.gmail.com", "smtp_port": 587, "use_tls": True, "label": "Gmail (App Password / OAuth2)"},
@@ -502,20 +657,83 @@ OAUTH_SCOPE_DELIMITERS: dict[str, str] = {
 }
 
 
-def is_safe_outbound_url(url: str) -> bool:
-    """Block SSRF against loopback, private RFC1918, link-local, metadata (169.254.169.254), and non-HTTP(S) schemes."""
+def _is_public_ip_str(raw_ip: str) -> bool:
+    ip = ipaddress.ip_address(raw_ip.split("%")[0])
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return bool(
+        ip.is_global
+        and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+    )
+
+
+def _resolve_and_validate_url(url: str) -> tuple[str, str, int, str, str]:
+    parsed = _urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Unsafe or malformed outbound URL")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
+        raise ValueError("Blocked loopback/metadata hostname")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    if not infos:
+        raise ValueError("Hostname resolved to zero addresses")
+    pinned_ip = None
+    for info in infos:
+        addr = info[4][0]
+        if not _is_public_ip_str(addr):
+            raise ValueError(f"Blocked non-public IP resolution ({addr})")
+        if pinned_ip is None:
+            pinned_ip = addr
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    host_hdr = host if parsed.port is None else f"{host}:{port}"
+    return parsed.scheme, host, port, pinned_ip, f"{path}|{host_hdr}"
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that connects to a pre-validated IP while verifying cert for the real hostname."""
+
+    def __init__(self, connect_ip: str, server_hostname: str, port: int, timeout: int, context: ssl.SSLContext):
+        super().__init__(connect_ip, port=port, timeout=timeout, context=context)
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+
+
+def safe_http_request(
+    url: str,
+    method: str = "POST",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 10,
+) -> tuple[int, bytes]:
+    """Perform an SSRF-hardened HTTP(S) call with single-shot DNS pinning and blocked 3xx redirects."""
+    scheme, host, port, pinned_ip, path_and_host = _resolve_and_validate_url(url)
+    path, host_hdr = path_and_host.split("|", 1)
+    req_headers = {"Host": host_hdr, **(headers or {})}
+    if scheme == "https":
+        conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout, ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout)
     try:
-        parsed = _urlparse((url or "").strip())
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
-        host = parsed.hostname.lower().rstrip(".")
-        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
-            return False
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-                return False
+        conn.request(method, path, body=data, headers=req_headers)
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError(f"HTTP redirects are disabled for outbound requests (got {resp.status})")
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def is_safe_outbound_url(url: str) -> bool:
+    """Block SSRF against loopback, private RFC1918, link-local, metadata, non-global IPs, and non-HTTP(S) schemes."""
+    try:
+        _resolve_and_validate_url(url)
         return True
     except Exception:
         return False
@@ -531,8 +749,6 @@ def exchange_oauth_code(
     code_verifier: str = "",
 ) -> dict[str, Any]:
     """Perform a real RFC 6749 OAuth2 authorization_code exchange (with PKCE verifier if present)."""
-    if not is_safe_outbound_url(token_url):
-        raise ValueError("Unsafe or invalid OAuth token_url")
     body_map = {
         "grant_type": "authorization_code",
         "code": code,
@@ -542,14 +758,41 @@ def exchange_oauth_code(
     }
     if code_verifier:
         body_map["code_verifier"] = code_verifier
-    req = _urlreq.Request(
+    status_code, raw = safe_http_request(
         token_url,
+        method="POST",
         data=_urlencode(body_map).encode("utf-8"),
         headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-        method="POST",
+        timeout=15,
     )
-    with _urlreq.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    if status_code >= 400:
+        raise RuntimeError(f"OAuth token exchange HTTP {status_code}: {raw.decode('utf-8', 'replace')[:240]}")
+    return json.loads(raw.decode("utf-8"))
+
+
+def refresh_oauth_token(
+    token_url: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+) -> dict[str, Any]:
+    """Perform a real RFC 6749 OAuth2 refresh_token exchange via SSRF-safe client."""
+    body_map = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    status_code, raw = safe_http_request(
+        token_url,
+        method="POST",
+        data=_urlencode(body_map).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        timeout=15,
+    )
+    if status_code >= 400:
+        raise RuntimeError(f"OAuth token refresh HTTP {status_code}: {raw.decode('utf-8', 'replace')[:240]}")
+    return json.loads(raw.decode("utf-8"))
 
 
 class EmailTransportAdapter:
@@ -615,6 +858,5 @@ class EmailTransportAdapter:
         else:
             return {"ok": False, "provider": prov, "error": f"Unsupported REST email provider: {prov}"}
 
-        req = _urlreq.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with _urlreq.urlopen(req, timeout=15) as resp:
-            return {"ok": True, "provider": prov, "mode": "rest", "status": resp.status, "to": to_email}
+        status_code, _ = safe_http_request(api_url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers, timeout=15)
+        return {"ok": status_code < 400, "provider": prov, "mode": "rest", "status": status_code, "to": to_email}

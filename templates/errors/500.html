@@ -1,9 +1,18 @@
-{% extends "base.html" %}
-{% block title %}Error {{ status_code or 500 }} — {{ app_name }}{% endblock %}
-{% block content %}
-<div class="br-card" style="max-width:520px;margin:60px auto;text-align:center;padding:32px;">
-  <h1 style="font-size:28px;margin-bottom:8px;">{{ status_code or 500 }} — {{ heading or 'Something went wrong' }}</h1>
-  <p style="color:var(--text-muted);margin-bottom:20px;">{{ message or 'An unexpected error occurred. Please try again or contact support.' }}</p>
-  <a class="br-btn br-btn-primary" href="/">Return to Dashboard</a>
-</div>
-{% endblock %}
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ request.cookies.get('theme', 'dark') }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Error {{ status_code or 500 }} — {{ app_name }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
+</head>
+<body style="padding-left:0;">
+  <main style="padding:24px;">
+    <div class="br-card" style="max-width:520px;margin:60px auto;text-align:center;padding:32px;">
+      <h1 style="font-size:28px;margin-bottom:8px;">{{ status_code or 500 }} — {{ heading or 'Something went wrong' }}</h1>
+      <p style="color:var(--text-muted);margin-bottom:20px;">{{ message or 'An unexpected error occurred. Please try again or contact support.' }}</p>
+      <a class="br-btn br-btn-primary" href="/">Return to Dashboard</a>
+    </div>
+  </main>
+</body>
+</html>

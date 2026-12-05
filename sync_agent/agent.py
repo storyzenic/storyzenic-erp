@@ -107,7 +107,19 @@ def run_sync_cycle(
             return {"ok": False, "pushed": pushed_total, "queued": len(remaining), "error": str(exc)}
 
     save_queue([])
-    save_since_utc(datetime.now(timezone.utc))
+    max_ts: datetime | None = None
+    for p in combined:
+        raw_t = p.get("punch_time_utc") or p.get("punch_time_local") or p.get("punch_time")
+        if raw_t:
+            try:
+                parsed = datetime.fromisoformat(str(raw_t))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if max_ts is None or parsed > max_ts:
+                    max_ts = parsed
+            except ValueError:
+                pass
+    save_since_utc(max_ts or datetime.now(timezone.utc))
     return {"ok": True, "pushed": pushed_total, "queued": 0, "last_response": last_resp}
 
 

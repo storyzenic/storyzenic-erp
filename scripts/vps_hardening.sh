@@ -11,7 +11,7 @@ apt-get install -y ufw fail2ban curl ca-certificates gnupg age rclone
 if ! id "$DEPLOY_USER" &>/dev/null; then
   adduser --disabled-password --gecos "" "$DEPLOY_USER"
   usermod -aG sudo "$DEPLOY_USER"
-  echo "$DEPLOY_USER ALL=(ALL) NOPASSWD: /usr/bin/docker, /usr/bin/systemctl" > "/etc/sudoers.d/90-$DEPLOY_USER"
+  echo "$DEPLOY_USER ALL=(ALL) NOPASSWD: /usr/bin/docker compose *, /usr/bin/systemctl reload caddy, /usr/bin/systemctl restart caddy" > "/etc/sudoers.d/90-$DEPLOY_USER"
   chmod 440 "/etc/sudoers.d/90-$DEPLOY_USER"
   mkdir -p "/home/$DEPLOY_USER/.ssh"
   if [ -s /root/.ssh/authorized_keys ]; then

@@ -84,9 +84,14 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
     ar_row = query_one(
         """
         SELECT COALESCE(SUM(GREATEST(
-            i.total_bdt_invoice_date - COALESCE((
+            i.total_bdt_invoice_date
+            - COALESCE((
                 SELECT SUM(p.amount_received_fx * i.fx_rate_to_bdt)
                 FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'
+            ), 0)
+            - COALESCE((
+                SELECT SUM(cn.amount_bdt)
+                FROM credit_notes cn WHERE cn.invoice_id = i.id AND cn.refund_channel = 'ar_credit'
             ), 0),
             0
         )), 0) AS open_ar_bdt
@@ -258,9 +263,14 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
                 ELSE '60+ Days'
             END AS bucket,
             COALESCE(SUM(GREATEST(
-                total_bdt_invoice_date - COALESCE((
+                total_bdt_invoice_date
+                - COALESCE((
                     SELECT SUM(p.amount_received_fx * invoices.fx_rate_to_bdt)
                     FROM payments p WHERE p.invoice_id = invoices.id AND p.status = 'posted'
+                ), 0)
+                - COALESCE((
+                    SELECT SUM(cn.amount_bdt)
+                    FROM credit_notes cn WHERE cn.invoice_id = invoices.id AND cn.refund_channel = 'ar_credit'
                 ), 0),
                 0
             )), 0) AS amount_bdt

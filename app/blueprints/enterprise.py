@@ -42,6 +42,7 @@ _CHATTER_ENTITY_MODULE = {
     "project": "production",
     "deliverable": "production",
     "invoice": "accounting",
+    "vendor": "vendors",
     "support_ticket": "helpdesk",
     "ticket": "helpdesk",
     "asset": "assets",
@@ -151,6 +152,8 @@ def api_create_activity(entity_type: str, entity_id: int):
         return jsonify({"error": "Forbidden"}), 403
     if entity_type not in CHATTER_ENTITIES:
         return jsonify({"error": "Invalid entity_type"}), 400
+    if not _check_chatter_access(entity_type, "edit"):
+        return jsonify({"error": "Forbidden: missing module access for activity"}), 403
     data = request.get_json(silent=True) or {}
     atype = data.get("activity_type", "follow_up")
     if atype not in ACTIVITY_TYPES:
@@ -191,6 +194,8 @@ def api_mark_activity_done(activity_id: int):
     act = query_one("SELECT * FROM scheduled_activities WHERE id = %s", (activity_id,))
     if not act:
         return jsonify({"error": "Activity not found"}), 404
+    if not _check_chatter_access(act["entity_type"], "edit"):
+        return jsonify({"error": "Forbidden: missing module access for activity"}), 403
     now = utc_now()
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -474,44 +479,77 @@ def public_esign(token: str):
             req_row["status"] = "expired"
             return render_template("esign_public.html", esign=req_row, error="This signature link has expired."), 410
 
-        action = request.form.get("decision", "signed")
+        action = (request.form.get("decision") or "").strip().lower()
+        if action not in ("signed", "declined"):
+            return render_template("esign_public.html", esign=req_row, error="Invalid e-signature decision."), 400
         signer_name = (request.form.get("signer_name") or "").strip()
         sig_note = (request.form.get("signature_note") or "").strip()
         if action == "signed" and not signer_name:
             return render_template("esign_public.html", esign=req_row, error="Please enter your full legal name to sign."), 400
 
-        new_status = "declined" if action == "declined" else "signed"
-        client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+        new_status = action
+        # Trust remote_addr resolved by ProxyFix when TRUST_PROXY=1 (never spoofable raw X-Forwarded-For)
+        client_ip = (request.remote_addr or "").strip()[:64]
         ua = (request.headers.get("User-Agent") or "")[:300]
         now = utc_now()
+        import hashlib as _hashlib, json as _json
+        doc_hash = _hashlib.sha256(
+            _json.dumps(
+                {
+                    "id": req_row["id"],
+                    "entity_type": req_row["entity_type"],
+                    "entity_id": req_row["entity_id"],
+                    "title": req_row["title"],
+                    "snapshot": req_row.get("snapshot_json") or {},
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
 
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
                 UPDATE esign_requests
-                SET status = %s, signer_name = %s, signer_ip = %s, signer_user_agent = %s,
-                    signature_note = %s, signed_at = %s
+                SET status = %s,
+                    signer_name = %s,
+                    signer_ip = %s,
+                    signer_user_agent = %s,
+                    signature_note = %s,
+                    snapshot_json = COALESCE(snapshot_json, '{}'::jsonb) || %s,
+                    signed_at = %s
                 WHERE id = %s AND status = 'pending'
                 RETURNING *
                 """,
-                (new_status, signer_name or req_row["recipient_name"], client_ip, ua, sig_note, now, req_row["id"]),
+                (
+                    new_status,
+                    signer_name or req_row["recipient_name"],
+                    client_ip,
+                    ua,
+                    sig_note,
+                    Jsonb({"document_sha256": doc_hash}),
+                    now,
+                    req_row["id"],
+                ),
             )
             req_row = cur.fetchone()
             if new_status == "signed" and req_row["entity_type"] == "proposal":
                 cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+            elif new_status == "signed" and req_row["entity_type"] == "contract":
+                cur.execute("UPDATE contracts SET status = 'active' WHERE id = %s AND status = 'paused'", (req_row["entity_id"],))
             cur.execute(
                 """
                 INSERT INTO chatter_messages (entity_type, entity_id, message_type, body)
                 VALUES (%s, %s, 'system', %s)
                 """,
-                (req_row["entity_type"], req_row["entity_id"], f"Client e-sign {new_status} by {signer_name} ({client_ip})"),
+                (req_row["entity_type"], req_row["entity_id"], f"Client e-sign {new_status} by {signer_name} ({client_ip}, sha256={doc_hash[:12]})"),
             )
 
         log_audit(
             f"esign_{new_status}",
             req_row["entity_type"],
             req_row["entity_id"],
-            new_data={"esign_id": req_row["id"], "signer_name": signer_name, "ip": client_ip},
+            new_data={"esign_id": req_row["id"], "signer_name": signer_name, "ip": client_ip, "document_sha256": doc_hash},
             source="esign",
         )
         push_notification(
@@ -917,7 +955,7 @@ def api_decide_shift_swap(swap_id: int):
             if tgt_sh:
                 cur.execute(
                     "INSERT INTO shift_assignments (employee_id, shift_id, effective_from) VALUES (%s, %s, %s)",
-                    (updated["requester_employee_id"], tgt_sh["shift_id"], updated["swap_date"]),
+                    (updated["requester_id"], tgt_sh["shift_id"], updated["swap_date"]),
                 )
     log_audit(f"shift_swap_{decision}", "shift_swap", swap_id)
     return jsonify({"ok": True, "shift_swap": updated})
@@ -989,9 +1027,15 @@ def api_create_po():
     amt = d2(data.get("amount", 0))
     if not desc or amt <= Decimal("0.00"):
         return jsonify({"error": "description and positive amount required"}), 400
-    curr = data.get("currency", "BDT")
-    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (curr,))
-    fx_rate = d4(data.get("fx_rate_to_bdt") or (fx_row["rate_to_bdt"] if fx_row else 1))
+    from app.blueprints.accounting import MissingFXRateError, resolve_fx_rate
+
+    curr = (data.get("currency") or "BDT").strip().upper()
+    try:
+        fx_rate = resolve_fx_rate(curr, override_rate=data.get("fx_rate_to_bdt"))
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     amt_bdt = d2(amt * fx_rate)
     po_num = f"PO-{date.today().strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
     with db_cursor(commit=True) as cur:
@@ -1106,9 +1150,15 @@ def api_create_leave_request():
     leave_date = (data.get("leave_date") or "").strip()
     leave_type = (data.get("leave_type") or "casual").strip().lower()
     if leave_type not in ("casual", "sick", "annual", "unpaid"):
-        leave_type = "casual"
+        return jsonify({"error": "leave_type must be casual, sick, annual, or unpaid"}), 400
     if not emp_id or not leave_date:
         return jsonify({"error": "employee_id and leave_date are required"}), 400
+    try:
+        date.fromisoformat(leave_date)
+    except ValueError:
+        return jsonify({"error": "leave_date must be YYYY-MM-DD"}), 400
+    if not query_one("SELECT id FROM employees WHERE id = %s", (emp_id,)):
+        return jsonify({"error": "Employee not found"}), 404
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -1119,7 +1169,7 @@ def api_create_leave_request():
             (emp_id, leave_date, leave_type, (data.get("reason") or "").strip()),
         )
         row = cur.fetchone()
-    log_audit("leave_requested", "leave_request", row["id"], new_data={"employee_id": emp_id, "leave_date": leave_date})
+    log_audit("leave_requested", "leave_request", row["id"], new_data={"employee_id": emp_id, "leave_date": leave_date, "leave_type": leave_type})
     return jsonify({"ok": True, "leave_request": row}), 201
 
 
@@ -1130,6 +1180,7 @@ def api_decide_leave_request(leave_id: int):
     decision = (data.get("decision") or "approved").strip()
     if decision not in ("approved", "rejected"):
         return jsonify({"error": "decision must be approved or rejected"}), 400
+    now = utc_now()
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM leave_requests WHERE id = %s FOR UPDATE", (leave_id,))
         lr = cur.fetchone()
@@ -1138,8 +1189,8 @@ def api_decide_leave_request(leave_id: int):
         if lr["status"] != "pending":
             return jsonify({"error": f"Leave request already {lr['status']}"}), 409
         cur.execute(
-            "UPDATE leave_requests SET status = %s, approver_id = %s WHERE id = %s RETURNING *",
-            (decision, g.current_user["id"], leave_id),
+            "UPDATE leave_requests SET status = %s, approved_by = %s, decided_at = %s WHERE id = %s RETURNING *",
+            (decision, g.current_user["id"], now, leave_id),
         )
         updated = cur.fetchone()
         if decision == "approved":

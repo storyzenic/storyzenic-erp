@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
+import re
 import secrets
 from typing import Any
 
@@ -330,6 +331,13 @@ def api_create_event():
     if cat not in valid_cats:
         cat = "studio_event"
     default_clr = next((c[2] for c in CATEGORIES if c[0] == cat), "#fff33e")
+    raw_clr = (data.get("color") or "").strip()
+    if raw_clr:
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", raw_clr):
+            return jsonify({"error": "Invalid hex color; expected #RRGGBB"}), 400
+        clr = raw_clr
+    else:
+        clr = default_clr
     attendees = [int(x) for x in (data.get("attendee_ids") or []) if str(x).isdigit()]
 
     with db_cursor(commit=True) as cur:
@@ -349,7 +357,7 @@ def api_create_event():
                 (data.get("linked_entity_type") or "").strip(),
                 int(data["linked_entity_id"]) if data.get("linked_entity_id") else None,
                 Jsonb(attendees),
-                (data.get("color") or default_clr).strip(),
+                clr,
                 (data.get("location_or_link") or "").strip(),
                 (data.get("notes") or "").strip(),
                 g.current_user["id"],
@@ -373,15 +381,21 @@ def api_update_event(ev_id: int):
     title = (data.get("title") or row["title"]).strip()
     start_dt = _parse_dt(data.get("start_at"), row["start_at"])
     end_dt = _parse_dt(data.get("end_at"), row["end_at"])
+    if "color" in data and (data.get("color") or "").strip():
+        clr = str(data.get("color")).strip()
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", clr):
+            return jsonify({"error": "Invalid hex color; expected #RRGGBB"}), 400
+    else:
+        clr = row["color"]
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
             UPDATE calendar_events
-            SET title = %s, start_at = %s, end_at = %s, location_or_link = %s, notes = %s, updated_at = %s
+            SET title = %s, start_at = %s, end_at = %s, color = %s, location_or_link = %s, notes = %s, updated_at = %s
             WHERE id = %s
             RETURNING *
             """,
-            (title, start_dt, end_dt, (data.get("location_or_link") or row["location_or_link"]).strip(), (data.get("notes") or row["notes"]).strip(), utc_now(), ev_id),
+            (title, start_dt, end_dt, clr, (data.get("location_or_link") or row["location_or_link"]).strip(), (data.get("notes") or row["notes"]).strip(), utc_now(), ev_id),
         )
         updated = cur.fetchone()
     log_audit("calendar_event_updated", "calendar_event", ev_id, new_data={"title": title})

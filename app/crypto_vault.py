@@ -4,10 +4,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+_logger = logging.getLogger("storyzenic.crypto_vault")
 
 _INSECURE_DEFAULTS = {
     "",
@@ -23,7 +26,13 @@ def _is_production() -> bool:
 
 
 def _fernet_from_raw(raw_key: str) -> Fernet:
-    # Accept either a raw Fernet base64 key or derive a deterministic 32-byte key via SHA-256
+    # Accept a raw 44-byte URL-safe base64 Fernet key directly, else derive a deterministic 32-byte key via SHA-256
+    candidate = raw_key.strip()
+    if len(candidate) == 44:
+        try:
+            return Fernet(candidate.encode("utf-8"))
+        except Exception:
+            pass
     digest = hashlib.sha256(f"storyzenic-vault-v1:{raw_key}".encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
@@ -70,7 +79,8 @@ def decrypt_credentials(token_str: str) -> dict[str, str]:
         raw = _derive_fernet().decrypt(token_str.encode("utf-8"))
         data = json.loads(raw.decode("utf-8"))
         return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
-    except (InvalidToken, ValueError, TypeError):
+    except (InvalidToken, ValueError, TypeError) as exc:
+        _logger.warning("Credential decryption failed (%s); verify INTEGRATION_ENCRYPTION_KEY rotation keys", exc.__class__.__name__)
         return {}
 
 

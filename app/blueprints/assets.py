@@ -112,16 +112,24 @@ def api_handover_return(asset_id: int):
     emp_id = data.get("employee_id")
     if action not in ("handover", "return") or not emp_id:
         return jsonify({"error": "action (handover|return) and employee_id required"}), 400
+    try:
+        emp_id_int = int(emp_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "employee_id must be an integer"}), 400
+    if not query_one("SELECT id FROM hardware_assets WHERE id = %s", (asset_id,)):
+        return jsonify({"error": "Hardware asset not found"}), 404
+    if not query_one("SELECT id FROM employees WHERE id = %s", (emp_id_int,)):
+        return jsonify({"error": "Employee not found"}), 404
     with db_cursor(commit=True) as cur:
         cur.execute(
             "INSERT INTO asset_assignments (asset_id, employee_id, action, condition_note, recorded_by) VALUES (%s, %s, %s, %s, %s)",
-            (asset_id, emp_id, action, (data.get("condition_note") or "").strip(), g.current_user["id"]),
+            (asset_id, emp_id_int, action, (data.get("condition_note") or "").strip(), g.current_user["id"]),
         )
         if action == "handover":
-            cur.execute("UPDATE hardware_assets SET status = 'assigned', current_holder_id = %s WHERE id = %s", (emp_id, asset_id))
+            cur.execute("UPDATE hardware_assets SET status = 'assigned', current_holder_id = %s WHERE id = %s", (emp_id_int, asset_id))
         else:
             cur.execute("UPDATE hardware_assets SET status = 'available', current_holder_id = NULL WHERE id = %s", (asset_id,))
-    log_audit(f"hardware_{action}", "hardware_asset", asset_id, new_data={"employee_id": emp_id})
+    log_audit(f"hardware_{action}", "hardware_asset", asset_id, new_data={"employee_id": emp_id_int})
     return jsonify({"ok": True})
 
 
@@ -132,6 +140,8 @@ def api_log_maintenance(asset_id: int):
     issue = (data.get("issue_description") or "").strip()
     if not issue:
         return jsonify({"error": "issue_description required"}), 400
+    if not query_one("SELECT id FROM hardware_assets WHERE id = %s", (asset_id,)):
+        return jsonify({"error": "Hardware asset not found"}), 404
     with db_cursor(commit=True) as cur:
         cur.execute(
             "INSERT INTO asset_maintenance (asset_id, issue_description, cost_bdt, recorded_by) VALUES (%s, %s, %s, %s) RETURNING *",
@@ -145,14 +155,25 @@ def api_log_maintenance(asset_id: int):
 @require_module("assets", "create")
 def api_assign_license():
     data = request.get_json(silent=True) or {}
-    sub_id = data.get("subscription_id")
+    try:
+        sub_id = int(data.get("subscription_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "subscription_id must be an integer"}), 400
     sub = query_one("SELECT vendor_name FROM subscriptions WHERE id = %s", (sub_id,))
     if not sub:
         return jsonify({"error": "Subscription not found"}), 404
+    emp_id = data.get("employee_id") or None
+    if emp_id is not None:
+        try:
+            emp_id = int(emp_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "employee_id must be an integer"}), 400
+        if not query_one("SELECT id FROM employees WHERE id = %s", (emp_id,)):
+            return jsonify({"error": "Employee not found"}), 404
     with db_cursor(commit=True) as cur:
         cur.execute(
             "INSERT INTO licenses (subscription_id, software_name, seat_email_or_key, assigned_employee_id) VALUES (%s, %s, %s, %s) RETURNING *",
-            (sub_id, sub["vendor_name"], (data.get("seat_email_or_key") or "").strip(), data.get("employee_id") or None),
+            (sub_id, sub["vendor_name"], (data.get("seat_email_or_key") or "").strip(), emp_id),
         )
         lic = cur.fetchone()
     return jsonify({"ok": True, "license": lic}), 201

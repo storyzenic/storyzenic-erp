@@ -5,13 +5,16 @@ import json
 import logging
 import os
 import secrets
+import traceback
 import uuid
+from decimal import InvalidOperation
 from urllib.parse import urlparse
 from datetime import timedelta
 
 from dotenv import load_dotenv
+from psycopg import errors as pg_errors
 from werkzeug.middleware.proxy_fix import ProxyFix
-from flask import Flask, abort, g, jsonify, render_template, request, session
+from flask import Flask, abort, g, jsonify, redirect, render_template, request, session, url_for
 
 from app.auth import auth_bp, ensure_csrf_token
 from app.blueprints.core import core_bp
@@ -61,8 +64,10 @@ def create_app(test_config: dict | None = None) -> Flask:
         if _dev_salt in _bad or len(_dev_salt) < 16:
             raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set (>=16 char) in production.")
 
-    # Trust exactly one reverse proxy hop (Caddy) for client IP / scheme / host
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    # Trust reverse proxy headers only when explicitly running behind Caddy / trusted proxy (prevents IP spoofing)
+    trust_proxy = bool(app.config.get("TRUST_PROXY")) or os.environ.get("TRUST_PROXY", "0").strip().lower() in ("1", "true", "yes")
+    if trust_proxy:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     init_pool(app.config["DATABASE_URL"])
     app.teardown_appcontext(close_conn)
@@ -123,9 +128,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         # CSRF check on state-changing requests (exempt token-auth device push & external webhooks)
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             exempt_prefixes = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/")
-            if request.path.startswith(exempt_prefixes):
-                return
-            if app.config.get("WTF_CSRF_ENABLED", True):
+            if not request.path.startswith(exempt_prefixes) and app.config.get("WTF_CSRF_ENABLED", True):
                 expected = session.get("csrf_token")
                 provided = (
                     request.headers.get("X-CSRF-Token")
@@ -136,13 +139,26 @@ def create_app(test_config: dict | None = None) -> Flask:
                         return jsonify({"error": "Invalid or missing CSRF token"}), 403
                     abort(403, description="Invalid or missing CSRF token")
 
+        if g.current_user and g.current_user.get("force_pw_change"):
+            allowed_pw_paths = ("/change-password", "/api/auth/change-password", "/logout", "/api/theme", "/healthz")
+            if request.path not in allowed_pw_paths and not request.path.startswith("/static/"):
+                if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
+                    return jsonify({"error": "Password change required before continuing.", "force_pw_change": True}), 403
+                return redirect(url_for("auth.change_password_page"))
+
     @app.after_request
     def apply_security_headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         if request.path.startswith("/site"):
             resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+            frame_anc = "'self'"
         else:
             resp.headers.setdefault("X-Frame-Options", "DENY")
+            frame_anc = "'none'"
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            f"default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors {frame_anc}",
+        )
         resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         if getattr(g, "request_id", None):
             resp.headers["X-Request-ID"] = g.request_id
@@ -207,16 +223,45 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.errorhandler(500)
     def err_500(e):
+        orig = getattr(e, "original_exception", e)
         _req_logger.error(json.dumps({
             "event": "unhandled_500",
             "request_id": getattr(g, "request_id", ""),
             "path": request.path,
             "method": request.method,
-            "error": str(e),
+            "error": str(orig),
+            "traceback": traceback.format_exc(limit=12),
         }))
         if _wants_json():
             return jsonify({"error": "Internal server error", "request_id": getattr(g, "request_id", "")}), 500
         return render_template("errors/500.html", status_code=500, heading="Internal Server Error", message="An unexpected error occurred."), 500
+
+    def _rollback_conn() -> None:
+        conn = getattr(g, "db_conn", None)
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+    @app.errorhandler(InvalidOperation)
+    @app.errorhandler(pg_errors.InvalidTextRepresentation)
+    @app.errorhandler(pg_errors.CheckViolation)
+    @app.errorhandler(pg_errors.ForeignKeyViolation)
+    def err_bad_input_or_fk(e):
+        _rollback_conn()
+        msg = "Invalid numeric, date, identifier, or foreign-key reference."
+        if _wants_json():
+            return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 400
+        return render_template("errors/500.html", status_code=400, heading="Bad Request", message=msg), 400
+
+    @app.errorhandler(pg_errors.UniqueViolation)
+    def err_unique_conflict(e):
+        _rollback_conn()
+        msg = "A conflicting record with that unique value already exists."
+        if _wants_json():
+            return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 409
+        return render_template("errors/500.html", status_code=409, heading="Conflict", message=msg), 409
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(core_bp)

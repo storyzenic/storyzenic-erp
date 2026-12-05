@@ -73,7 +73,10 @@ def capacity_view():
 def api_suggest_editors():
     skill = (request.args.get("skill") or "").strip().lower()
     week_str = request.args.get("week_start") or _four_week_starts()[0].isoformat()
-    week = date.fromisoformat(week_str)
+    try:
+        week = date.fromisoformat(week_str)
+    except ValueError:
+        return jsonify({"error": "Invalid week_start format; expected YYYY-MM-DD"}), 400
 
     editors = query_all(
         """

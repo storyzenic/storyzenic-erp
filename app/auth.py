@@ -33,7 +33,9 @@ def ensure_csrf_token() -> str:
 
 IP_WINDOW_SEC = 300
 IP_MAX_ATTEMPTS = 15
+PAIR_MAX_ATTEMPTS = 5
 UNIFORM_LOGIN_ERROR = "Invalid email or password."
+_DUMMY_SCRYPT_HASH = generate_password_hash("storyzenic-constant-time-timing-guard", method="scrypt")
 
 
 def _is_ip_rate_limited(ip: str) -> bool:
@@ -41,16 +43,28 @@ def _is_ip_rate_limited(ip: str) -> bool:
     if current_app.config.get("DISABLE_IP_RATE_LIMIT"):
         return False
     row = query_one(
-        "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > (NOW() AT TIME ZONE 'UTC') - make_interval(secs => %s)",
+        "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - make_interval(secs => %s)",
         (ip, IP_WINDOW_SEC),
     )
     return int(row["c"]) >= IP_MAX_ATTEMPTS
 
 
-def _record_ip_attempt(ip: str) -> None:
+def _is_pair_rate_limited(ip: str, email: str) -> bool:
+    """Per-(IP, email) brute-force throttle so an attacker cannot globally lock out another user's account."""
+    if current_app.config.get("DISABLE_IP_RATE_LIMIT") or not email:
+        return False
+    row = query_one(
+        "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - make_interval(secs => %s)",
+        (f"{ip}|{email}", IP_WINDOW_SEC),
+    )
+    return int(row["c"]) >= PAIR_MAX_ATTEMPTS
+
+
+def _record_ip_attempt(ip: str, email: str = "") -> None:
     with db_cursor(commit=True) as cur:
         cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (ip,))
-        cur.execute("DELETE FROM login_attempts WHERE attempted_at < (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 day'")
+        if email:
+            cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (f"{ip}|{email}",))
 
 
 def _safe_next_url(raw: str | None, default: str) -> str:
@@ -75,7 +89,7 @@ def login():
 
         email = (request.form.get("email") or "").strip().lower()
         password = request.form.get("password") or ""
-        _record_ip_attempt(ip)
+        _record_ip_attempt(ip, email)
 
         user = query_one(
             """
@@ -87,28 +101,30 @@ def login():
             (email,),
         )
 
-        if user and user["locked_until"] and user["locked_until"] > utc_now():
-            log_audit("login_blocked_locked", "user", user["id"], actor_id=user["id"], actor_email=email)
+        # Always run scrypt check regardless of account existence/throttle so timing stays constant
+        candidate_hash = user["password_hash"] if user else _DUMMY_SCRYPT_HASH
+        pw_ok = verify_password(candidate_hash, password)
+
+        if _is_pair_rate_limited(ip, email):
+            log_audit("login_blocked_pair_throttle", "user", user["id"] if user else email, actor_id=user["id"] if user else None, actor_email=email)
             return render_template("login.html", error=UNIFORM_LOGIN_ERROR), 401
 
-        if not user or user["status"] != "active" or not verify_password(user["password_hash"], password):
+        if not user or user["status"] != "active" or not pw_ok:
             if user:
                 fails = (user["failed_login_attempts"] or 0) + 1
-                lock_until = utc_now() + timedelta(minutes=5) if fails >= 5 else None
                 with db_cursor(commit=True) as cur:
                     cur.execute(
-                        "UPDATE users SET failed_login_attempts = %s, locked_until = %s WHERE id = %s",
-                        (fails, lock_until, user["id"]),
+                        "UPDATE users SET failed_login_attempts = %s WHERE id = %s",
+                        (fails, user["id"]),
                     )
             log_audit("login_failed", "user", user["id"] if user else email, actor_email=email)
-            error = UNIFORM_LOGIN_ERROR
-            return render_template("login.html", error=error), 401
+            return render_template("login.html", error=UNIFORM_LOGIN_ERROR), 401
 
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
                 UPDATE users
-                SET failed_login_attempts = 0, locked_until = NULL, last_login_at = (NOW() AT TIME ZONE 'UTC')
+                SET failed_login_attempts = 0, locked_until = NULL, last_login_at = NOW()
                 WHERE id = %s
                 """,
                 (user["id"],),
@@ -120,6 +136,8 @@ def login():
         session.permanent = True
 
         log_audit("login_success", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
+        if user.get("force_pw_change"):
+            return redirect(url_for("auth.change_password_page"))
         default_url = "/portal" if user["designation_code"] == "client" else "/"
         return redirect(_safe_next_url(request.args.get("next"), default_url))
 
@@ -128,6 +146,8 @@ def login():
 
 @auth_bp.route("/logout", methods=["GET", "POST"])
 def logout():
+    if request.method == "GET" and not current_app.config.get("TESTING"):
+        return jsonify({"error": "Method not allowed; submit POST /logout"}), 405
     user = getattr(g, "current_user", None)
     if user:
         log_audit("logout", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
@@ -151,10 +171,15 @@ def api_nav():
     items = get_user_nav_items(user)
     unread = query_one(
         """
-        SELECT COUNT(*) AS c FROM notifications
-        WHERE is_read = FALSE AND (user_id = %s OR role_code = %s)
+        SELECT COUNT(*) AS c FROM notifications n
+        WHERE n.is_read = FALSE
+          AND (n.user_id = %s OR n.role_code = %s)
+          AND NOT EXISTS (
+              SELECT 1 FROM notification_reads nr
+              WHERE nr.notification_id = n.id AND nr.user_id = %s
+          )
         """,
-        (user["id"], user["designation_code"]),
+        (user["id"], user["designation_code"], user["id"]),
     )
     pending_appr = 0
     if user["designation_code"] in ("owner", "accounts", "pm"):
@@ -193,13 +218,18 @@ def api_notifications():
     user = g.current_user
     rows = query_all(
         """
-        SELECT id, title, body, link, severity, is_read, created_at
-        FROM notifications
-        WHERE user_id = %s OR role_code = %s
-        ORDER BY created_at DESC
+        SELECT n.id, n.title, n.body, n.link, n.severity,
+               (n.is_read OR EXISTS (
+                   SELECT 1 FROM notification_reads nr
+                   WHERE nr.notification_id = n.id AND nr.user_id = %s
+               )) AS is_read,
+               n.created_at
+        FROM notifications n
+        WHERE n.user_id = %s OR n.role_code = %s
+        ORDER BY n.created_at DESC
         LIMIT 20
         """,
-        (user["id"], user["designation_code"]),
+        (user["id"], user["id"], user["designation_code"]),
     )
     approvals = []
     if user["designation_code"] in ("owner", "accounts", "pm"):
@@ -218,11 +248,20 @@ def api_notifications():
 @require_login
 def api_notifications_read(nid: int):
     user = g.current_user
+    notif = query_one(
+        "SELECT id, user_id, role_code FROM notifications WHERE id = %s AND (user_id = %s OR role_code = %s)",
+        (nid, user["id"], user["designation_code"]),
+    )
+    if not notif:
+        return jsonify({"error": "Notification not found"}), 404
     with db_cursor(commit=True) as cur:
-        cur.execute(
-            "UPDATE notifications SET is_read = TRUE WHERE id = %s AND (user_id = %s OR role_code = %s)",
-            (nid, user["id"], user["designation_code"]),
-        )
+        if notif["user_id"] == user["id"]:
+            cur.execute("UPDATE notifications SET is_read = TRUE WHERE id = %s", (nid,))
+        else:
+            cur.execute(
+                "INSERT INTO notification_reads (notification_id, user_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (nid, user["id"]),
+            )
     return jsonify({"ok": True})
 
 
@@ -247,3 +286,31 @@ def api_change_password():
     session["session_version"] = int(sv)
     log_audit("password_changed", "user", user["id"])
     return jsonify({"ok": True})
+
+
+@auth_bp.route("/change-password", methods=["GET", "POST"])
+@require_login
+def change_password_page():
+    user = g.current_user
+    if request.method == "POST":
+        cur_pw = request.form.get("current_password") or ""
+        new_pw = request.form.get("new_password") or ""
+        confirm_pw = request.form.get("confirm_password") or ""
+        if len(new_pw) < 10:
+            return render_template("change_password.html", error="New password must be at least 10 characters."), 400
+        if new_pw != confirm_pw:
+            return render_template("change_password.html", error="New passwords do not match."), 400
+        if not verify_password(user["password_hash"], cur_pw):
+            return render_template("change_password.html", error="Current password is incorrect."), 401
+        new_hash = hash_password(new_pw)
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                "UPDATE users SET password_hash = %s, force_pw_change = FALSE, session_version = session_version + 1 WHERE id = %s RETURNING session_version",
+                (new_hash, user["id"]),
+            )
+            sv = cur.fetchone()["session_version"]
+        session["session_version"] = int(sv)
+        log_audit("password_changed", "user", user["id"])
+        dest = "/portal" if user.get("designation_code") == "client" else "/"
+        return redirect(dest)
+    return render_template("change_password.html", error=None)

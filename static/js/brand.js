@@ -58,11 +58,15 @@
       }).catch(function () {});
     }
   };
+  document.addEventListener('click', function (ev) {
+    var copyBtn = ev.target && ev.target.closest && ev.target.closest('.sz-code-copy');
+    if (copyBtn) window.szCopyCode(copyBtn);
+  });
 
   function esc(t) {
     var d = document.createElement('div');
     d.textContent = t == null ? '' : String(t);
-    return d.innerHTML.replace(/"/g, '&quot;');
+    return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   window.szEsc = esc;
 
@@ -161,7 +165,7 @@
             '<button class="sz-drop-item" type="button" onclick="if(window.openSzCommand)window.openSzCommand();"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
             '<button class="sz-drop-item" type="button" id="br-theme"><span>Toggle Light / Dark</span></button>' +
             '<div class="sz-drop-div"></div>' +
-            '<a class="sz-drop-item" href="/logout" style="color:var(--br-out);"><span>Sign Out</span>' + svg('logout', 14) + '</a>' +
+            '<form method="POST" action="/logout" style="margin:0;"><input type="hidden" name="csrf_token" value="' + esc(csrfToken()) + '"><button class="sz-drop-item" type="submit" style="width:100%;color:var(--br-out);"><span>Sign Out</span>' + svg('logout', 14) + '</button></form>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -742,7 +746,7 @@ window.szOpenCustomFields = async function (entityType, entityId, label) {
       if (f.field_type === 'select' && Array.isArray(f.options_json) && f.options_json.length) {
         input = '<select class="br-input" name="' + esc(f.field_key) + '"' + req + '><option value="">—</option>' +
           f.options_json.map(function (o) { return '<option value="' + esc(o) + '"' + (cur === o ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>';
-      } else if (f.field_type === 'checkbox') {
+      } else if (f.field_type === 'checkbox' || f.field_type === 'boolean') {
         input = '<label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" name="' + esc(f.field_key) + '"' + (cur === 'true' ? ' checked' : '') + '> Enabled</label>';
       } else {
         var t = (f.field_type === 'number' || f.field_type === 'date' || f.field_type === 'url') ? f.field_type : 'text';
@@ -755,7 +759,7 @@ window.szOpenCustomFields = async function (entityType, entityId, label) {
       fields.forEach(function (f) {
         var el = form.elements[f.field_key];
         if (!el) return;
-        payload[f.field_key] = f.field_type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
+        payload[f.field_key] = (f.field_type === 'checkbox' || f.field_type === 'boolean') ? (el.checked ? 'true' : 'false') : el.value;
       });
       var sr = await window.szFetch('/settings/api/custom-fields/' + encodeURIComponent(entityType) + '/' + Number(entityId), {
         method: 'POST',

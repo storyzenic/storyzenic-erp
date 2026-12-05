@@ -112,11 +112,19 @@ def test_login_rate_limit_is_postgres_backed_and_uniform(app, client):
         ctx.pop()
 
 
-def test_proxyfix_wraps_wsgi_app(app):
+def test_proxyfix_wraps_wsgi_app(app, monkeypatch):
     from werkzeug.middleware.proxy_fix import ProxyFix
+    from app import create_app
 
-    assert isinstance(app.wsgi_app, ProxyFix)
-    assert app.wsgi_app.x_for == 1 and app.wsgi_app.x_proto == 1 and app.wsgi_app.x_host == 1
+    db_url = app.config["DATABASE_URL"]
+    monkeypatch.delenv("TRUST_PROXY", raising=False)
+    app_default = create_app({"TESTING": True, "DATABASE_URL": db_url})
+    assert not isinstance(app_default.wsgi_app, ProxyFix)
+
+    monkeypatch.setenv("TRUST_PROXY", "1")
+    app_proxied = create_app({"TESTING": True, "DATABASE_URL": db_url})
+    assert isinstance(app_proxied.wsgi_app, ProxyFix)
+    assert app_proxied.wsgi_app.x_for == 1 and app_proxied.wsgi_app.x_proto == 1 and app_proxied.wsgi_app.x_host == 1
 
 
 def test_crypto_vault_multifernet_rotation(monkeypatch):
@@ -407,7 +415,7 @@ def test_user_deactivation_revokes_mcp_telegram_slack_calendar_tokens(app, clien
             uid = cur.fetchone()["id"]
             raw, pref, hsh = generate_mcp_token()
             cur.execute(
-                "INSERT INTO mcp_tokens (label, user_id, token_prefix, token_hash, allowed_tools, created_by) VALUES ('OffboardTok', %s, %s, %s, ARRAY['list_deliverables'], %s)",
+                "INSERT INTO mcp_tokens (label, user_id, token_prefix, token_hash, allowed_tools, created_by) VALUES ('OffboardTok', %s, %s, %s, ARRAY['get_production_board'], %s)",
                 (uid, pref, hsh, uid),
             )
             cur.execute("INSERT INTO telegram_user_links (user_id, telegram_user_id) VALUES (%s, 'tg_offboard_99')", (uid,))

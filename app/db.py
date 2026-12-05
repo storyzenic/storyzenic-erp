@@ -15,6 +15,7 @@ logger = logging.getLogger("storyzenic.db")
 
 _pool: ConnectionPool | None = None
 _pool_pid: int | None = None
+_CONN_TX_DEPTH: dict[int, int] = {}
 
 
 def init_pool(database_url: str | None = None) -> ConnectionPool:
@@ -36,7 +37,7 @@ def init_pool(database_url: str | None = None) -> ConnectionPool:
         check=ConnectionPool.check_connection,
         kwargs={
             "row_factory": dict_row,
-            "options": "-c statement_timeout=15000 -c lock_timeout=5000",
+            "options": "-c statement_timeout=15000 -c lock_timeout=5000 -c timezone=UTC",
         },
     )
     _pool_pid = os.getpid()
@@ -65,6 +66,7 @@ def get_conn() -> psycopg.Connection:
 def close_conn(_exc: BaseException | None = None) -> None:
     conn = g.pop("db_conn", None)
     if conn is not None:
+        _CONN_TX_DEPTH.pop(id(conn), None)
         try:
             if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                 conn.rollback()
@@ -76,14 +78,34 @@ def close_conn(_exc: BaseException | None = None) -> None:
 @contextmanager
 def db_cursor(commit: bool = False) -> Iterator[psycopg.Cursor]:
     conn = get_conn()
+    conn_key = id(conn)
+    depth = _CONN_TX_DEPTH.get(conn_key, 0)
+    _CONN_TX_DEPTH[conn_key] = depth + 1
+    sp_name = f"sz_sp_{depth}" if depth > 0 else None
     with conn.cursor() as cur:
         try:
+            if sp_name:
+                cur.execute(f"SAVEPOINT {sp_name}")
             yield cur
-            if commit:
+            if sp_name:
+                cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+            elif commit:
                 conn.commit()
         except Exception:
-            conn.rollback()
+            if sp_name:
+                try:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    conn.rollback()
+            else:
+                conn.rollback()
             raise
+        finally:
+            if depth == 0:
+                _CONN_TX_DEPTH.pop(conn_key, None)
+            else:
+                _CONN_TX_DEPTH[conn_key] = depth
 
 
 def query_all(sql: str, params: tuple[Any, ...] | dict[str, Any] | None = None) -> list[dict[str, Any]]:

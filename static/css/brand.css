@@ -721,7 +721,8 @@ body.br-side.br-side-mini { --br-side-w: 70px; }
   body.br-side-open .br-side-nav { transform: none; }
   body.br-side-open .br-side-back { display: block; position: fixed; inset: 0; z-index: 94; background: rgba(0, 0, 0, 0.55); }
   .br-burger { display: inline-flex; }
-  .br-user, .sz-cmd-pill { display: none; }
+  .sz-cmd-pill span, .sz-cmd-pill kbd, #sz-dhaka-clock { display: none; }
+  .br-user { display: inline-flex; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 
 /* Modal & Command Palette */
@@ -1053,21 +1054,21 @@ html[data-theme="light"] th {
 }
 
 @media (max-width: 768px) {
-  .sz-topbar {
+  .br-header, .sz-topbar {
     flex-wrap: wrap;
     gap: 8px;
     padding: 10px 12px !important;
     height: auto !important;
   }
-  .sz-topbar-right, .sz-page-head, .sz-tabs, .sz-toolbar, .br-header-actions {
+  .br-top-right, .sz-topbar-right, .sz-page-head, .sz-tabs, .sz-toolbar, .br-header-actions {
     flex-wrap: wrap !important;
     gap: 6px !important;
     max-width: 100% !important;
   }
-  .sz-content {
+  .sz-main, .sz-content {
     padding: 12px !important;
   }
-  .sz-grid-2, .sz-grid-3, .sz-grid-4, .sz-kpi-grid, .sz-form-grid, .sz-kanban-board, .studio-metrics-grid {
+  .sz-split, .sz-two-col, .sz-grid-2, .sz-grid-3, .sz-grid-4, .sz-kpi-grid, .sz-form-grid, .sz-kanban-board, .studio-metrics-grid {
     grid-template-columns: 1fr !important;
     max-width: 100% !important;
   }

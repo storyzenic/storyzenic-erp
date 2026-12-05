@@ -25,7 +25,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-storyzenic}:${POSTGRES_PASSWORD:-storyzenic_dev_pass}@postgres:5432/${POSTGRES_DB:-storyzenic_erp}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5050}
     ports:
-      - "5050:5000"
+      - "127.0.0.1:5050:5000"
     depends_on:
       postgres:
         condition: service_healthy

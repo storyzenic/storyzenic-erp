@@ -61,7 +61,7 @@
           <td>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <button class="br-btn" type="button" data-action="open-portal-review" data-id="{{ d.id }}" data-title="{{ d.title }}">Pin Note ({{ (comments_by_deliv.get(d.id, [])) | length }})</button>
-              {% if d.stage in ['client_review', 'internal_qc'] %}
+              {% if d.stage == 'client_review' %}
               <button class="br-btn br-btn-success" onclick="decideCut({{ d.id }}, 'approve')">Approve Cut</button>
               <button class="br-btn br-btn-warn" onclick="decideCut({{ d.id }}, 'revision')">Request Revision</button>
               {% elif d.stage == 'final_delivery' %}

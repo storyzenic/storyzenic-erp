@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from typing import Any
 import uuid
 
 from flask import Blueprint, g, jsonify, render_template, request
 
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
-from app.rbac import require_module
+from app.rbac import has_permission, require_module
 from app.settings_engine import get_setting
 from app.utils import d2, d4, is_valid_external_link, utc_now
 
@@ -26,6 +27,29 @@ STAGES = [
 ]
 STAGE_KEYS = [s[0] for s in STAGES]
 
+_EDITOR_STAGE_TRANSITIONS: dict[str, set[str]] = {
+    "footage_received": {"rough_cut"},
+    "rough_cut": {"sound_color", "footage_received"},
+    "sound_color": {"internal_qc", "rough_cut"},
+    "internal_qc": {"client_review", "revisions", "sound_color"},
+    "client_review": {"revisions"},
+    "revisions": {"internal_qc", "client_review", "final_delivery"},
+    "final_delivery": set(),
+}
+
+
+def can_access_deliverable(user: dict[str, Any] | None, deliv: dict[str, Any] | None) -> bool:
+    """Enforce assignment scoping for editors and client scoping for portal users."""
+    if not user or not deliv:
+        return False
+    role = user.get("designation_code")
+    if role == "editor":
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        return bool(emp and deliv.get("assigned_editor_id") == emp["id"])
+    if role == "client":
+        return bool(user.get("client_id") and deliv.get("client_id") == user["client_id"])
+    return True
+
 
 @production_bp.route("/production")
 @require_module("production", "view")
@@ -34,9 +58,26 @@ def production_board():
     emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
     where_clause = ""
     params: tuple = ()
-    if user["designation_code"] == "editor" and emp:
+    if user["designation_code"] == "editor":
         where_clause = "WHERE d.assigned_editor_id = %s"
-        params = (emp["id"],)
+        params = (emp["id"] if emp else -1,)
+
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = min(200, max(10, int(request.args.get("per_page", 100))))
+    except (TypeError, ValueError):
+        per_page = 100
+    offset = (page - 1) * per_page
+
+    cnt_row = query_one(f"SELECT COUNT(*) AS c FROM deliverables d {where_clause}", params)
+    total_deliverables = int(cnt_row["c"] or 0) if cnt_row else 0
+    total_pages = max(1, (total_deliverables + per_page - 1) // per_page)
+    if page > total_pages:
+        page = total_pages
+        offset = (page - 1) * per_page
 
     deliverables = query_all(
         f"""
@@ -51,38 +92,62 @@ def production_board():
         LEFT JOIN contract_versions cv ON cv.contract_id = ctr.id AND cv.version_number = ctr.current_version
         {where_clause}
         ORDER BY d.due_at ASC, d.id DESC
+        LIMIT %s OFFSET %s
         """,
-        params,
+        (*params, per_page, offset),
     )
-    links = query_all("SELECT * FROM asset_links ORDER BY created_at DESC")
+    deliv_ids = [d["id"] for d in deliverables]
+    if deliv_ids:
+        links = query_all(
+            "SELECT * FROM asset_links WHERE deliverable_id = ANY(%s) ORDER BY created_at DESC",
+            (deliv_ids,),
+        )
+        review_counts_rows = query_all(
+            """
+            SELECT deliverable_id,
+                   COUNT(*) AS total_comments,
+                   COUNT(*) FILTER (WHERE NOT resolved) AS unresolved_comments
+            FROM review_comments
+            WHERE deliverable_id = ANY(%s)
+            GROUP BY deliverable_id
+            """,
+            (deliv_ids,),
+        )
+    else:
+        links = []
+        review_counts_rows = []
     links_by_deliv: dict[int, list[dict]] = {}
     for lk in links:
         links_by_deliv.setdefault(lk["deliverable_id"], []).append(lk)
-
-    review_counts_rows = query_all(
-        """
-        SELECT deliverable_id,
-               COUNT(*) AS total_comments,
-               COUNT(*) FILTER (WHERE NOT resolved) AS unresolved_comments
-        FROM review_comments
-        GROUP BY deliverable_id
-        """
-    )
     review_counts = {r["deliverable_id"]: r for r in review_counts_rows}
 
     projects = query_all("SELECT p.id, p.title, c.company_name FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.status = 'active' ORDER BY p.id DESC")
     editors = query_all("SELECT id, full_name, skill_tags FROM employees WHERE status = 'active' ORDER BY full_name")
-    review_queue = query_all(
-        """
-        SELECT rc.*, d.title AS deliverable_title, d.stage AS deliverable_stage, cl.company_name AS client_name
-        FROM review_comments rc
-        JOIN deliverables d ON d.id = rc.deliverable_id
-        JOIN clients cl ON cl.id = d.client_id
-        WHERE NOT rc.resolved
-        ORDER BY rc.created_at DESC
-        LIMIT 50
-        """
-    )
+    if where_clause:
+        review_queue = query_all(
+            """
+            SELECT rc.*, d.title AS deliverable_title, d.stage AS deliverable_stage, cl.company_name AS client_name
+            FROM review_comments rc
+            JOIN deliverables d ON d.id = rc.deliverable_id
+            JOIN clients cl ON cl.id = d.client_id
+            WHERE NOT rc.resolved AND d.assigned_editor_id = %s
+            ORDER BY rc.created_at DESC
+            LIMIT 50
+            """,
+            params,
+        )
+    else:
+        review_queue = query_all(
+            """
+            SELECT rc.*, d.title AS deliverable_title, d.stage AS deliverable_stage, cl.company_name AS client_name
+            FROM review_comments rc
+            JOIN deliverables d ON d.id = rc.deliverable_id
+            JOIN clients cl ON cl.id = d.client_id
+            WHERE NOT rc.resolved
+            ORDER BY rc.created_at DESC
+            LIMIT 50
+            """
+        )
     packages = query_all("SELECT * FROM packages WHERE is_active = TRUE ORDER BY id")
     clients_list = query_all("SELECT id, company_name FROM clients ORDER BY company_name")
     return render_template(
@@ -96,6 +161,10 @@ def production_board():
         clients_list=clients_list,
         projects=projects,
         editors=editors,
+        page=page,
+        per_page=per_page,
+        total_deliverables=total_deliverables,
+        total_pages=total_pages,
     )
 
 
@@ -213,18 +282,16 @@ def _maybe_generate_editor_pay_item(cur, deliv: dict, trigger_event: str, actor_
     if amt <= Decimal("0.00"):
         return None
 
+    from app.blueprints.accounting import resolve_fx_rate
+
     curr = prof["currency"] or "BDT"
-    cur.execute("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (curr,))
-    fx_row = cur.fetchone()
-    fx_rate = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+    fx_rate = resolve_fx_rate(curr, cur=cur)
     amt_bdt = d2(amt * fx_rate)
 
     # Check Project Payout Budget Ceiling
     budget_flag = False
     if proj and d2(proj["budget_amount"]) > Decimal("0.00"):
-        cur.execute("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (proj["currency"],))
-        pfx_row = cur.fetchone()
-        pfx = d4(pfx_row["rate_to_bdt"]) if pfx_row else Decimal("1.0000")
+        pfx = resolve_fx_rate(proj["currency"], cur=cur)
         proj_rev_bdt = d2(d2(proj["budget_amount"]) * pfx)
 
         cur.execute(
@@ -268,6 +335,33 @@ def _maybe_generate_editor_pay_item(cur, deliv: dict, trigger_event: str, actor_
     return cur.fetchone()
 
 
+def _validate_stage_transition_for_actor(
+    actor: dict[str, Any] | None,
+    deliv: dict[str, Any],
+    from_stage: str,
+    to_stage: str,
+) -> tuple[dict, int] | None:
+    if not actor:
+        return {"error": "Forbidden: actor user not found"}, 403
+    role = actor.get("designation_code")
+    if role == "client":
+        if not can_access_deliverable(actor, deliv):
+            return {"error": "Forbidden: deliverable belongs to another client"}, 403
+        if from_stage != "client_review" or to_stage not in ("final_delivery", "revisions"):
+            return {"error": f"Clients can only decide deliverables during 'client_review' (currently '{from_stage}')."}, 409
+        return None
+    if has_permission(actor, "production", "approve"):
+        return None
+    if not can_access_deliverable(actor, deliv):
+        return {"error": "Forbidden: deliverable is not assigned to you"}, 403
+    allowed_targets = _EDITOR_STAGE_TRANSITIONS.get(from_stage, set())
+    if to_stage not in allowed_targets:
+        return {"error": f"Stage transition from '{from_stage}' to '{to_stage}' requires PM/Owner approval."}, 409
+    if to_stage == "final_delivery" and not (deliv.get("client_approved_at") or deliv.get("extra_revision_approved")):
+        return {"error": "Client approval or PM sign-off required before final delivery."}, 409
+    return None
+
+
 def execute_stage_transition(
     deliv_id: int,
     to_stage: str,
@@ -276,71 +370,76 @@ def execute_stage_transition(
     link_url: str = "",
     version_label: str = "",
 ) -> tuple[dict, int]:
-    """Perform deliverable stage transition with Client-Wait SLA pause/resume & revision overage guard."""
+    """Perform deliverable stage transition with state machine, RBAC, SLA pause/resume & revision overage guard."""
     if to_stage not in STAGE_KEYS:
         return {"error": "Invalid target stage"}, 400
 
-    deliv = query_one(
+    actor = query_one(
         """
-        SELECT d.*, p.pm_id, cv.extra_revision_fee
-        FROM deliverables d
-        JOIN projects p ON p.id = d.project_id
-        LEFT JOIN contracts ctr ON ctr.id = p.contract_id
-        LEFT JOIN contract_versions cv ON cv.contract_id = ctr.id AND cv.version_number = ctr.current_version
-        WHERE d.id = %s
+        SELECT u.id, u.designation_id, u.client_id, d.code AS designation_code
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        WHERE u.id = %s AND u.status = 'active'
         """,
-        (deliv_id,),
+        (actor_user_id,),
     )
-    if not deliv:
-        return {"error": "Deliverable not found"}, 404
-
-    from_stage = deliv["stage"]
     lock_overage = bool(get_setting("production", "revision_overage_lock", True))
-    if lock_overage and from_stage == "revisions" and deliv["extra_revision_overage_flagged"] and not deliv["extra_revision_approved"]:
-        return {
-            "error": "Revision overage flag active: PM must approve extra revision charge before moving forward."
-        }, 409
-
-    overage_triggered = False
-    new_rev_count = deliv["revision_count"]
-    overage_flagged = deliv["extra_revision_overage_flagged"]
-    overage_approved = deliv["extra_revision_approved"]
-    new_sla_status = "delivered" if to_stage == "final_delivery" else deliv["sla_status"]
-    now_utc = utc_now()
-
-    # RecReview Dual-Deadline SLA Pause Engine
     pause_enabled = bool(get_setting("production", "sla_pause_on_client_review", True))
-    new_paused_at = deliv.get("sla_paused_at")
-    new_paused_seconds = int(deliv.get("sla_paused_seconds") or 0)
-    new_due_at = deliv["due_at"]
-
-    if pause_enabled:
-        if to_stage == "client_review" and from_stage != "client_review":
-            new_paused_at = now_utc
-        elif from_stage == "client_review" and to_stage != "client_review" and deliv.get("sla_paused_at"):
-            paused_delta = max(0, int((now_utc - deliv["sla_paused_at"]).total_seconds()))
-            new_paused_seconds += paused_delta
-            new_due_at = deliv["due_at"] + timedelta(seconds=paused_delta)
-            new_paused_at = None
-        elif to_stage == "final_delivery":
-            new_paused_at = None
+    now_utc = utc_now()
+    overage_triggered = False
 
     with db_cursor(commit=True) as cur:
-        cur.execute("SELECT id, stage, revision_count, extra_revision_overage_flagged, extra_revision_approved FROM deliverables WHERE id = %s FOR UPDATE", (deliv_id,))
+        cur.execute("SELECT * FROM deliverables WHERE id = %s FOR UPDATE", (deliv_id,))
         locked_d = cur.fetchone()
         if not locked_d:
             return {"error": "Deliverable not found"}, 404
+        cur.execute(
+            """
+            SELECT p.pm_id, cv.extra_revision_fee
+            FROM projects p
+            LEFT JOIN contracts ctr ON ctr.id = p.contract_id
+            LEFT JOIN contract_versions cv ON cv.contract_id = ctr.id AND cv.version_number = ctr.current_version
+            WHERE p.id = %s
+            """,
+            (locked_d["project_id"],),
+        )
+        proj_meta = cur.fetchone() or {}
+
         from_stage = locked_d["stage"]
+        gate_err_locked = _validate_stage_transition_for_actor(actor, locked_d, from_stage, to_stage)
+        if gate_err_locked:
+            return gate_err_locked
         if lock_overage and from_stage == "revisions" and locked_d["extra_revision_overage_flagged"] and not locked_d["extra_revision_approved"]:
             return {"error": "Revision overage flag active: PM must approve extra revision charge before moving forward."}, 409
-        # Increment revision counter on transition into revisions (client_review or internal_qc -> revisions)
-        if from_stage in ("client_review", "internal_qc") and to_stage == "revisions":
-            new_rev_count = (deliv["revision_count"] or 0) + 1
-            if new_rev_count > (deliv["included_revisions_snapshot"] or 0):
+
+        new_rev_count = locked_d["revision_count"]
+        overage_flagged = locked_d["extra_revision_overage_flagged"]
+        overage_approved = locked_d["extra_revision_approved"]
+        new_sla_status = "delivered" if to_stage == "final_delivery" else locked_d["sla_status"]
+
+        # RecReview Dual-Deadline SLA Pause Engine calculated strictly under row lock
+        new_paused_at = locked_d.get("sla_paused_at")
+        new_paused_seconds = int(locked_d.get("sla_paused_seconds") or 0)
+        new_due_at = locked_d["due_at"]
+        if pause_enabled:
+            if to_stage == "client_review" and from_stage != "client_review":
+                new_paused_at = now_utc
+            elif from_stage == "client_review" and to_stage != "client_review" and locked_d.get("sla_paused_at"):
+                paused_delta = max(0, int((now_utc - locked_d["sla_paused_at"]).total_seconds()))
+                new_paused_seconds += paused_delta
+                new_due_at = locked_d["due_at"] + timedelta(seconds=paused_delta)
+                new_paused_at = None
+            elif to_stage == "final_delivery":
+                new_paused_at = None
+
+        # Increment client revision counter only on client_review -> revisions (never on internal_qc)
+        if from_stage == "client_review" and to_stage == "revisions":
+            new_rev_count = (locked_d["revision_count"] or 0) + 1
+            if new_rev_count > (locked_d["included_revisions_snapshot"] or 0):
                 overage_triggered = True
                 overage_flagged = True
                 overage_approved = False
-                fee = d2(deliv.get("extra_revision_fee") or 150)
+                fee = d2(proj_meta.get("extra_revision_fee") or 150)
                 cur.execute(
                     """
                     INSERT INTO revisions (deliverable_id, round_number, requested_by_type, requested_by_id, notes, is_overage, overage_fee)
@@ -349,12 +448,12 @@ def execute_stage_transition(
                     (deliv_id, new_rev_count, actor_user_id, note or "Extra revision round", fee),
                 )
                 push_notification(
-                    title=f"Revision Overage Flag: {deliv['title']}",
-                    body=f"Round {new_rev_count} exceeds contract limit ({deliv['included_revisions_snapshot']}). PM approval required.",
+                    title=f"Revision Overage Flag: {locked_d['title']}",
+                    body=f"Round {new_rev_count} exceeds contract limit ({locked_d['included_revisions_snapshot']}). PM approval required.",
                     link="/production",
                     severity="danger",
-                    user_id=deliv["pm_id"],
-                    role_code="pm" if not deliv["pm_id"] else None,
+                    user_id=proj_meta.get("pm_id"),
+                    role_code="pm" if not proj_meta.get("pm_id") else None,
                     commit=False,
                 )
             else:
@@ -377,8 +476,8 @@ def execute_stage_transition(
                 sla_paused_at = %s,
                 sla_paused_seconds = %s,
                 due_at = %s,
-                delivered_at = CASE WHEN %s = 'final_delivery' THEN COALESCE(delivered_at, NOW() AT TIME ZONE 'UTC') ELSE delivered_at END,
-                updated_at = (NOW() AT TIME ZONE 'UTC')
+                delivered_at = CASE WHEN %s = 'final_delivery' THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+                updated_at = NOW()
             WHERE id = %s
             RETURNING *
             """,
@@ -417,13 +516,13 @@ def execute_stage_transition(
         "deliverable_stage_changed",
         "deliverable",
         deliv_id,
-        old_data={"stage": from_stage, "revision_count": deliv["revision_count"]},
+        old_data={"stage": from_stage, "revision_count": locked_d["revision_count"]},
         new_data={"stage": to_stage, "revision_count": new_rev_count, "overage_triggered": overage_triggered, "sla_paused_seconds": new_paused_seconds},
     )
     from app.automation_engine import trigger_automations
     trigger_automations(
         "deliverable.stage_changed",
-        {"entity_type": "deliverable", "entity_id": deliv_id, "deliverable_id": deliv_id, "title": updated["title"], "from_stage": from_stage, "stage": to_stage, "to_stage": to_stage, "owner_id": deliv["pm_id"]},
+        {"entity_type": "deliverable", "entity_id": deliv_id, "deliverable_id": deliv_id, "title": updated["title"], "from_stage": from_stage, "stage": to_stage, "to_stage": to_stage, "owner_id": proj_meta.get("pm_id")},
         idempotency_key_base=f"deliv.stage:{deliv_id}:{to_stage}:{new_rev_count}",
     )
     return {"ok": True, "deliverable": updated, "overage_triggered": overage_triggered, "sla_paused_seconds": new_paused_seconds}, 200
@@ -495,6 +594,11 @@ def api_add_asset_link(deliv_id: int):
     """Links-only policy: strictly forbid binary video file uploads and store validated external URLs."""
     if request.files:
         return jsonify({"error": "Links-only policy: binary file uploads are forbidden. Paste a Drive/Dropbox/Frame.io URL."}), 400
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    if not deliv:
+        return jsonify({"error": "Deliverable not found"}), 404
+    if not can_access_deliverable(g.current_user, deliv):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     data = request.get_json(silent=True) or {}
     url = (data.get("url") or "").strip()
     kind = data.get("link_kind", "review_v")
@@ -547,8 +651,16 @@ def parse_timecode_sec(raw_tc: Any) -> tuple[float, str]:
 @production_bp.route("/production/api/deliverables/<int:deliv_id>/log-hours", methods=["POST"])
 @require_module("production", "edit")
 def api_log_deliverable_hours(deliv_id: int):
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    if not deliv:
+        return jsonify({"error": "Deliverable not found"}), 404
+    if not can_access_deliverable(g.current_user, deliv):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     data = request.get_json(silent=True) or {}
-    hrs = d2(data.get("hours") or 0)
+    try:
+        hrs = d2(data.get("hours") or 0)
+    except (InvalidOperation, ValueError, TypeError):
+        return jsonify({"error": "Valid numeric hours value required"}), 400
     if hrs <= 0:
         return jsonify({"error": "Positive hours value required"}), 400
     with db_cursor(commit=True) as cur:
@@ -571,9 +683,11 @@ def api_log_deliverable_hours(deliv_id: int):
 @production_bp.route("/production/api/deliverables/<int:deliv_id>/review-comments", methods=["GET"])
 @require_module("production", "view")
 def api_list_review_comments(deliv_id: int):
-    deliv = query_one("SELECT id, title, stage, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    deliv = query_one("SELECT id, title, stage, client_id, assigned_editor_id FROM deliverables WHERE id = %s", (deliv_id,))
     if not deliv:
         return jsonify({"error": "Deliverable not found"}), 404
+    if not can_access_deliverable(g.current_user, deliv):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     comments = query_all(
         """
         SELECT rc.*, u.full_name AS resolved_by_name
@@ -594,6 +708,11 @@ def api_list_review_comments(deliv_id: int):
 @production_bp.route("/production/api/deliverables/<int:deliv_id>/review-comments", methods=["POST"])
 @require_module("production", "edit")
 def api_add_review_comment(deliv_id: int):
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    if not deliv:
+        return jsonify({"error": "Deliverable not found"}), 404
+    if not can_access_deliverable(g.current_user, deliv):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     data = request.get_json(silent=True) or {}
     body = (data.get("body") or "").strip()
     if not body:
@@ -619,6 +738,19 @@ def api_add_review_comment(deliv_id: int):
 @production_bp.route("/production/api/review-comments/<int:comment_id>/resolve", methods=["POST"])
 @require_module("production", "edit")
 def api_resolve_review_comment(comment_id: int):
+    existing = query_one(
+        """
+        SELECT rc.id, d.assigned_editor_id, d.client_id
+        FROM review_comments rc
+        JOIN deliverables d ON d.id = rc.deliverable_id
+        WHERE rc.id = %s
+        """,
+        (comment_id,),
+    )
+    if not existing:
+        return jsonify({"error": "Comment not found"}), 404
+    if not can_access_deliverable(g.current_user, existing):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     data = request.get_json(silent=True) or {}
     resolved = bool(data.get("resolved", True))
     with db_cursor(commit=True) as cur:
@@ -644,6 +776,11 @@ def api_resolve_review_comment(comment_id: int):
 @require_module("production", "edit")
 def api_convert_comments_to_revision(deliv_id: int):
     """Aggregate unresolved timecoded comments and move deliverable into 'revisions' round."""
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    if not deliv:
+        return jsonify({"error": "Deliverable not found"}), 404
+    if not can_access_deliverable(g.current_user, deliv):
+        return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
     unresolved = query_all(
         "SELECT timecode_label, category, body FROM review_comments WHERE deliverable_id = %s AND NOT resolved ORDER BY timecode_sec ASC, id ASC",
         (deliv_id,),

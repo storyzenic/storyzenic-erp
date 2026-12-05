@@ -13,13 +13,15 @@ from decimal import Decimal
 import logging
 import os
 import time
+from typing import Any
 import uuid
 
 from dotenv import load_dotenv
 
-from app.adapters import refresh_expiring_oauth_tokens
+from app.adapters import process_queued_integration_events, refresh_expiring_oauth_tokens
 from app.audit import push_notification
 from app.automation_engine import process_pending_automation_runs, trigger_automations
+from app.blueprints.attendance import recompute_attendance_day
 from app.db import db_cursor, init_pool, query_all, query_one
 from app.settings_engine import get_setting
 from app.utils import d2, d4, today_dhaka, utc_now
@@ -138,6 +140,8 @@ def run_subscription_alerts() -> int:
 
 def run_monthly_retainer_drafts(target_date: date | None = None) -> int:
     """Generate draft monthly retainer invoices awaiting Accounts review/send (idempotent per contract+month)."""
+    from app.blueprints.accounting import MissingFXRateError, resolve_fx_rate
+
     d = target_date or today_dhaka()
     month_tag = d.strftime("%Y%m")
     contracts = query_all(
@@ -146,19 +150,31 @@ def run_monthly_retainer_drafts(target_date: date | None = None) -> int:
                cv.monthly_fee, cv.currency
         FROM contracts c
         JOIN contract_versions cv ON cv.contract_id = c.id AND cv.version_number = c.current_version
-        WHERE c.status = 'active' AND cv.billing_type = 'retainer' AND cv.monthly_fee > 0
-        """
+        WHERE c.status = 'active'
+          AND cv.billing_type = 'retainer'
+          AND cv.monthly_fee > 0
+          AND (cv.start_date IS NULL OR cv.start_date <= %s)
+          AND (cv.end_date IS NULL OR cv.end_date >= %s)
+        """,
+        (d, d.replace(day=1)),
     )
     created = 0
     for c in contracts:
         inv_num = f"RET-{month_tag}-{c['contract_id']}"
         if query_one("SELECT id FROM invoices WHERE invoice_number = %s", (inv_num,)):
             continue
-        fx_row = query_one(
-            "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1",
-            (c["currency"],),
-        )
-        fx = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+        try:
+            fx = resolve_fx_rate(c["currency"], as_of=d)
+        except MissingFXRateError as exc:
+            logger.error("Skipping retainer draft %s: %s", inv_num, exc)
+            push_notification(
+                title=f"Missing FX Rate for Retainer {c['contract_code']}",
+                body=str(exc),
+                link="/accounting#fx",
+                severity="danger",
+                role_code="accounts",
+            )
+            continue
         amt = d2(c["monthly_fee"])
         amt_bdt = d2(amt * fx)
         with db_cursor(commit=True) as cur:
@@ -217,15 +233,79 @@ def run_overdue_invoice_automations() -> int:
     return fired
 
 
+def run_daily_absent_materialization(target_date: date | None = None) -> int:
+    """Materialize attendance_days for yesterday for active device-tracked employees so absences & missing_out trigger payroll rules."""
+    work_date = target_date or (today_dhaka() - timedelta(days=1))
+    employees = query_all(
+        """
+        SELECT e.id, e.start_date
+        FROM employees e
+        LEFT JOIN attendance_days ad
+          ON ad.employee_id = e.id AND ad.work_date = %s
+        WHERE e.status = 'active'
+          AND e.attendance_mode = 'device'
+          AND (e.start_date IS NULL OR e.start_date <= %s)
+          AND (
+              ad.id IS NULL
+              OR (ad.locked_by_payroll = FALSE AND ad.first_in_utc IS NOT NULL AND ad.last_out_utc = ad.first_in_utc AND ad.status IN ('present', 'late'))
+          )
+        """,
+        (work_date, work_date),
+    )
+    if not employees:
+        return 0
+    materialized = 0
+    with db_cursor(commit=True) as cur:
+        for emp in employees:
+            recompute_attendance_day(cur, emp["id"], work_date)
+            materialized += 1
+    return materialized
+
+
+def cleanup_stale_login_attempts() -> int:
+    """Prune stale login throttling rows in worker instead of per-POST DELETE lock contention (M12)."""
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM login_attempts WHERE attempted_at < NOW() - INTERVAL '1 day'")
+        return cur.rowcount or 0
+
+
+def _run_step(name: str, fn) -> Any:
+    try:
+        return fn()
+    except Exception:
+        logger.exception("Worker step '%s' failed; isolating failure so remaining steps execute", name)
+        return None
+
+
 def run_once() -> None:
-    sla = run_sla_check()
-    stale = run_device_health_check()
-    subs = run_subscription_alerts()
-    rets = run_monthly_retainer_drafts()
-    inv_auto = run_overdue_invoice_automations()
-    auto_q = process_pending_automation_runs()
-    oauth_ref = refresh_expiring_oauth_tokens()
-    logger.info("Worker tick complete: sla=%s, stale_devices=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, oauth_ref=%s", sla, stale, subs, rets, inv_auto, auto_q, oauth_ref)
+    locked = False
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT pg_try_advisory_lock(8421001) AS acquired")
+        locked = bool(cur.fetchone()["acquired"])
+    if not locked:
+        logger.info("Worker tick skipped: another worker holds leader advisory lock 8421001")
+        return
+    try:
+        sla = _run_step("sla_check", run_sla_check)
+        stale = _run_step("device_health", run_device_health_check)
+        absent_mat = _run_step("absent_materialization", run_daily_absent_materialization)
+        subs = _run_step("subscription_alerts", run_subscription_alerts)
+        rets = _run_step("monthly_retainer_drafts", run_monthly_retainer_drafts)
+        inv_auto = _run_step("overdue_invoice_automations", run_overdue_invoice_automations)
+        auto_q = _run_step("automation_outbox", process_pending_automation_runs)
+        int_outbox = _run_step("integration_outbox", process_queued_integration_events)
+        oauth_ref = _run_step("oauth_refresh", refresh_expiring_oauth_tokens)
+        purged_logins = _run_step("login_attempts_cleanup", cleanup_stale_login_attempts)
+        logger.info(
+            "Worker tick complete: sla=%s, stale_devices=%s, absent_mat=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, purged_logins=%s",
+            sla, stale, absent_mat, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, purged_logins,
+        )
+    finally:
+        try:
+            with db_cursor(commit=True) as cur:
+                cur.execute("SELECT pg_advisory_unlock(8421001)")
+        except Exception:
+            pass
 
 
 HEARTBEAT_FILE = os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/worker_healthy")

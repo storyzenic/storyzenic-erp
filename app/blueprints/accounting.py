@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import uuid
 
 from flask import Blueprint, g, jsonify, render_template, request
@@ -15,6 +15,78 @@ from app.settings_engine import get_setting
 from app.utils import d2, d4, is_valid_external_link
 
 accounting_bp = Blueprint("accounting", __name__)
+
+SUPPORTED_CURRENCIES = ("USD", "EUR", "GBP", "BDT")
+
+
+class MissingFXRateError(ValueError):
+    """Raised when a non-BDT transaction lacks a configured FX rate."""
+
+
+def resolve_fx_rate(
+    currency: str | None,
+    as_of: date | None = None,
+    override_rate: Decimal | int | float | str | None = None,
+    cur=None,
+) -> Decimal:
+    """Resolve FX rate to BDT strictly; never fall back to 1.0 for foreign currencies."""
+    curr = (currency or "BDT").strip().upper()
+    if curr not in SUPPORTED_CURRENCIES:
+        raise ValueError(f"Unsupported currency '{curr}'")
+    if curr == "BDT":
+        if override_rate is not None and str(override_rate).strip() != "":
+            try:
+                ov = d4(override_rate)
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise ValueError("Invalid fx_rate_to_bdt") from exc
+            if ov != Decimal("1.0000"):
+                raise ValueError("BDT FX rate must equal 1.0000")
+        return Decimal("1.0000")
+
+    def _fetch_one(sql: str, params: tuple):
+        if cur is not None:
+            cur.execute(sql, params)
+            return cur.fetchone()
+        return query_one(sql, params)
+
+    if as_of is not None:
+        fx_row = _fetch_one(
+            "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s AND effective_date <= %s ORDER BY effective_date DESC LIMIT 1",
+            (curr, as_of),
+        )
+    else:
+        fx_row = _fetch_one(
+            "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1",
+            (curr,),
+        )
+
+    if override_rate is not None and str(override_rate).strip() != "":
+        try:
+            ov = d4(override_rate)
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError("Invalid fx_rate_to_bdt") from exc
+        if ov <= Decimal("0.0000"):
+            raise ValueError("fx_rate_to_bdt must be positive")
+        ref_row = fx_row or _fetch_one(
+            "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1",
+            (curr,),
+        )
+        if ref_row:
+            ref = d4(ref_row["rate_to_bdt"])
+            if ov < (ref * Decimal("0.25")) or ov > (ref * Decimal("4.00")):
+                raise ValueError(
+                    f"Manual fx_rate_to_bdt ({ov}) for {curr} is outside safe bounds relative to reference rate ({ref})."
+                )
+        return ov
+
+    if not fx_row:
+        raise MissingFXRateError(
+            f"No FX rate configured for {curr} on or before {as_of or date.today()}; configure FX rates first."
+        )
+    rate = d4(fx_row["rate_to_bdt"])
+    if rate <= Decimal("0.0000"):
+        raise MissingFXRateError(f"Configured FX rate for {curr} must be positive.")
+    return rate
 
 CHANNEL_ACCOUNT_CODE = {
     "Wise": "1020",
@@ -137,8 +209,8 @@ def compute_trial_balance() -> dict:
     rows = query_all(
         """
         SELECT a.id, a.code, a.name, a.account_type,
-               COALESCE(SUM(jl.debit_bdt), 0) AS total_debit,
-               COALESCE(SUM(jl.credit_bdt), 0) AS total_credit
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit_bdt ELSE 0 END), 0) AS total_debit,
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit_bdt ELSE 0 END), 0) AS total_credit
         FROM accounts a
         LEFT JOIN journal_lines jl ON jl.account_id = a.id
         LEFT JOIN journal_entries je ON je.id = jl.journal_entry_id AND je.status = 'posted'
@@ -159,14 +231,63 @@ def compute_trial_balance() -> dict:
 @accounting_bp.route("/accounting")
 @require_module("accounting", "view")
 def accounting_home():
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = min(200, max(10, int(request.args.get("per_page", 100))))
+    except (TypeError, ValueError):
+        per_page = 100
+    offset = (page - 1) * per_page
+
+    inv_agg = query_one(
+        """
+        SELECT COUNT(*) AS total_count,
+               COALESCE(SUM(CASE WHEN i.status <> 'voided' THEN i.total_bdt_invoice_date ELSE 0 END), 0) AS total_inv_bdt,
+               COALESCE(SUM(CASE WHEN i.status IN ('sent', 'partial') THEN GREATEST(
+                   0,
+                   i.total_bdt_invoice_date
+                   - COALESCE((SELECT SUM(p.amount_received_fx * i.fx_rate_to_bdt) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'), 0)
+                   - COALESCE((SELECT SUM(cn.amount_bdt) FROM credit_notes cn WHERE cn.invoice_id = i.id AND cn.refund_channel = 'ar_credit'), 0)
+               ) ELSE 0 END), 0) AS open_ar_bdt
+        FROM invoices i
+        """
+    )
+    pay_agg = query_one(
+        """
+        SELECT COUNT(*) AS total_count,
+               COALESCE(SUM(CASE WHEN status <> 'voided' THEN actual_bdt_received ELSE 0 END), 0) AS total_cash_bdt
+        FROM payments
+        """
+    )
+    total_invoices = int(inv_agg["total_count"] or 0) if inv_agg else 0
+    total_payments = int(pay_agg["total_count"] or 0) if pay_agg else 0
+    total_inv_bdt = d2(inv_agg["total_inv_bdt"]) if inv_agg else Decimal("0.00")
+    total_cash_bdt = d2(pay_agg["total_cash_bdt"]) if pay_agg else Decimal("0.00")
+    open_ar_bdt = d2(inv_agg["open_ar_bdt"]) if inv_agg else Decimal("0.00")
+    total_pages = max(1, (total_invoices + per_page - 1) // per_page)
+    if page > total_pages:
+        page = total_pages
+        offset = (page - 1) * per_page
+
     invoices = query_all(
         """
         SELECT i.*, c.company_name AS client_name,
-               COALESCE((SELECT SUM(p.amount_received_fx) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'), 0) AS paid_fx
+               COALESCE((SELECT SUM(p.amount_received_fx) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'), 0) AS paid_fx,
+               COALESCE((SELECT SUM(cn.amount_fx) FROM credit_notes cn WHERE cn.invoice_id = i.id AND cn.refund_channel = 'ar_credit'), 0) AS credited_fx,
+               GREATEST(
+                   0,
+                   i.total_bdt_invoice_date
+                   - COALESCE((SELECT SUM(p.amount_received_fx * i.fx_rate_to_bdt) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'), 0)
+                   - COALESCE((SELECT SUM(cn.amount_bdt) FROM credit_notes cn WHERE cn.invoice_id = i.id AND cn.refund_channel = 'ar_credit'), 0)
+               ) AS open_ar_bdt
         FROM invoices i
         JOIN clients c ON c.id = i.client_id
         ORDER BY i.id DESC
-        """
+        LIMIT %s OFFSET %s
+        """,
+        (per_page, offset),
     )
     payments = query_all(
         """
@@ -175,7 +296,9 @@ def accounting_home():
         JOIN invoices i ON i.id = p.invoice_id
         JOIN clients c ON c.id = i.client_id
         ORDER BY p.id DESC
-        """
+        LIMIT %s OFFSET %s
+        """,
+        (per_page, offset),
     )
     expenses = query_all(
         """
@@ -183,14 +306,16 @@ def accounting_home():
         FROM expenses e
         LEFT JOIN projects p ON p.id = e.project_id
         ORDER BY e.id DESC
-        """
+        LIMIT %s OFFSET %s
+        """,
+        (per_page, offset),
     )
     tb = compute_trial_balance()
     fx_rates = query_all(
         "SELECT DISTINCT ON (currency) currency, rate_to_bdt, effective_date FROM fx_rates ORDER BY currency, effective_date DESC"
     )
     clients = query_all("SELECT id, company_name, billing_currency FROM clients ORDER BY company_name")
-    projects = query_all("SELECT id, title, client_id, currency FROM projects ORDER BY id DESC")
+    projects = query_all("SELECT id, title, client_id, currency FROM projects ORDER BY id DESC LIMIT 200")
     profitability = query_all(
         """
         SELECT p.id, p.title, c.company_name,
@@ -200,7 +325,9 @@ def accounting_home():
         FROM projects p
         JOIN clients c ON c.id = p.client_id
         ORDER BY p.id DESC
-        """
+        LIMIT %s OFFSET %s
+        """,
+        (per_page, offset),
     )
     journal_entries = query_all(
         """
@@ -215,6 +342,14 @@ def accounting_home():
     return render_template(
         "accounting.html",
         invoices=invoices,
+        open_ar_bdt=open_ar_bdt,
+        total_inv_bdt=total_inv_bdt,
+        total_cash_bdt=total_cash_bdt,
+        total_invoices=total_invoices,
+        total_payments=total_payments,
+        page=page,
+        per_page=per_page,
+        total_pages=total_pages,
         payments=payments,
         expenses=expenses,
         tb=tb,
@@ -256,39 +391,53 @@ def api_create_invoice():
     if not query_one("SELECT id FROM clients WHERE id = %s", (client_id,)):
         return jsonify({"error": "Client not found"}), 404
 
-    currency = data.get("currency") or get_setting("accounting", "default_currency", "USD")
+    currency = (data.get("currency") or get_setting("accounting", "default_currency", "USD")).strip().upper()
     issue_date_str = data.get("issue_date") or date.today().isoformat()
-    issue_dt = date.fromisoformat(issue_date_str)
-    due_dt = date.fromisoformat(data["due_date"]) if data.get("due_date") else (issue_dt + timedelta(days=int(get_setting("clients", "default_payment_terms_days", 7))))
-    fx_rate = data.get("fx_rate_to_bdt")
-    if fx_rate is None:
-        fx_row = query_one(
-            "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s AND effective_date <= %s ORDER BY effective_date DESC LIMIT 1",
-            (currency, issue_dt),
-        )
-        fx_rate = fx_row["rate_to_bdt"] if fx_row else 1
-    fx_rate_d = d4(fx_rate)
+    try:
+        issue_dt = date.fromisoformat(issue_date_str)
+        due_dt = date.fromisoformat(data["due_date"]) if data.get("due_date") else (issue_dt + timedelta(days=int(get_setting("clients", "default_payment_terms_days", 7))))
+    except ValueError:
+        return jsonify({"error": "Invalid issue_date or due_date (expected YYYY-MM-DD)"}), 400
+    try:
+        fx_rate_d = resolve_fx_rate(currency, as_of=issue_dt, override_rate=data.get("fx_rate_to_bdt"))
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     lines = data.get("lines") or [{"description": data.get("description") or "Video Production Services", "qty": 1, "unit_price": data.get("total_amount", 1000)}]
-    total_fx = sum(d2(l.get("qty", 1)) * d2(l.get("unit_price", 0)) for l in lines)
-    if total_fx <= Decimal("0.00"):
+    subtotal_fx = sum(d2(l.get("qty", 1)) * d2(l.get("unit_price", 0)) for l in lines)
+    if subtotal_fx <= Decimal("0.00"):
         return jsonify({"error": "Invoice total must be positive"}), 400
-    total_bdt = d2(total_fx * fx_rate_d)
+    vat_mode = (data.get("vat_mode") or "export_zero_rated").strip()
+    if vat_mode not in ("export_zero_rated", "local_vat"):
+        return jsonify({"error": "Invalid vat_mode (expected export_zero_rated or local_vat)"}), 400
+    vat_pct = d2(data.get("vat_percent") if data.get("vat_percent") is not None else (get_setting("accounting", "tax_vat_percent", 0) if vat_mode == "local_vat" else 0))
+    if vat_pct < Decimal("0.00") or vat_pct > Decimal("100.00"):
+        return jsonify({"error": "vat_percent must be between 0 and 100"}), 400
+    vat_fx = d2(subtotal_fx * vat_pct / Decimal("100.00")) if vat_mode == "local_vat" else Decimal("0.00")
+    total_fx = d2(subtotal_fx + vat_fx)
+    subtotal_bdt = d2(subtotal_fx * fx_rate_d)
+    vat_bdt = d2(vat_fx * fx_rate_d)
+    total_bdt = d2(subtotal_bdt + vat_bdt)
     milestone_type = data.get("milestone_type", "one_off")
     prefix = (get_setting("accounting", "invoice_prefix", "INV") or "INV").strip()
-    inv_num = f"{prefix}-{issue_dt.strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
 
     ar_acc = query_one("SELECT id FROM accounts WHERE code = '1100'")
     rev_code = "4000" if milestone_type == "retainer" else "4010"
     rev_acc = query_one("SELECT id FROM accounts WHERE code = %s", (rev_code,))
+    vat_acc = query_one("SELECT id FROM accounts WHERE code = '2210'") if vat_bdt > Decimal("0.00") else None
 
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT nextval('invoice_number_seq') AS seq")
+        seq_val = int(cur.fetchone()["seq"])
+        inv_num = f"{prefix}-{issue_dt.strftime('%Y%m')}-{seq_val:05d}"
         cur.execute(
             """
             INSERT INTO invoices
                 (invoice_number, client_id, contract_id, project_id, milestone_type, currency,
-                 subtotal, total_amount, fx_rate_to_bdt, total_bdt_invoice_date, issue_date, due_date, status, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'sent', %s)
+                 subtotal, vat_mode, vat_percent, vat_bdt, total_amount, fx_rate_to_bdt, total_bdt_invoice_date, issue_date, due_date, status, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'sent', %s)
             RETURNING *
             """,
             (
@@ -298,7 +447,10 @@ def api_create_invoice():
                 data.get("project_id") or None,
                 milestone_type,
                 currency,
-                total_fx,
+                subtotal_fx,
+                vat_mode,
+                vat_pct,
+                vat_bdt,
                 total_fx,
                 fx_rate_d,
                 total_bdt,
@@ -316,16 +468,22 @@ def api_create_invoice():
                 (inv["id"], l.get("description", "Service"), qty, up, d2(qty * up)),
             )
 
+        inv_je_lines = [
+            {"account_id": ar_acc["id"], "debit_bdt": total_bdt, "credit_bdt": 0, "currency": currency, "amount_fx": total_fx, "fx_rate": fx_rate_d, "memo": f"AR {inv_num}"},
+        ]
+        if vat_acc and vat_bdt > Decimal("0.00"):
+            inv_je_lines.append({"account_id": rev_acc["id"], "debit_bdt": 0, "credit_bdt": subtotal_bdt, "currency": currency, "amount_fx": subtotal_fx, "fx_rate": fx_rate_d, "memo": f"Revenue {inv_num}"})
+            inv_je_lines.append({"account_id": vat_acc["id"], "debit_bdt": 0, "credit_bdt": vat_bdt, "currency": currency, "amount_fx": vat_fx, "fx_rate": fx_rate_d, "memo": f"VAT {vat_pct}% {inv_num}"})
+        else:
+            inv_je_lines.append({"account_id": rev_acc["id"], "debit_bdt": 0, "credit_bdt": total_bdt, "currency": currency, "amount_fx": total_fx, "fx_rate": fx_rate_d, "memo": f"Revenue {inv_num}"})
+
         je_id = post_balanced_journal(
             cur,
             issue_dt,
             "invoice",
             inv["id"],
             f"Invoice {inv_num} issued ({currency} {total_fx} @ {fx_rate_d})",
-            [
-                {"account_id": ar_acc["id"], "debit_bdt": total_bdt, "credit_bdt": 0, "currency": currency, "amount_fx": total_fx, "fx_rate": fx_rate_d, "memo": f"AR {inv_num}"},
-                {"account_id": rev_acc["id"], "debit_bdt": 0, "credit_bdt": total_bdt, "currency": currency, "amount_fx": total_fx, "fx_rate": fx_rate_d, "memo": f"Revenue {inv_num}"},
-            ],
+            inv_je_lines,
             g.current_user["id"],
         )
         cur.execute("UPDATE invoices SET journal_entry_id = %s WHERE id = %s", (je_id, inv["id"]))
@@ -335,116 +493,208 @@ def api_create_invoice():
     return jsonify({"ok": True, "invoice": inv}), 201
 
 
-@accounting_bp.route("/accounting/api/invoices/<int:invoice_id>/pay", methods=["POST"])
-@require_module("accounting", "edit")
-def api_settle_invoice(invoice_id: int):
-    """Settle invoice with row-level lock, overpayment guard, gateway fee & exact FX Gain/Loss."""
-    data = request.get_json(silent=True) or {}
-    channel = data.get("channel", "Wise")
-    if channel not in CHANNEL_ACCOUNT_CODE:
-        return jsonify({"error": "Invalid payment channel"}), 400
-
-    pay_date = date.fromisoformat(data.get("payment_date") or date.today().isoformat())
-    fee_bdt = d2(data.get("gateway_fee_bdt", 0))
-    actual_bdt = d2(data.get("actual_bdt_received"))
-    if actual_bdt <= Decimal("0.00") or fee_bdt < Decimal("0.00"):
-        return jsonify({"error": "actual_bdt_received must be positive and gateway_fee_bdt non-negative"}), 400
-
+def execute_invoice_settlement(
+    cur,
+    invoice_id: int,
+    channel: str,
+    pay_date: date,
+    actual_bdt: Decimal,
+    fee_bdt: Decimal,
+    amount_fx_input: Decimal | None,
+    reference_code: str,
+    actor_user_id: int,
+    allow_fx_variance_override: bool = False,
+) -> tuple[dict, int]:
+    """Execute row-locked invoice settlement; enforces AR balance, credit-note deduction & FX tolerance."""
     cash_acc = query_one("SELECT id FROM accounts WHERE code = %s", (CHANNEL_ACCOUNT_CODE[channel],))
     ar_acc = query_one("SELECT id FROM accounts WHERE code = '1100'")
     fee_acc = query_one("SELECT id FROM accounts WHERE code = '5200'")
     fx_gain_acc = query_one("SELECT id FROM accounts WHERE code = '4200'")
     fx_loss_acc = query_one("SELECT id FROM accounts WHERE code = '5300'")
 
-    with db_cursor(commit=True) as cur:
-        cur.execute("SELECT * FROM invoices WHERE id = %s FOR UPDATE", (invoice_id,))
-        inv = cur.fetchone()
-        if not inv:
-            return jsonify({"error": "Invoice not found"}), 404
-        if inv["status"] in ("paid", "voided"):
-            return jsonify({"error": f"Cannot settle invoice in status '{inv['status']}'"}), 409
+    cur.execute("SELECT * FROM invoices WHERE id = %s FOR UPDATE", (invoice_id,))
+    inv = cur.fetchone()
+    if not inv:
+        return {"error": "Invoice not found"}, 404
+    if inv["status"] in ("paid", "voided"):
+        return {"error": f"Cannot settle invoice in status '{inv['status']}'"}, 409
 
-        cur.execute(
-            "SELECT COALESCE(SUM(amount_received_fx), 0) AS fx FROM payments WHERE invoice_id = %s AND status = 'posted'",
-            (invoice_id,),
-        )
-        prev_paid_fx = d2(cur.fetchone()["fx"])
-        remaining_fx = d2(d2(inv["total_amount"]) - prev_paid_fx)
-        amount_fx = d2(data.get("amount_received_fx") or remaining_fx)
-        if amount_fx <= Decimal("0.00"):
-            return jsonify({"error": "amount_received_fx must be positive"}), 400
+    cur.execute(
+        "SELECT COALESCE(SUM(amount_received_fx), 0) AS fx FROM payments WHERE invoice_id = %s AND status = 'posted'",
+        (invoice_id,),
+    )
+    prev_paid_fx = d2(cur.fetchone()["fx"])
+    cur.execute(
+        "SELECT COALESCE(SUM(amount_fx), 0) AS fx, COALESCE(SUM(amount_bdt), 0) AS bdt FROM credit_notes WHERE invoice_id = %s AND refund_channel = 'ar_credit'",
+        (invoice_id,),
+    )
+    cn_row = cur.fetchone()
+    prev_credited_fx = d2(cn_row["fx"])
+    prev_credited_bdt = d2(cn_row["bdt"])
 
-        total_paid_fx = d2(prev_paid_fx + amount_fx)
-        if total_paid_fx > d2(inv["total_amount"]):
-            return jsonify({
-                "error": f"Overpayment rejected: remaining invoice balance is {remaining_fx} {inv['currency']}",
-                "remaining_fx": str(remaining_fx),
-            }), 400
+    remaining_fx = d2(d2(inv["total_amount"]) - prev_paid_fx - prev_credited_fx)
+    if remaining_fx <= Decimal("0.00"):
+        return {"error": "Invoice has zero remaining unpaid balance"}, 409
 
-        # Exact AR relief: on final settlement, relieve exact remaining posted AR from journal_lines
-        if total_paid_fx == d2(inv["total_amount"]):
-            cur.execute(
-                """
-                SELECT COALESCE(SUM(jl.credit_bdt), 0) AS ar_relieved
-                FROM payments p
-                JOIN journal_lines jl ON jl.journal_entry_id = p.journal_entry_id
-                WHERE p.invoice_id = %s AND p.status = 'posted' AND jl.account_id = %s
-                """,
-                (invoice_id, ar_acc["id"]),
-            )
-            prev_ar_relieved = d2(cur.fetchone()["ar_relieved"])
-            ar_relief_bdt = d2(d2(inv["total_bdt_invoice_date"]) - prev_ar_relieved)
-        else:
-            ar_relief_bdt = d2(amount_fx * d4(inv["fx_rate_to_bdt"]))
+    amount_fx = d2(amount_fx_input) if amount_fx_input is not None else remaining_fx
+    if amount_fx <= Decimal("0.00"):
+        return {"error": "amount_received_fx must be positive"}, 400
 
-        gross_settlement_bdt = d2(actual_bdt + fee_bdt)
-        fx_diff = d2(gross_settlement_bdt - ar_relief_bdt)  # >0 => FX Gain, <0 => FX Loss
+    total_settled_fx = d2(prev_paid_fx + prev_credited_fx + amount_fx)
+    if total_settled_fx > d2(inv["total_amount"]):
+        return {
+            "error": f"Overpayment rejected: remaining invoice balance is {remaining_fx} {inv['currency']}",
+            "remaining_fx": str(remaining_fx),
+        }, 400
 
-        j_lines = [
-            {"account_id": cash_acc["id"], "debit_bdt": actual_bdt, "credit_bdt": 0, "currency": "BDT", "amount_fx": actual_bdt, "fx_rate": 1, "memo": f"{channel} settlement {inv['invoice_number']}"},
-            {"account_id": ar_acc["id"], "debit_bdt": 0, "credit_bdt": ar_relief_bdt, "currency": inv["currency"], "amount_fx": amount_fx, "fx_rate": inv["fx_rate_to_bdt"], "memo": f"AR relief {inv['invoice_number']}"},
-        ]
-        if fee_bdt > Decimal("0.00"):
-            j_lines.append({"account_id": fee_acc["id"], "debit_bdt": fee_bdt, "credit_bdt": 0, "currency": "BDT", "amount_fx": fee_bdt, "fx_rate": 1, "memo": f"{channel} gateway fee"})
-        if fx_diff > Decimal("0.00"):
-            j_lines.append({"account_id": fx_gain_acc["id"], "debit_bdt": 0, "credit_bdt": fx_diff, "currency": "BDT", "amount_fx": fx_diff, "fx_rate": 1, "memo": f"FX Gain on {inv['invoice_number']}"})
-        elif fx_diff < Decimal("0.00"):
-            j_lines.append({"account_id": fx_loss_acc["id"], "debit_bdt": abs(fx_diff), "credit_bdt": 0, "currency": "BDT", "amount_fx": abs(fx_diff), "fx_rate": 1, "memo": f"FX Loss on {inv['invoice_number']}"})
-
-        new_inv_status = "paid" if total_paid_fx >= d2(inv["total_amount"]) else "partial"
-
-        je_id = post_balanced_journal(
-            cur,
-            pay_date,
-            "payment",
-            invoice_id,
-            f"Payment for {inv['invoice_number']} via {channel} (FX diff: {fx_diff} BDT)",
-            j_lines,
-            g.current_user["id"],
-        )
+    # Exact AR relief: on final settlement, relieve exact remaining posted AR from journal_lines minus ar_credits
+    if total_settled_fx == d2(inv["total_amount"]):
         cur.execute(
             """
-            INSERT INTO payments
-                (invoice_id, payment_date, channel, currency_received, amount_received_fx,
-                 actual_bdt_received, gateway_fee_bdt, fx_gain_loss_bdt, reference_code, journal_entry_id, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING *
+            SELECT COALESCE(SUM(jl.credit_bdt), 0) AS ar_relieved
+            FROM payments p
+            JOIN journal_lines jl ON jl.journal_entry_id = p.journal_entry_id
+            WHERE p.invoice_id = %s AND p.status = 'posted' AND jl.account_id = %s
             """,
-            (
-                invoice_id, pay_date, channel, inv["currency"], amount_fx,
-                actual_bdt, fee_bdt, fx_diff, (data.get("reference_code") or "").strip(), je_id, g.current_user["id"],
-            ),
+            (invoice_id, ar_acc["id"]),
         )
-        payment = cur.fetchone()
-        cur.execute("UPDATE invoices SET status = %s WHERE id = %s", (new_inv_status, invoice_id))
-        if new_inv_status == "paid":
-            cur.execute(
-                "UPDATE commissions SET status = 'earned', earned_at = (NOW() AT TIME ZONE 'UTC') WHERE invoice_id = %s AND status = 'pending'",
-                (invoice_id,),
-            )
+        prev_ar_relieved = d2(cur.fetchone()["ar_relieved"])
+        ar_relief_bdt = max(Decimal("0.00"), d2(d2(inv["total_bdt_invoice_date"]) - prev_ar_relieved - prev_credited_bdt))
+    else:
+        ar_relief_bdt = d2(amount_fx * d4(inv["fx_rate_to_bdt"]))
 
-    log_audit("invoice_settled", "payment", payment["id"], new_data={"invoice_id": invoice_id, "actual_bdt": str(actual_bdt), "fx_gain_loss_bdt": str(fx_diff)})
-    return jsonify({"ok": True, "payment": payment, "invoice_status": new_inv_status, "fx_gain_loss_bdt": str(fx_diff)}), 201
+    gross_settlement_bdt = d2(actual_bdt + fee_bdt)
+    fx_diff = d2(gross_settlement_bdt - ar_relief_bdt)
+    max_var_pct = Decimal(str(get_setting("accounting", "max_fx_variance_percent", 10.0) or 10.0))
+    variance_pct = (abs(fx_diff) / ar_relief_bdt * Decimal("100.00")) if ar_relief_bdt > Decimal("0.00") else Decimal("0.00")
+
+    if not allow_fx_variance_override and (
+        (inv["currency"] == "BDT" and fx_diff != Decimal("0.00")) or variance_pct > max_var_pct
+    ):
+        return {
+            "error": (
+                f"Settlement variance ({d2(variance_pct)}%, {fx_diff} BDT) exceeds +-{max_var_pct}% FX tolerance. "
+                "Submit as dual-control override approval (request_approval=true with reason)."
+            ),
+            "variance_percent": str(d2(variance_pct)),
+            "fx_diff_bdt": str(fx_diff),
+            "approval_required": True,
+        }, 422
+
+    j_lines = [
+        {"account_id": cash_acc["id"], "debit_bdt": actual_bdt, "credit_bdt": 0, "currency": "BDT", "amount_fx": actual_bdt, "fx_rate": 1, "memo": f"{channel} settlement {inv['invoice_number']}"},
+        {"account_id": ar_acc["id"], "debit_bdt": 0, "credit_bdt": ar_relief_bdt, "currency": inv["currency"], "amount_fx": amount_fx, "fx_rate": inv["fx_rate_to_bdt"], "memo": f"AR relief {inv['invoice_number']}"},
+    ]
+    if fee_bdt > Decimal("0.00"):
+        j_lines.append({"account_id": fee_acc["id"], "debit_bdt": fee_bdt, "credit_bdt": 0, "currency": "BDT", "amount_fx": fee_bdt, "fx_rate": 1, "memo": f"{channel} gateway fee"})
+    if fx_diff > Decimal("0.00"):
+        j_lines.append({"account_id": fx_gain_acc["id"], "debit_bdt": 0, "credit_bdt": fx_diff, "currency": "BDT", "amount_fx": fx_diff, "fx_rate": 1, "memo": f"FX Gain on {inv['invoice_number']}"})
+    elif fx_diff < Decimal("0.00"):
+        j_lines.append({"account_id": fx_loss_acc["id"], "debit_bdt": abs(fx_diff), "credit_bdt": 0, "currency": "BDT", "amount_fx": abs(fx_diff), "fx_rate": 1, "memo": f"FX Loss on {inv['invoice_number']}"})
+
+    new_inv_status = "paid" if total_settled_fx >= d2(inv["total_amount"]) else "partial"
+
+    je_id = post_balanced_journal(
+        cur,
+        pay_date,
+        "payment",
+        invoice_id,
+        f"Payment for {inv['invoice_number']} via {channel} (FX diff: {fx_diff} BDT)",
+        j_lines,
+        actor_user_id,
+    )
+    cur.execute(
+        """
+        INSERT INTO payments
+            (invoice_id, payment_date, channel, currency_received, amount_received_fx,
+             actual_bdt_received, gateway_fee_bdt, fx_gain_loss_bdt, reference_code, journal_entry_id, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING *
+        """,
+        (
+            invoice_id, pay_date, channel, inv["currency"], amount_fx,
+            actual_bdt, fee_bdt, fx_diff, reference_code, je_id, actor_user_id,
+        ),
+    )
+    payment = cur.fetchone()
+    cur.execute("UPDATE invoices SET status = %s WHERE id = %s", (new_inv_status, invoice_id))
+    if new_inv_status == "paid":
+        cur.execute(
+            "UPDATE commissions SET status = 'earned', earned_at = (NOW() AT TIME ZONE 'UTC') WHERE invoice_id = %s AND status = 'pending'",
+            (invoice_id,),
+        )
+    return {"ok": True, "payment": payment, "invoice_status": new_inv_status, "fx_gain_loss_bdt": str(fx_diff)}, 201
+
+
+@accounting_bp.route("/accounting/api/invoices/<int:invoice_id>/pay", methods=["POST"])
+@require_module("accounting", "edit")
+def api_settle_invoice(invoice_id: int):
+    """Settle invoice with row-level lock, overpayment guard, FX tolerance guard & exact FX Gain/Loss."""
+    data = request.get_json(silent=True) or {}
+    channel = data.get("channel", "Wise")
+    if channel not in CHANNEL_ACCOUNT_CODE:
+        return jsonify({"error": "Invalid payment channel"}), 400
+
+    try:
+        pay_date = date.fromisoformat(data.get("payment_date") or date.today().isoformat())
+        fee_bdt = d2(data.get("gateway_fee_bdt", 0))
+        actual_bdt = d2(data.get("actual_bdt_received"))
+        amt_fx_in = d2(data["amount_received_fx"]) if data.get("amount_received_fx") not in (None, "") else None
+    except (InvalidOperation, ValueError, TypeError):
+        return jsonify({"error": "Invalid payment_date or numeric payment amount"}), 400
+
+    if actual_bdt <= Decimal("0.00") or fee_bdt < Decimal("0.00"):
+        return jsonify({"error": "actual_bdt_received must be positive and gateway_fee_bdt non-negative"}), 400
+
+    ref_code = (data.get("reference_code") or "").strip()
+    with db_cursor(commit=True) as cur:
+        res_payload, status_code = execute_invoice_settlement(
+            cur,
+            invoice_id=invoice_id,
+            channel=channel,
+            pay_date=pay_date,
+            actual_bdt=actual_bdt,
+            fee_bdt=fee_bdt,
+            amount_fx_input=amt_fx_in,
+            reference_code=ref_code,
+            actor_user_id=g.current_user["id"],
+        )
+
+    if status_code == 422 and res_payload.get("approval_required") and data.get("request_approval"):
+        reason = (data.get("reason") or "").strip()
+        if not reason:
+            return jsonify({"error": "Dual-control FX override requires a non-empty reason."}), 400
+        approval_id = create_approval_request(
+            entity_type="fx_settlement_override",
+            entity_id=invoice_id,
+            action_type="fx_settlement_override",
+            payload={
+                "channel": channel,
+                "payment_date": pay_date.isoformat(),
+                "actual_bdt_received": str(actual_bdt),
+                "gateway_fee_bdt": str(fee_bdt),
+                "amount_received_fx": str(amt_fx_in) if amt_fx_in is not None else None,
+                "reference_code": ref_code,
+                "variance_percent": res_payload.get("variance_percent"),
+                "fx_diff_bdt": res_payload.get("fx_diff_bdt"),
+            },
+            reason=reason,
+            creator_id=g.current_user["id"],
+        )
+        return jsonify({
+            "ok": True,
+            "approval_required": True,
+            "approval_id": approval_id,
+            "status": "pending_approval",
+            "variance_percent": res_payload.get("variance_percent"),
+        }), 202
+
+    if status_code >= 400:
+        return jsonify(res_payload), status_code
+
+    payment = res_payload["payment"]
+    log_audit("invoice_settled", "payment", payment["id"], new_data={"invoice_id": invoice_id, "actual_bdt": str(actual_bdt), "fx_gain_loss_bdt": res_payload["fx_gain_loss_bdt"]})
+    return jsonify(res_payload), 201
 
 
 @accounting_bp.route("/accounting/api/invoices/<int:invoice_id>/void-request", methods=["POST"])
@@ -510,12 +760,16 @@ def api_create_expense():
     receipt_url = (data.get("receipt_url") or "").strip()
     if receipt_url and not is_valid_external_link(receipt_url):
         return jsonify({"error": "receipt_url must be a valid http/https link"}), 400
-    curr = data.get("currency", "BDT")
-    amt = d2(data.get("amount"))
+    curr = (data.get("currency") or "BDT").strip().upper()
+    try:
+        amt = d2(data.get("amount"))
+        fx_rate = resolve_fx_rate(curr, override_rate=data.get("fx_rate_to_bdt"))
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
     if amt <= 0 or not desc:
         return jsonify({"error": "description and positive amount required"}), 400
-    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (curr,))
-    fx_rate = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
     amt_bdt = d2(amt * fx_rate)
 
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5400'")
@@ -570,8 +824,10 @@ def api_pay_subscription(sub_id: int):
     sub = query_one("SELECT * FROM subscriptions WHERE id = %s", (sub_id,))
     if not sub:
         return jsonify({"error": "Subscription not found"}), 404
-    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (sub["currency"],))
-    fx_rate = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+    try:
+        fx_rate = resolve_fx_rate(sub["currency"])
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
     amt_bdt = d2(d2(sub["cost"]) * fx_rate)
 
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5100'")
@@ -636,22 +892,53 @@ def api_create_credit_note():
     data = request.get_json(silent=True) or {}
     invoice_id = data.get("invoice_id")
     reason = (data.get("reason") or "").strip()
-    amount_fx = d2(data.get("amount_fx", 0))
+    try:
+        amount_fx = d2(data.get("amount_fx", 0))
+    except (InvalidOperation, ValueError, TypeError):
+        return jsonify({"error": "Valid numeric amount_fx is required"}), 400
     refund_channel = (data.get("refund_channel") or "ar_credit").strip()
+    if refund_channel != "ar_credit" and refund_channel not in CHANNEL_ACCOUNT_CODE:
+        return jsonify({"error": "Invalid refund_channel"}), 400
     if not invoice_id or not reason or amount_fx <= Decimal("0.00"):
         return jsonify({"error": "invoice_id, positive amount_fx, and reason are required"}), 400
 
-    rev_acc = query_one("SELECT id FROM accounts WHERE code = '4010'") or query_one("SELECT id FROM accounts WHERE code = '4000'")
     ar_acc = query_one("SELECT id FROM accounts WHERE code = '1100'")
-    cr_acc = ar_acc if refund_channel == "ar_credit" else query_one("SELECT id FROM accounts WHERE code = %s", (CHANNEL_ACCOUNT_CODE.get(refund_channel, "1010"),))
+    cr_acc = ar_acc if refund_channel == "ar_credit" else query_one("SELECT id FROM accounts WHERE code = %s", (CHANNEL_ACCOUNT_CODE[refund_channel],))
 
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM invoices WHERE id = %s FOR UPDATE", (invoice_id,))
         inv = cur.fetchone()
         if not inv:
             return jsonify({"error": "Invoice not found"}), 404
-        if amount_fx > d2(inv["total_amount"]):
-            return jsonify({"error": "Credit note amount cannot exceed invoice total"}), 400
+        if inv["status"] == "voided":
+            return jsonify({"error": "Cannot issue credit note on a voided invoice"}), 409
+
+        rev_code = "4000" if inv.get("milestone_type") == "retainer" else "4010"
+        cur.execute("SELECT id FROM accounts WHERE code = %s", (rev_code,))
+        rev_acc = cur.fetchone() or query_one("SELECT id FROM accounts WHERE code = '4010'")
+
+        cur.execute("SELECT COALESCE(SUM(amount_received_fx), 0) AS fx FROM payments WHERE invoice_id = %s AND status = 'posted'", (invoice_id,))
+        paid_fx = d2(cur.fetchone()["fx"])
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(amount_fx), 0) AS all_fx,
+                   COALESCE(SUM(CASE WHEN refund_channel = 'ar_credit' THEN amount_fx ELSE 0 END), 0) AS ar_fx
+            FROM credit_notes WHERE invoice_id = %s
+            """,
+            (invoice_id,),
+        )
+        cn_totals = cur.fetchone()
+        prev_all_fx = d2(cn_totals["all_fx"])
+        prev_ar_fx = d2(cn_totals["ar_fx"])
+
+        inv_total_fx = d2(inv["total_amount"])
+        if d2(prev_all_fx + amount_fx) > inv_total_fx:
+            return jsonify({"error": "Cumulative credit notes cannot exceed invoice total"}), 400
+        if refund_channel == "ar_credit":
+            remaining_ar_fx = d2(inv_total_fx - paid_fx - prev_ar_fx)
+            if amount_fx > remaining_ar_fx:
+                return jsonify({"error": f"AR credit ({amount_fx}) exceeds remaining unpaid AR balance ({remaining_ar_fx})"}), 400
+
         fx = d4(inv["fx_rate_to_bdt"])
         amt_bdt = d2(amount_fx * fx)
         cn_num = f"CN-{date.today().strftime('%Y%m%d')}-{uuid.uuid4().hex[:5].upper()}"
@@ -679,6 +966,11 @@ def api_create_credit_note():
             (cn_num, invoice_id, inv["client_id"], inv["currency"], amount_fx, fx, amt_bdt, refund_channel, reason, je_id, g.current_user["id"]),
         )
         cn = cur.fetchone()
+        if refund_channel == "ar_credit":
+            settled_fx = d2(paid_fx + prev_ar_fx + amount_fx)
+            new_status = "paid" if settled_fx >= inv_total_fx else ("partial" if inv["status"] in ("sent", "draft") else inv["status"])
+            if new_status != inv["status"]:
+                cur.execute("UPDATE invoices SET status = %s WHERE id = %s", (new_status, invoice_id))
     log_audit("credit_note_issued", "credit_note", cn["id"], new_data={"credit_note_number": cn_num, "amount_bdt": str(amt_bdt)})
     return jsonify({"ok": True, "credit_note": cn}), 201
 

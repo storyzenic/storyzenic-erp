@@ -201,7 +201,7 @@ def _authenticate_mcp_token() -> tuple[dict[str, Any] | None, dict[str, Any] | N
         return None, None
     tok = query_one(
         """
-        SELECT t.*, u.email, u.full_name, u.status AS user_status, u.designation_id,
+        SELECT t.*, u.email, u.full_name, u.status AS user_status, u.designation_id, u.client_id,
                d.code AS designation_code, d.name AS designation_name
         FROM mcp_tokens t
         JOIN users u ON u.id = t.user_id
@@ -220,6 +220,7 @@ def _authenticate_mcp_token() -> tuple[dict[str, Any] | None, dict[str, Any] | N
         "designation_id": tok["designation_id"],
         "designation_code": tok["designation_code"],
         "designation_name": tok["designation_name"],
+        "client_id": tok.get("client_id"),
     }
     return tok, user
 
@@ -235,21 +236,37 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
 
     if tool_name == "get_production_board":
         stage = (args.get("stage") or "").strip()
+        editor_clause = ""
+        params: list[Any] = []
+        if user.get("designation_code") == "editor":
+            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+            editor_clause = "d.assigned_editor_id = %s"
+            params.append(emp["id"] if emp else -1)
         if stage:
+            cond = f"d.stage = %s AND {editor_clause}" if editor_clause else "d.stage = %s"
             rows = query_all(
-                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.stage = %s ORDER BY d.due_at ASC",
-                (stage,),
+                f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE {cond} ORDER BY d.due_at ASC",
+                tuple([stage] + params),
             )
         else:
+            cond = f"WHERE {editor_clause}" if editor_clause else ""
             rows = query_all(
-                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id ORDER BY d.due_at ASC LIMIT 50"
+                f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id {cond} ORDER BY d.due_at ASC LIMIT 50",
+                tuple(params),
             )
         return {"deliverables": [dict(r) for r in rows]}
 
     if tool_name == "get_sla_risks":
-        rows = query_all(
-            "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' ORDER BY d.due_at ASC"
-        )
+        if user.get("designation_code") == "editor":
+            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+            rows = query_all(
+                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' AND d.assigned_editor_id = %s ORDER BY d.due_at ASC",
+                (emp["id"] if emp else -1,),
+            )
+        else:
+            rows = query_all(
+                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' ORDER BY d.due_at ASC"
+            )
         return {"at_risk_count": len(rows), "items": [dict(r) for r in rows]}
 
     if tool_name == "get_trial_balance":
@@ -305,11 +322,17 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
         return {"updated": True, "settings": dict(row) if row else {}}
 
     if tool_name == "attach_deliverable_link":
+        from app.blueprints.production import can_access_deliverable
         did = int(args.get("deliverable_id") or 0)
         kind = (args.get("link_kind") or "review_v").strip()
         url = (args.get("url") or "").strip()
         if not did or not is_valid_external_link(url) or kind not in ("raw_footage", "working_project", "review_v", "final_delivery"):
             raise ValueError("Valid deliverable_id, link_kind, and http/https url required")
+        deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
+        if not deliv:
+            raise ValueError("Deliverable not found")
+        if not can_access_deliverable(user, deliv):
+            raise PermissionError("Forbidden: deliverable is not assigned to you")
         with db_cursor(commit=True) as cur:
             cur.execute(
                 "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
@@ -362,16 +385,23 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
         did = int(args.get("deliverable_id") or 0)
         to_stage = (args.get("to_stage") or "").strip()
         payload, code = execute_stage_transition(did, to_stage, user["id"], note=(args.get("note") or "Advanced via MCP").strip())
+        if code == 403:
+            raise PermissionError(payload.get("error") or "Forbidden")
         if code >= 400:
             raise ValueError(payload.get("error") or "Stage transition blocked")
         return payload
 
     if tool_name == "log_review_comment":
-        from app.blueprints.production import parse_timecode_sec
+        from app.blueprints.production import can_access_deliverable, parse_timecode_sec
         did = int(args.get("deliverable_id") or 0)
         body = (args.get("body") or "").strip()
         if not did or not body:
             raise ValueError("deliverable_id and body required")
+        deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
+        if not deliv:
+            raise ValueError("Deliverable not found")
+        if not can_access_deliverable(user, deliv):
+            raise PermissionError("Forbidden: deliverable is not assigned to you")
         tc_sec, tc_lbl = parse_timecode_sec(args.get("timecode") or "00:00")
         cat = (args.get("category") or "cut").strip().lower()
         if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
@@ -436,6 +466,9 @@ def mcp_endpoint():
     with db_cursor(commit=True) as cur:
         cur.execute("UPDATE mcp_tokens SET last_used_at = %s WHERE id = %s", (utc_now(), tok["id"]))
 
+    if method == "notifications/initialized" or (rpc_id is None and str(method).startswith("notifications/")):
+        return ("", 204)
+
     if method == "initialize":
         return jsonify({
             "jsonrpc": "2.0",
@@ -480,7 +513,17 @@ def mcp_endpoint():
                 actor_id=user["id"],
                 source="mcp",
             )
-            return jsonify({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "json", "json": res}]}})
+            import json as _json
+            return jsonify({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "content": [{"type": "text", "text": _json.dumps(res, default=str), "json": res}],
+                    "structuredContent": res,
+                },
+            })
+        except PermissionError as exc:
+            return jsonify({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32003, "message": str(exc)}}), 403
         except ValueError as exc:
             return jsonify({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}), 400
 

@@ -42,7 +42,10 @@ def api_module_settings(module_key: str):
         return jsonify({"error": "Forbidden: edit/admin permission required"}), 403
     data = request.get_json(silent=True) or {}
     updates = data.get("settings") if isinstance(data.get("settings"), dict) else data
-    updated = save_module_settings(module_key, updates, user["id"])
+    try:
+        updated = save_module_settings(module_key, updates, user["id"])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "module_key": module_key, "settings": updated})
 
 
@@ -62,11 +65,14 @@ def api_custom_fields():
     if etype not in ("lead", "client", "contract", "project", "deliverable", "asset", "ticket") or not label:
         return jsonify({"error": "Valid entity_type and label required"}), 400
     fkey = re.sub(r"[^a-z0-9_]", "_", (data.get("field_key") or label).lower()).strip("_")
+    ftype = (data.get("field_type") or "text").strip().lower()
+    if ftype not in ("text", "number", "select", "date", "boolean", "url"):
+        return jsonify({"error": f"Invalid field_type '{ftype}'"}), 400
     fld = upsert_custom_field(
         entity_type=etype,
         field_key=fkey,
         label=label,
-        field_type=data.get("field_type", "text"),
+        field_type=ftype,
         options_json=data.get("options_json") or [],
         is_required=bool(data.get("is_required", False)),
     )

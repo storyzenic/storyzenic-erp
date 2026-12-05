@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+import re
 import uuid
 
 from flask import Blueprint, g, jsonify, render_template, request
@@ -10,13 +11,15 @@ from psycopg.types.json import Jsonb
 
 from app.approvals import create_approval_request, decide_approval, DualControlViolation
 from app.audit import log_audit, push_notification
-from app.blueprints.accounting import post_balanced_journal
+from app.blueprints.accounting import MissingFXRateError, post_balanced_journal, resolve_fx_rate
 from app.db import db_cursor, query_all, query_one
 from app.rbac import require_module
 from app.settings_engine import get_setting
-from app.utils import d2, d4
+from app.utils import d2
 
 payroll_bp = Blueprint("payroll", __name__)
+
+CASH_BANK_ACCOUNT_CODES = ("1010", "1020", "1030")
 
 
 def check_payout_ceiling(cur, project_id: int | None, additional_bdt: Decimal) -> bool:
@@ -27,9 +30,7 @@ def check_payout_ceiling(cur, project_id: int | None, additional_bdt: Decimal) -
     proj = cur.fetchone()
     if not proj or d2(proj["budget_amount"]) <= Decimal("0.00"):
         return False
-    cur.execute("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (proj["currency"],))
-    fx_row = cur.fetchone()
-    fx = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+    fx = resolve_fx_rate(proj["currency"], cur=cur)
     rev_bdt = d2(d2(proj["budget_amount"]) * fx)
     if rev_bdt <= Decimal("0.00"):
         return False
@@ -132,9 +133,13 @@ def api_create_pay_item():
     amt = d2(data.get("amount"))
     if amt <= Decimal("0.00"):
         return jsonify({"error": "Amount must be positive"}), 400
-    curr = data.get("currency", "BDT")
-    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (curr,))
-    fx_rate = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+    curr = (data.get("currency") or "BDT").strip().upper()
+    try:
+        fx_rate = resolve_fx_rate(curr, override_rate=data.get("fx_rate_to_bdt"))
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     amt_bdt = d2(amt * fx_rate)
     project_id = data.get("project_id") or None
 
@@ -203,10 +208,22 @@ def api_approve_pay_item(item_id: int):
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT id, status FROM pay_items WHERE id = %s FOR UPDATE", (item_id,))
         cur.execute(
-            "UPDATE pay_items SET status = 'approved', approver_id = %s, approved_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s AND status = 'pending' AND creator_id <> %s RETURNING *",
+            "UPDATE pay_items SET status = 'approved', approver_id = %s, approved_at = NOW() WHERE id = %s AND status = 'pending' AND creator_id <> %s RETURNING *",
             (g.current_user["id"], item_id, g.current_user["id"]),
         )
         updated = cur.fetchone()
+        if updated:
+            cur.execute(
+                """
+                UPDATE approvals
+                SET status = 'approved',
+                    approver_id = %s,
+                    decided_at = NOW(),
+                    decision_note = 'Approved via payroll item endpoint'
+                WHERE entity_type = 'pay_item' AND entity_id = %s AND status = 'pending'
+                """,
+                (g.current_user["id"], item_id),
+            )
     log_audit("pay_item_approved", "pay_item", item_id, new_data={"approver_id": g.current_user["id"]})
     return jsonify({"ok": True, "pay_item": updated})
 
@@ -261,11 +278,21 @@ def _compute_bd_monthly_tax(monthly_gross_bdt: Decimal, flat_pct: Decimal) -> De
     annual = monthly_gross_bdt * Decimal("12")
     prev_cap = Decimal("0")
     annual_tax = Decimal("0")
-    for slab in sorted(slabs, key=lambda x: Decimal(str(x.get("up_to", 0)))):
-        cap = Decimal(str(slab.get("up_to", 0)))
+    ordered = sorted(
+        slabs,
+        key=lambda x: (x.get("up_to") is None, Decimal(str(x["up_to"])) if x.get("up_to") is not None else Decimal("0")),
+    )
+    for slab in ordered:
+        raw_cap = slab.get("up_to")
         pct = Decimal(str(slab.get("percent", 0))) / Decimal("100")
         if annual <= prev_cap:
             break
+        if raw_cap is None:
+            taxable = annual - prev_cap
+            if taxable > 0:
+                annual_tax += taxable * pct
+            break
+        cap = Decimal(str(raw_cap))
         taxable = min(annual, cap) - prev_cap
         if taxable > 0:
             annual_tax += taxable * pct
@@ -279,6 +306,8 @@ def api_create_payroll_run():
     """Run monthly payroll: groups active fixed/hybrid salaries + approved pay_items into immutable payslip snapshots & journal."""
     data = request.get_json(silent=True) or {}
     month_key = (data.get("month_key") or date.today().strftime("%Y-%m")).strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month_key):
+        return jsonify({"error": "Invalid month_key format; expected YYYY-MM"}), 400
     if query_one("SELECT id FROM payroll_runs WHERE month_key = %s", (month_key,)):
         return jsonify({"error": f"Payroll run for {month_key} already exists"}), 409
 
@@ -289,6 +318,7 @@ def api_create_payroll_run():
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5000'")
     ppay_acc = query_one("SELECT id FROM accounts WHERE code = '2100'")
     tds_acc = query_one("SELECT id FROM accounts WHERE code = '2200'")
+    ded_acc = query_one("SELECT id FROM accounts WHERE code = '1300'")
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -303,6 +333,8 @@ def api_create_payroll_run():
         run_id = run["id"]
         run_total_bdt = Decimal("0.00")
         run_tax_bdt = Decimal("0.00")
+        run_gross_bdt = Decimal("0.00")
+        run_deduction_bdt = Decimal("0.00")
 
         for emp in employees:
             cur.execute(
@@ -316,9 +348,10 @@ def api_create_payroll_run():
             prof = cur.fetchone()
             base_bdt = Decimal("0.00")
             if prof and prof["pay_type"] in ("fixed", "hybrid") and d2(prof["base_amount"]) > Decimal("0.00"):
-                cur.execute("SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1", (prof["currency"],))
-                fxr = cur.fetchone()
-                fx = d4(fxr["rate_to_bdt"]) if fxr else Decimal("1.0000")
+                try:
+                    fx = resolve_fx_rate(prof["currency"], cur=cur)
+                except MissingFXRateError as exc:
+                    return jsonify({"error": str(exc)}), 422
                 base_bdt = d2(d2(prof["base_amount"]) * fx)
 
                 # If attendance affects pay, deduct unexcused absent days (count / 30)
@@ -353,8 +386,12 @@ def api_create_payroll_run():
             tax_bdt = _compute_bd_monthly_tax(gross, tax_pct)
             total_ded = d2(deductions_bdt + tax_bdt)
             net_bdt = max(Decimal("0.00"), d2(gross - total_ded))
+            effective_tax = min(tax_bdt, gross)
+            applied_ded = max(Decimal("0.00"), d2(gross - effective_tax - net_bdt))
+            run_gross_bdt = d2(run_gross_bdt + gross)
             run_total_bdt = d2(run_total_bdt + net_bdt)
-            run_tax_bdt = d2(run_tax_bdt + tax_bdt)
+            run_tax_bdt = d2(run_tax_bdt + effective_tax)
+            run_deduction_bdt = d2(run_deduction_bdt + applied_ded)
 
             lines: list[dict[str, str]] = []
             if base_bdt > Decimal("0.00"):
@@ -365,8 +402,8 @@ def api_create_payroll_run():
                     "description": i["description"] or i["source_type"].title(),
                     "amount_bdt": str(d2(i["amount_bdt"])),
                 })
-            if tax_bdt > Decimal("0.00"):
-                lines.append({"kind": "tax", "description": f"Income Tax / TDS ({tax_pct}%)", "amount_bdt": str(tax_bdt)})
+            if effective_tax > Decimal("0.00"):
+                lines.append({"kind": "tax", "description": f"Income Tax / TDS ({tax_pct}%)", "amount_bdt": str(effective_tax)})
 
             snapshot = {
                 "month_key": month_key,
@@ -377,7 +414,7 @@ def api_create_payroll_run():
                 "additions_bdt": str(additions_bdt),
                 "deductions_bdt": str(deductions_bdt),
                 "tax_withholding_percent": str(tax_pct),
-                "tax_bdt": str(tax_bdt),
+                "tax_bdt": str(effective_tax),
                 "net_bdt": str(net_bdt),
                 "lines": lines,
                 "items": [{"id": i["id"], "type": i["source_type"], "desc": i["description"], "amount_bdt": str(i["amount_bdt"])} for i in emp_items],
@@ -392,22 +429,29 @@ def api_create_payroll_run():
             if emp_items:
                 item_ids = [i["id"] for i in emp_items]
                 cur.execute(
-                    "UPDATE pay_items SET payroll_run_id = %s, status = 'paid', paid_at = (NOW() AT TIME ZONE 'UTC') WHERE id = ANY(%s)",
+                    "UPDATE pay_items SET payroll_run_id = %s, status = 'accrued' WHERE id = ANY(%s)",
                     (run_id, item_ids),
                 )
 
         je_id = None
-        total_gross_exp = d2(run_total_bdt + run_tax_bdt)
-        if total_gross_exp > Decimal("0.00"):
+        if ded_acc:
+            total_exp_debit = run_gross_bdt
+        else:
+            total_exp_debit = d2(run_total_bdt + run_tax_bdt)
+        if total_exp_debit > Decimal("0.00"):
             pr_lines = [
-                {"account_id": exp_acc["id"], "debit_bdt": total_gross_exp, "credit_bdt": 0, "currency": "BDT", "amount_fx": total_gross_exp, "fx_rate": 1, "memo": f"Payroll Gross {month_key}"},
-                {"account_id": ppay_acc["id"], "debit_bdt": 0, "credit_bdt": run_total_bdt, "currency": "BDT", "amount_fx": run_total_bdt, "fx_rate": 1, "memo": f"Net Payroll Payable {month_key}"},
+                {"account_id": exp_acc["id"], "debit_bdt": total_exp_debit, "credit_bdt": 0, "currency": "BDT", "amount_fx": total_exp_debit, "fx_rate": 1, "memo": f"Payroll Gross {month_key}"},
             ]
-            if run_tax_bdt > Decimal("0.00") and tds_acc:
-                pr_lines.append({"account_id": tds_acc["id"], "debit_bdt": 0, "credit_bdt": run_tax_bdt, "currency": "BDT", "amount_fx": run_tax_bdt, "fx_rate": 1, "memo": f"TDS Payable {month_key}"})
-            elif run_tax_bdt > Decimal("0.00"):
-                pr_lines[1]["credit_bdt"] = total_gross_exp
-                pr_lines[1]["amount_fx"] = total_gross_exp
+            payable_credit = run_total_bdt
+            if run_tax_bdt > Decimal("0.00"):
+                if tds_acc:
+                    pr_lines.append({"account_id": tds_acc["id"], "debit_bdt": 0, "credit_bdt": run_tax_bdt, "currency": "BDT", "amount_fx": run_tax_bdt, "fx_rate": 1, "memo": f"TDS Payable {month_key}"})
+                else:
+                    payable_credit = d2(payable_credit + run_tax_bdt)
+            if payable_credit > Decimal("0.00"):
+                pr_lines.append({"account_id": ppay_acc["id"], "debit_bdt": 0, "credit_bdt": payable_credit, "currency": "BDT", "amount_fx": payable_credit, "fx_rate": 1, "memo": f"Net Payroll Payable {month_key}"})
+            if ded_acc and run_deduction_bdt > Decimal("0.00"):
+                pr_lines.append({"account_id": ded_acc["id"], "debit_bdt": 0, "credit_bdt": run_deduction_bdt, "currency": "BDT", "amount_fx": run_deduction_bdt, "fx_rate": 1, "memo": f"Staff Deduction Recovery {month_key}"})
             je_id = post_balanced_journal(
                 cur,
                 date.today(),
@@ -419,7 +463,7 @@ def api_create_payroll_run():
             )
 
         cur.execute(
-            "UPDATE payroll_runs SET total_bdt = %s, journal_entry_id = %s, finalized_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s RETURNING *",
+            "UPDATE payroll_runs SET total_bdt = %s, journal_entry_id = %s, finalized_at = NOW() WHERE id = %s RETURNING *",
             (run_total_bdt, je_id, run_id),
         )
         final_run = cur.fetchone()
@@ -453,11 +497,18 @@ def api_approve_payroll_run(run_id: int):
 @payroll_bp.route("/payroll/api/runs/<int:run_id>/disburse", methods=["POST"])
 @require_module("payroll", "approve")
 def api_disburse_payroll_run(run_id: int):
-    """Disburse net payroll cash: DR 2100 Payroll Payable / CR 1010 Bank (or chosen cash account)."""
+    """Disburse net payroll cash: DR 2100 Payroll Payable / CR 1010 Bank (or chosen cash/bank asset account)."""
     data = request.get_json(silent=True) or {}
     cash_code = (data.get("account_code") or "1010").strip()
     ppay_acc = query_one("SELECT id FROM accounts WHERE code = '2100'")
-    cash_acc = query_one("SELECT id FROM accounts WHERE code = %s", (cash_code,)) or query_one("SELECT id FROM accounts WHERE code = '1010'")
+    cash_acc = query_one(
+        "SELECT id, code, account_type FROM accounts WHERE code = %s AND account_type = 'ASSET' AND code = ANY(%s)",
+        (cash_code, list(CASH_BANK_ACCOUNT_CODES)),
+    )
+    if not cash_acc:
+        return jsonify({
+            "error": f"Invalid disbursement account '{cash_code}': must be a cash or bank asset account ({', '.join(CASH_BANK_ACCOUNT_CODES)})."
+        }), 400
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM payroll_runs WHERE id = %s FOR UPDATE", (run_id,))
         run = cur.fetchone()
@@ -487,5 +538,9 @@ def api_disburse_payroll_run(run_id: int):
             (g.current_user["id"] if run["created_by"] != g.current_user["id"] else run.get("approved_by"), run_id),
         )
         updated = cur.fetchone()
+        cur.execute(
+            "UPDATE pay_items SET status = 'paid', paid_at = NOW() WHERE payroll_run_id = %s AND status = 'accrued'",
+            (run_id,),
+        )
     log_audit("payroll_run_disbursed", "payroll_run", run_id, new_data={"journal_entry_id": je_id, "amount_bdt": str(amt)})
     return jsonify({"ok": True, "payroll_run": updated, "disbursement_journal_entry_id": je_id})

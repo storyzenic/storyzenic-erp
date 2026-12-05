@@ -60,7 +60,7 @@ def index():
         SELECT al.deliverable_id, al.link_kind, al.version_label, al.url, al.created_at
         FROM asset_links al
         JOIN deliverables d ON d.id = al.deliverable_id
-        WHERE d.client_id = %s
+        WHERE d.client_id = %s AND al.link_kind <> 'working_project'
         ORDER BY al.created_at DESC
         """,
         (cid,),
@@ -107,7 +107,7 @@ def index():
         SELECT rc.*
         FROM review_comments rc
         JOIN deliverables d ON d.id = rc.deliverable_id
-        WHERE d.client_id = %s
+        WHERE d.client_id = %s AND rc.author_type <> 'internal'
         ORDER BY rc.timecode_sec ASC, rc.id ASC
         """,
         (cid,),
@@ -147,6 +147,21 @@ def api_submit_brief():
 
     now = utc_now()
     with db_cursor(commit=True) as cur:
+        if proj["contract_id"]:
+            cur.execute(
+                """
+                SELECT cv.billing_type, cv.monthly_deliverables, cv.retainer_credits_remaining
+                FROM contract_versions cv
+                JOIN contracts c ON c.id = cv.contract_id AND c.current_version = cv.version_number
+                WHERE c.id = %s
+                FOR UPDATE OF cv
+                """,
+                (proj["contract_id"],),
+            )
+            cv_row = cur.fetchone()
+            if cv_row and (cv_row["billing_type"] == "retainer" or int(cv_row["monthly_deliverables"] or 0) > 0):
+                if int(cv_row["retainer_credits_remaining"] or 0) <= 0:
+                    return jsonify({"error": "Retainer credits exhausted for this cycle. Contact your producer to top up or renew."}), 402
         cur.execute(
             """
             INSERT INTO deliverables
@@ -161,7 +176,6 @@ def api_submit_brief():
             "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, 'raw_footage', 'raw', %s, 'Submitted via Client Portal', %s)",
             (did, footage_url, g.current_user["id"]),
         )
-        # Decrement retainer credit if active contract exists
         if proj["contract_id"]:
             cur.execute(
                 """

@@ -13,6 +13,22 @@ class DualControlViolation(ValueError):
     """Raised when a creator attempts to approve or reject their own request."""
 
 
+_SENSITIVE_AUDIT_KEYS = {"bank_account_number", "bank_routing_number", "wallet_number"}
+
+
+def _redact_sensitive_fields(payload: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k in _SENSITIVE_AUDIT_KEYS and v:
+            s = str(v).strip()
+            out[k] = ("****" + s[-4:]) if len(s) > 4 else "****"
+        else:
+            out[k] = v
+    return out
+
+
 def create_approval_request(
     entity_type: str,
     entity_id: int | None,
@@ -37,7 +53,12 @@ def create_approval_request(
         action="approval_requested",
         entity_type=entity_type,
         entity_id=entity_id or approval_id,
-        new_data={"approval_id": approval_id, "action_type": action_type, "reason": reason, "payload": payload},
+        new_data={
+            "approval_id": approval_id,
+            "action_type": action_type,
+            "reason": reason,
+            "payload": _redact_sensitive_fields(payload),
+        },
         actor_id=creator_id,
         commit=commit,
     )
@@ -204,6 +225,26 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
         from app.blueprints.accounting import execute_invoice_void
 
         execute_invoice_void(cur, eid, approver_id, approval["reason"] or payload.get("reason", "Approved void"))
+    elif etype == "fx_settlement_override" and eid:
+        from datetime import date
+        from app.blueprints.accounting import execute_invoice_settlement
+        from app.utils import d2
+
+        amt_fx_raw = payload.get("amount_received_fx")
+        res_payload, code = execute_invoice_settlement(
+            cur,
+            invoice_id=eid,
+            channel=str(payload.get("channel") or "Wise"),
+            pay_date=date.fromisoformat(str(payload.get("payment_date") or date.today().isoformat())),
+            actual_bdt=d2(payload.get("actual_bdt_received")),
+            fee_bdt=d2(payload.get("gateway_fee_bdt", 0)),
+            amount_fx_input=d2(amt_fx_raw) if amt_fx_raw is not None else None,
+            reference_code=str(payload.get("reference_code") or ""),
+            actor_user_id=approver_id,
+            allow_fx_variance_override=True,
+        )
+        if code >= 400:
+            raise ValueError(res_payload.get("error") or "Unable to apply approved FX settlement override")
 
 
 def list_pending_approvals() -> list[dict[str, Any]]:

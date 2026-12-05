@@ -120,6 +120,10 @@
     });
   }
 
+  function safeColor(c) {
+    return /^#[0-9a-fA-F]{6}$/.test(String(c || '').trim()) ? String(c).trim() : '#fff33e';
+  }
+
   function renderCalendar() {
     var surf = document.getElementById('cal-surface');
     var lbl = document.getElementById('cal-period-label');
@@ -140,7 +144,7 @@
         html += '<div data-cal-day="' + window.szEsc(key) + '" style="min-height:92px;padding:6px;border-radius:10px;border:1px solid var(--border-subtle);background:' + (inMo ? 'var(--bg-elevated)' : 'var(--bg-canvas)') + ';opacity:' + (inMo ? '1' : '.52') + ';cursor:pointer;display:flex;flex-direction:column;gap:4px;">' +
           '<div style="font-size:11.5px;font-weight:700;color:' + (key === isoDay(new Date()) ? 'var(--brand-yellow)' : 'var(--text-secondary)') + ';">' + d.getDate() + '</div>' +
           dayEvs.slice(0, 3).map(function (ev) {
-            return '<button type="button" data-cal-event="' + window.szEsc(String(ev.id)) + '" style="all:unset;cursor:pointer;font-size:10.5px;font-weight:600;padding:2px 5px;border-radius:5px;border-left:3px solid ' + window.szEsc(ev.color) + ';background:var(--bg-surface);color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + window.szEsc(ev.title) + '</button>';
+            return '<button type="button" data-cal-event="' + window.szEsc(String(ev.id)) + '" style="all:unset;cursor:pointer;font-size:10.5px;font-weight:600;padding:2px 5px;border-radius:5px;border-left:3px solid ' + safeColor(ev.color) + ';background:var(--bg-surface);color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + window.szEsc(ev.title) + '</button>';
           }).join('') +
           (dayEvs.length > 3 ? '<span style="font-size:10px;color:var(--text-muted);">+' + (dayEvs.length - 3) + ' more</span>' : '') +
         '</div>';
@@ -157,7 +161,7 @@
         cols += '<div style="min-height:240px;padding:8px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--bg-elevated);">' +
           '<div style="font-size:12px;font-weight:700;margin-bottom:8px;">' + wd.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric' }) + '</div>' +
           list.map(function (ev) {
-            return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" style="cursor:pointer;padding:6px;margin-bottom:6px;border-radius:7px;border-left:3px solid ' + window.szEsc(ev.color) + ';background:var(--bg-surface);font-size:11.5px;"><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:10.5px;color:var(--text-muted);">' + fmtTime(ev.start) + '</div></div>';
+            return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" style="cursor:pointer;padding:6px;margin-bottom:6px;border-radius:7px;border-left:3px solid ' + safeColor(ev.color) + ';background:var(--bg-surface);font-size:11.5px;"><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:10.5px;color:var(--text-muted);">' + fmtTime(ev.start) + '</div></div>';
           }).join('') + '</div>';
       }
       surf.innerHTML = cols + '</div>';
@@ -166,14 +170,14 @@
       lbl.textContent = cursor.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' });
       var dList = cachedEvents.filter(function (ev) { return (ev.start || '').slice(0, 10) === dk; });
       surf.innerHTML = dList.length ? dList.map(function (ev) {
-        return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + window.szEsc(ev.color) + ';display:flex;justify-content:space-between;align-items:center;">' +
+        return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + safeColor(ev.color) + ';display:flex;justify-content:space-between;align-items:center;">' +
           '<div><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:12px;color:var(--text-secondary);">' + fmtTime(ev.start) + ' · ' + window.szEsc(ev.location) + '</div></div>' +
           '<span class="br-badge">' + window.szEsc(ev.layer) + '</span></div>';
       }).join('') : '<div class="sz-empty">No events scheduled on ' + dk + '. Click "+ New Event" to add one.</div>';
     } else {
       lbl.textContent = 'Upcoming Studio Agenda';
       surf.innerHTML = cachedEvents.length ? cachedEvents.slice(0, 40).map(function (ev) {
-        return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + window.szEsc(ev.color) + ';display:flex;justify-content:space-between;align-items:center;gap:10px;">' +
+        return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + safeColor(ev.color) + ';display:flex;justify-content:space-between;align-items:center;gap:10px;">' +
           '<div><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:12px;color:var(--text-secondary);">' + (ev.start || '').slice(0, 10) + ' · ' + fmtTime(ev.start) + ' · ' + window.szEsc(ev.location) + '</div></div>' +
           '<span class="br-badge accent">' + window.szEsc(ev.category) + '</span></div>';
       }).join('') : '<div class="sz-empty">No upcoming items in selected layers.</div>';

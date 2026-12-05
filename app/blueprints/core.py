@@ -84,9 +84,14 @@ def dashboard():
             """
             SELECT COUNT(*) AS c,
                    COALESCE(SUM(GREATEST(
-                       total_bdt_invoice_date - COALESCE((
+                       total_bdt_invoice_date
+                       - COALESCE((
                            SELECT SUM(p.amount_received_fx * invoices.fx_rate_to_bdt)
                            FROM payments p WHERE p.invoice_id = invoices.id AND p.status = 'posted'
+                       ), 0)
+                       - COALESCE((
+                           SELECT SUM(cn.amount_bdt)
+                           FROM credit_notes cn WHERE cn.invoice_id = invoices.id AND cn.refund_channel = 'ar_credit'
                        ), 0),
                        0
                    )), 0) AS amt
@@ -457,6 +462,10 @@ _APPROVAL_ENTITY_MODULE = {
     "deliverable": "production",
     "revision_overage": "production",
     "employee": "admin",
+    "employee_bank": "admin",
+    "punch_correction": "attendance",
+    "retainer_adjustment": "clients",
+    "fx_settlement_override": "accounting",
 }
 
 

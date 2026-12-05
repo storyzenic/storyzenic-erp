@@ -68,6 +68,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
             {"up_to": 350000, "percent": 0},
             {"up_to": 450000, "percent": 5},
             {"up_to": 750000, "percent": 10},
+            {"up_to": None, "percent": 15},
         ],
         "festival_bonus_percent": 50,
         "payout_budget_ceiling_percent": 35.0,
@@ -135,11 +136,62 @@ def get_setting(module_key: str, setting_key: str, fallback: Any = None) -> Any:
     return fallback
 
 
+def _validate_module_setting(module_key: str, setting_key: str, val: Any) -> Any:
+    """Validate setting key existence and schema type against MODULE_DEFAULTS."""
+    defaults = MODULE_DEFAULTS.get(module_key) or {}
+    if setting_key not in defaults:
+        raise ValueError(f"Unknown setting '{setting_key}' for module '{module_key}'.")
+    expected = defaults[setting_key]
+    if isinstance(expected, bool):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
+            return val.strip().lower() in ("true", "1")
+        raise ValueError(f"Setting '{module_key}.{setting_key}' must be a boolean.")
+    if isinstance(expected, int):
+        if isinstance(val, bool):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be an integer, not boolean.")
+        try:
+            iv = int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be an integer.") from exc
+        if "percent" in setting_key and (iv < 0 or iv > 1000):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' percentage out of bounds (0..1000).")
+        if "days" in setting_key or "minutes" in setting_key or "day" in setting_key:
+            if iv < 0 or iv > 3650:
+                raise ValueError(f"Setting '{module_key}.{setting_key}' out of valid range.")
+        return iv
+    if isinstance(expected, float):
+        if isinstance(val, bool):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be numeric.")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be numeric.") from exc
+        if "percent" in setting_key and (fv < 0 or fv > 1000):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' percentage out of bounds.")
+        return fv
+    if isinstance(expected, list):
+        if not isinstance(val, list):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be a JSON array.")
+        return val
+    if isinstance(expected, dict):
+        if not isinstance(val, dict):
+            raise ValueError(f"Setting '{module_key}.{setting_key}' must be a JSON object.")
+        return val
+    if not isinstance(val, str):
+        raise ValueError(f"Setting '{module_key}.{setting_key}' must be a string.")
+    return val.strip()
+
+
 def save_module_settings(module_key: str, updates: dict[str, Any], user_id: int | None) -> dict[str, Any]:
+    if module_key not in MODULE_DEFAULTS:
+        raise ValueError(f"Unknown module '{module_key}'.")
+    validated = {skey: _validate_module_setting(module_key, skey, val) for skey, val in updates.items()}
     old = get_module_settings(module_key)
     now = utc_now()
     with db_cursor(commit=True) as cur:
-        for skey, val in updates.items():
+        for skey, val in validated.items():
             cur.execute(
                 """
                 INSERT INTO module_settings (module_key, setting_key, value_json, updated_by, updated_at)
@@ -156,8 +208,8 @@ def save_module_settings(module_key: str, updates: dict[str, Any], user_id: int 
         "module_settings_updated",
         "module_settings",
         module_key,
-        old_data={k: old.get(k) for k in updates},
-        new_data=updates,
+        old_data={k: old.get(k) for k in validated},
+        new_data=validated,
         actor_id=user_id,
     )
     return new_cfg
@@ -254,7 +306,7 @@ def validate_custom_values(entity_type: str, values: dict[str, Any], existing: d
             opts = fdef.get("options_json") or []
             if opts and val not in opts:
                 raise ValueError(f"Custom field '{fdef['label']}' must be one of: {', '.join(opts)}.")
-        elif ftype == "checkbox":
+        elif ftype in ("checkbox", "boolean"):
             if val.lower() not in ("true", "false", "1", "0", "yes", "no"):
                 raise ValueError(f"Custom field '{fdef['label']}' must be a boolean.")
             val = "true" if val.lower() in ("true", "1", "yes") else "false"

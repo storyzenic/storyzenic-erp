@@ -54,12 +54,30 @@
 <div class="sz-panel" id="tab-runs">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Month</th><th>Run Date</th><th class="sz-num">Total Disbursed (BDT)</th><th>Status</th><th>Finalized At</th></tr></thead>
+      <thead><tr><th>Month</th><th>Run Date</th><th class="sz-num">Total Disbursed (BDT)</th><th>Status</th><th>Finalized At</th><th>Action</th></tr></thead>
       <tbody>
         {% for r in runs %}
-        <tr><td><strong>{{ r.month_key }}</strong></td><td>{{ r.run_date }}</td><td class="sz-num"><strong>{{ "{:,.2f}".format(r.total_bdt) }} BDT</strong></td><td><span class="br-badge ok">{{ r.status.upper() }}</span></td><td>{{ r.finalized_at | dhaka if r.finalized_at else '—' }}</td></tr>
+        <tr>
+          <td><strong>{{ r.month_key }}</strong></td>
+          <td>{{ r.run_date }}</td>
+          <td class="sz-num"><strong>{{ "{:,.2f}".format(r.total_bdt) }} BDT</strong></td>
+          <td><span class="br-badge {{ 'ok' if r.status == 'paid' else 'accent' }}">{{ r.status.upper() }}</span></td>
+          <td>{{ r.finalized_at | dhaka if r.finalized_at else '—' }}</td>
+          <td>
+            {% if current_user.designation_code in ['owner', 'accounts'] and r.status == 'finalized' %}
+              {% if not r.approved_by and r.created_by != current_user.id %}
+              <button class="br-btn br-btn-success" onclick="approveRun({{ r.id }})">Approve</button>
+              {% endif %}
+              {% if r.approved_by or r.created_by != current_user.id %}
+              <button class="br-btn br-btn-primary" onclick="disburseRun({{ r.id }})">Disburse</button>
+              {% else %}
+              <span style="font-size:11px;color:var(--text-muted);">Awaiting dual-control approval</span>
+              {% endif %}
+            {% endif %}
+          </td>
+        </tr>
         {% else %}
-        <tr><td colspan="5" class="sz-empty">No monthly payroll runs finalized yet.</td></tr>
+        <tr><td colspan="6" class="sz-empty">No monthly payroll runs finalized yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -231,6 +249,26 @@ function runPayroll() {
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
       window.szToast('Payroll finalized! Total ' + res.j.payroll_run.total_bdt + ' BDT');
+      location.reload();
+    });
+}
+function approveRun(id) {
+  window.szFetch('/payroll/api/runs/' + id + '/approve', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Approval failed', 'error');
+      window.szToast('Payroll run approved');
+      location.reload();
+    });
+}
+function disburseRun(id) {
+  var acct = prompt('Cash/Bank account code (1010, 1020, 1030):', '1010');
+  if (!acct) return;
+  window.szFetch('/payroll/api/runs/' + id + '/disburse', { method: 'POST', body: JSON.stringify({ account_code: acct }) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Disbursement failed', 'error');
+      window.szToast('Payroll disbursed & posted to Journal');
       location.reload();
     });
 }

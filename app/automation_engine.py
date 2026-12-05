@@ -4,12 +4,16 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 from typing import Any
-from urllib import request as urlrequest
 
 from psycopg.types.json import Jsonb
 
-from app.adapters import NotificationAdapter, record_integration_event
-from app.audit import log_audit, push_notification
+from app.adapters import (
+    NotificationAdapter,
+    is_safe_outbound_url,
+    record_integration_event,
+    safe_http_request,
+)
+from app.audit import push_notification
 from app.db import db_cursor, query_all, query_one
 from app.utils import utc_now
 
@@ -76,7 +80,7 @@ def _render_template(tpl: str, payload: dict[str, Any]) -> str:
     return msg
 
 
-def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: int) -> None:
+def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: int, allow_live_http: bool = False) -> str:
     action = rule["action_type"]
     cfg = rule.get("action_config_json") or {}
     text = _render_template(cfg.get("message") or f"[{rule['name']}] Event {rule['trigger_event']}", payload)
@@ -112,16 +116,20 @@ def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: 
         url = (cfg.get("url") or "").strip()
         if cfg.get("force_fail"):
             raise RuntimeError("Simulated webhook failure (force_fail)")
-        if cfg.get("live_http") and url.startswith(("http://", "https://")):
-            req = urlrequest.Request(
+        if cfg.get("live_http"):
+            if not is_safe_outbound_url(url):
+                raise ValueError("Blocked unsafe or non-public outbound webhook URL")
+            if not allow_live_http:
+                return "queued"
+            status_code, _ = safe_http_request(
                 url,
+                method="POST",
                 data=json.dumps({"rule": rule["name"], "event": rule["trigger_event"], "payload": payload}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
-                method="POST",
+                timeout=5,
             )
-            with urlrequest.urlopen(req, timeout=5) as resp:
-                if resp.status >= 400:
-                    raise RuntimeError(f"Webhook returned HTTP {resp.status}")
+            if status_code >= 400:
+                raise RuntimeError(f"Webhook returned HTTP {status_code}")
         else:
             record_integration_event("automation_webhook", rule["trigger_event"], {"url": url, "payload": payload}, idempotency_key=idem, status="queued")
 
@@ -132,9 +140,10 @@ def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: 
         severity="info",
         role_code="owner",
     )
+    return "succeeded"
 
 
-def execute_automation_run(run_id: int) -> dict[str, Any]:
+def execute_automation_run(run_id: int, allow_live_http: bool = False) -> dict[str, Any]:
     run = query_one("SELECT * FROM automation_runs WHERE id = %s", (run_id,))
     if not run:
         return {"ok": False, "error": "Run not found"}
@@ -144,7 +153,9 @@ def execute_automation_run(run_id: int) -> dict[str, Any]:
 
     now = utc_now()
     try:
-        _execute_rule_action(rule, run["payload_json"] or {}, run_id)
+        outcome = _execute_rule_action(rule, run["payload_json"] or {}, run_id, allow_live_http=allow_live_http)
+        if outcome == "queued":
+            return {"ok": True, "status": "queued", "run_id": run_id}
         with db_cursor(commit=True) as cur:
             cur.execute(
                 "UPDATE automation_runs SET status = 'succeeded', executed_at = %s, last_error = '' WHERE id = %s",
@@ -211,7 +222,7 @@ def process_pending_automation_runs() -> dict[str, int]:
     succeeded = 0
     dead_lettered = 0
     for r in rows:
-        res = execute_automation_run(r["id"])
+        res = execute_automation_run(r["id"], allow_live_http=True)
         if res.get("status") == "succeeded":
             succeeded += 1
         elif res.get("status") == "dead_letter":

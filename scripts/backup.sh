@@ -47,14 +47,16 @@ if [ -n "${BACKUP_AGE_RECIPIENT:-}" ] && command -v age >/dev/null 2>&1; then
   mv -f "${ENC_FILE}.tmp" "$ENC_FILE"
   ln -sfn "$ENC_FILE" "$DAILY_DIR/latest.sql.gz.age"
   UPLOAD_FILE="$ENC_FILE"
-  echo "[backup] Encrypted with age -> $ENC_FILE"
+  rm -f "$OUT_FILE" "$DAILY_DIR/latest.sql.gz"
+  echo "[backup] Encrypted with age -> $ENC_FILE (plaintext dump removed)"
 elif [ -n "${BACKUP_GPG_PASSPHRASE:-}" ] && command -v gpg >/dev/null 2>&1; then
   ENC_FILE="${OUT_FILE}.gpg"
   printf '%s' "$BACKUP_GPG_PASSPHRASE" | gpg --batch --yes --symmetric --cipher-algo AES256 --passphrase-fd 0 -o "${ENC_FILE}.tmp" "$OUT_FILE"
   mv -f "${ENC_FILE}.tmp" "$ENC_FILE"
   ln -sfn "$ENC_FILE" "$DAILY_DIR/latest.sql.gz.gpg"
   UPLOAD_FILE="$ENC_FILE"
-  echo "[backup] Encrypted with gpg AES256 -> $ENC_FILE"
+  rm -f "$OUT_FILE" "$DAILY_DIR/latest.sql.gz"
+  echo "[backup] Encrypted with gpg AES256 -> $ENC_FILE (plaintext dump removed)"
 elif [ "${FLASK_ENV:-development}" = "production" ]; then
   echo "[backup] ERROR: Production requires BACKUP_AGE_RECIPIENT or BACKUP_GPG_PASSPHRASE for encrypted backups." >&2
   exit 1
@@ -76,7 +78,13 @@ find "$DAILY_DIR" -maxdepth 1 -name 'storyzenic_*.sql.gz*' -mtime +14 -delete
 
 # Every Sunday, copy to weekly archive (keep 56 days / 8 weeks)
 if [ "$(date -u +%u)" -eq 7 ]; then
-  WEEKLY_TARGET="$WEEKLY_DIR/storyzenic_weekly_${STAMP}.${UPLOAD_FILE#*.}"
+  WEEKLY_EXT="${UPLOAD_FILE##*.}"
+  if [[ "$UPLOAD_FILE" == *.sql.gz.* ]]; then
+    WEEKLY_EXT="sql.gz.${UPLOAD_FILE##*.}"
+  elif [[ "$UPLOAD_FILE" == *.sql.gz ]]; then
+    WEEKLY_EXT="sql.gz"
+  fi
+  WEEKLY_TARGET="$WEEKLY_DIR/storyzenic_weekly_${STAMP}.${WEEKLY_EXT}"
   cp "$UPLOAD_FILE" "$WEEKLY_TARGET"
   find "$WEEKLY_DIR" -maxdepth 1 -name 'storyzenic_weekly_*' -mtime +56 -delete
   if [ -n "${RCLONE_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1; then

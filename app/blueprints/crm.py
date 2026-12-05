@@ -241,13 +241,14 @@ def api_convert_proposal(proposal_id: int):
     if prop["status"] == "converted":
         return jsonify({"error": "Proposal already converted"}), 409
 
+    from app.blueprints.accounting import MissingFXRateError, resolve_fx_rate
+
     lead = query_one("SELECT * FROM leads WHERE id = %s", (prop["lead_id"],))
     currency = prop["currency"]
-    fx_row = query_one(
-        "SELECT rate_to_bdt FROM fx_rates WHERE currency = %s ORDER BY effective_date DESC LIMIT 1",
-        (currency,),
-    )
-    fx_rate = d4(fx_row["rate_to_bdt"]) if fx_row else Decimal("1.0000")
+    try:
+        fx_rate = resolve_fx_rate(currency)
+    except MissingFXRateError as exc:
+        return jsonify({"error": str(exc)}), 422
     deposit_amount = d2(prop["total_amount"] * (prop["deposit_percent"] / Decimal("100.00")))
     if deposit_amount <= Decimal("0.00"):
         deposit_amount = d2(prop["total_amount"])

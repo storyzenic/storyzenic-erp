@@ -6,12 +6,19 @@
 
 {% block content %}
 <div class="sz-tabs" style="margin-bottom:14px;">
-  <button class="sz-tab active" data-tab="kanban">7-Stage Kanban ({{ deliverables | length }})</button>
+  <button class="sz-tab active" data-tab="kanban">7-Stage Kanban ({{ total_deliverables | default(deliverables | length) }})</button>
   <button class="sz-tab" data-tab="list">Deliverables List</button>
   <button class="sz-tab" data-tab="reviews">Review Studio Queue ({{ review_queue | length }})</button>
   <button class="sz-tab" data-tab="sla">SLA &amp; Bottleneck Monitor</button>
   <button class="sz-tab" data-tab="templates">Deliverable Templates ({{ packages | length }})</button>
   <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
+    {% if total_pages is defined and total_pages > 1 %}
+    <div style="display:flex;gap:6px;align-items:center;font-size:12px;">
+      {% if page > 1 %}<a class="br-btn" href="/production?page={{ page - 1 }}&amp;per_page={{ per_page }}">Prev</a>{% endif %}
+      <span>Page {{ page }} / {{ total_pages }}</span>
+      {% if page < total_pages %}<a class="br-btn" href="/production?page={{ page + 1 }}&amp;per_page={{ per_page }}">Next</a>{% endif %}
+    </div>
+    {% endif %}
     {% if current_user.designation_code in ['owner', 'pm'] %}
     <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('production', 'deliverable')">Settings</button>
     <button class="br-btn br-btn-primary" onclick="document.getElementById('deliv-modal').classList.add('open')">+ New Deliverable</button>

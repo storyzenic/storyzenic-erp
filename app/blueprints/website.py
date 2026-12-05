@@ -141,7 +141,7 @@ def _sanitize_animation(anim: dict) -> dict:
     if easing in _SAFE_EASINGS:
         out["easing"] = easing
     preset = str(anim.get("reveal_preset") or "").strip()
-    if preset in ("fade-up", "fade", "slide-left", "scale", "none"):
+    if preset in ("fade-up", "fade", "slide-in", "slide-left", "scale-reveal", "scale", "stagger-children", "none"):
         out["reveal_preset"] = preset
     return out
 
@@ -186,14 +186,15 @@ def public_site():
             use_draft = True
         else:
             abort(403)
+    raw_settings = query_one("SELECT * FROM website_settings WHERE id = 1") or {}
+    db_ver = str(raw_settings.get("updated_at") or "")
     if not use_draft:
         cached = _SITE_CACHE.get("html")
-        if cached and (time.monotonic() - cached[0]) < _SITE_CACHE_TTL_SEC:
-            resp = make_response(cached[1])
+        if cached and cached[1] == db_ver and (time.monotonic() - cached[0]) < _SITE_CACHE_TTL_SEC:
+            resp = make_response(cached[2])
             resp.headers["Cache-Control"] = "public, max-age=60"
             return resp
 
-    raw_settings = query_one("SELECT * FROM website_settings WHERE id = 1") or {}
     settings = _hydrated_settings(raw_settings, use_draft=use_draft)
     projects = query_all("SELECT * FROM website_projects WHERE status = 'published' ORDER BY is_featured DESC, sort_order ASC, id DESC")
     creators = query_all("SELECT * FROM website_creators WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC")
@@ -209,7 +210,7 @@ def public_site():
         is_preview=use_draft,
     )
     if not use_draft:
-        _SITE_CACHE["html"] = (time.monotonic(), html)
+        _SITE_CACHE["html"] = (time.monotonic(), db_ver, html)
         resp = make_response(html)
         resp.headers["Cache-Control"] = "public, max-age=60"
         return resp
@@ -226,8 +227,7 @@ def robots_txt():
 @website_bp.route("/sitemap.xml")
 def sitemap_xml():
     pub = (os.environ.get("PUBLIC_SITE_URL") or "https://storyzenic.com").rstrip("/")
-    projs = query_all("SELECT slug, updated_at FROM website_projects WHERE status = 'published' ORDER BY sort_order ASC, id DESC")
-    urls = [f"{pub}/", f"{pub}/site"] + [f"{pub}/site#work-{p['slug']}" for p in projs]
+    urls = [f"{pub}/", f"{pub}/site"]
     items = "".join(f"<url><loc>{u}</loc><changefreq>weekly</changefreq></url>" for u in urls)
     xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{items}</urlset>'
     return make_response(xml, 200, {"Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=3600"})
@@ -457,13 +457,13 @@ def api_save_website_settings():
                 (data.get("hero_headline") or "Stories Cut to Hold Attention.").strip(),
                 (data.get("hero_subheadline") or "").strip(),
                 (data.get("primary_cta_label") or "Book a Call").strip(),
-                (data.get("primary_cta_url") or "/contact").strip(),
+                _safe_site_url(data.get("primary_cta_url"), fallback="/contact"),
                 (data.get("announcement_banner") or "").strip(),
                 theme,
                 (data.get("contact_email") or "hello@storyzenic.com").strip(),
                 (data.get("seo_title") or "StoryZenic Digital").strip(),
                 (data.get("seo_description") or "").strip(),
-                (data.get("og_image_url") or "").strip(),
+                _safe_site_url(data.get("og_image_url"), fallback=""),
                 Jsonb(data.get("social_links_json") or {}),
                 g.current_user["id"],
                 utc_now(),
@@ -504,6 +504,7 @@ def api_upsert_website_project():
                 editorial_label = EXCLUDED.editorial_label,
                 channel_name = EXCLUDED.channel_name,
                 channel_handle = EXCLUDED.channel_handle,
+                channel_url = EXCLUDED.channel_url,
                 views_label = EXCLUDED.views_label,
                 video_provider = EXCLUDED.video_provider,
                 video_id = EXCLUDED.video_id,
@@ -523,13 +524,13 @@ def api_upsert_website_project():
                 (data.get("editorial_label") or "").strip(),
                 (data.get("channel_name") or "").strip(),
                 (data.get("channel_handle") or "").strip(),
-                (data.get("channel_url") or "").strip(),
+                _safe_site_url(data.get("channel_url"), fallback=""),
                 (data.get("subscribers") or "").strip(),
                 (data.get("views_label") or "").strip(),
                 (data.get("video_provider") or "youtube").strip(),
                 (data.get("video_id") or "").strip(),
-                (data.get("video_url") or "").strip(),
-                (data.get("thumbnail_url") or "").strip(),
+                _safe_site_url(data.get("video_url"), fallback=""),
+                _safe_site_url(data.get("thumbnail_url"), fallback=""),
                 (data.get("aspect_ratio") or "16:9").strip(),
                 (data.get("duration") or "").strip(),
                 (data.get("summary") or "").strip(),
@@ -541,6 +542,7 @@ def api_upsert_website_project():
             ),
         )
         proj = cur.fetchone()
+    _invalidate_site_cache()
     log_audit("website_project_saved", "website_project", proj["id"], new_data={"slug": slug, "status": status})
     return jsonify({"ok": True, "project": proj}), 201
 
@@ -548,23 +550,7 @@ def api_upsert_website_project():
 @website_bp.route("/website/api/creators", methods=["POST"])
 @require_module("website", "edit")
 def api_upsert_website_creator():
-    from flask import current_app
     data = request.get_json(silent=True) or {}
-    # Honeypot field: silently reject bots that fill hidden trap field
-    if (data.get("website_hp") or data.get("company_website_hp") or "").strip():
-        return _with_cors(make_response(jsonify({"ok": True, "submission_id": 0}), 201))
-    # Rate limit public contact submissions (max 5 per IP per 10 minutes via DB)
-    if not current_app.config.get("DISABLE_IP_RATE_LIMIT"):
-        ip = request.remote_addr or "unknown"
-        rl_key = f"contact:{ip}"
-        cnt_row = query_one(
-            "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > (NOW() AT TIME ZONE 'UTC') - INTERVAL '10 minutes'",
-            (rl_key,),
-        )
-        if cnt_row and int(cnt_row["c"] or 0) >= 5:
-            return _with_cors(make_response(jsonify({"ok": False, "error": "Too many inquiries. Please try again shortly."}), 429))
-        with db_cursor(commit=True) as cur:
-            cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (rl_key,))
     name = (data.get("name") or "").strip()
     handle = (data.get("handle") or "").strip()
     if not name or not handle:
@@ -577,6 +563,8 @@ def api_upsert_website_creator():
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (handle) DO UPDATE SET
                 name = EXCLUDED.name,
+                channel_url = EXCLUDED.channel_url,
+                avatar_url = EXCLUDED.avatar_url,
                 metric = EXCLUDED.metric,
                 niche = EXCLUDED.niche,
                 summary = EXCLUDED.summary,
@@ -586,8 +574,8 @@ def api_upsert_website_creator():
             (
                 name,
                 handle,
-                (data.get("channel_url") or "").strip(),
-                (data.get("avatar_url") or "").strip(),
+                _safe_site_url(data.get("channel_url"), fallback=""),
+                _safe_site_url(data.get("avatar_url"), fallback=""),
                 (data.get("metric") or "").strip(),
                 (data.get("metric_label") or "Subscribers").strip(),
                 (data.get("niche") or "").strip(),
@@ -598,6 +586,7 @@ def api_upsert_website_creator():
             ),
         )
         cr = cur.fetchone()
+    _invalidate_site_cache()
     log_audit("website_creator_saved", "website_creator", cr["id"], new_data={"handle": handle})
     return jsonify({"ok": True, "creator": cr}), 201
 
@@ -625,12 +614,15 @@ def api_upsert_website_service():
                 price_label = EXCLUDED.price_label,
                 turnaround_label = EXCLUDED.turnaround_label,
                 features_json = EXCLUDED.features_json,
+                cta_label = EXCLUDED.cta_label,
+                cta_href = EXCLUDED.cta_href,
                 is_featured = EXCLUDED.is_featured
             RETURNING *
             """,
-            (slug, title, (data.get("tagline") or "").strip(), (data.get("price_label") or "").strip(), (data.get("turnaround_label") or "").strip(), Jsonb(feats), (data.get("cta_label") or "Book a Call").strip(), (data.get("cta_href") or "/contact").strip(), bool(data.get("is_featured", False)), int(data.get("sort_order", 100))),
+            (slug, title, (data.get("tagline") or "").strip(), (data.get("price_label") or "").strip(), (data.get("turnaround_label") or "").strip(), Jsonb(feats), (data.get("cta_label") or "Book a Call").strip(), _safe_site_url(data.get("cta_href"), fallback="/contact"), bool(data.get("is_featured", False)), int(data.get("sort_order", 100))),
         )
         svc = cur.fetchone()
+    _invalidate_site_cache()
     log_audit("website_service_saved", "website_service", svc["id"], new_data={"slug": slug})
     return jsonify({"ok": True, "service": svc}), 201
 
@@ -653,6 +645,7 @@ def api_create_website_testimonial():
             (author, (data.get("author_role") or "").strip(), (data.get("company_or_channel") or "").strip(), quote, (data.get("metric_badge") or "").strip(), bool(data.get("is_featured", True)), int(data.get("sort_order", 100))),
         )
         t = cur.fetchone()
+    _invalidate_site_cache()
     log_audit("website_testimonial_created", "website_testimonial", t["id"], new_data={"author": author})
     return jsonify({"ok": True, "testimonial": t}), 201
 

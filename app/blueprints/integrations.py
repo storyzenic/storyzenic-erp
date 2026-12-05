@@ -22,6 +22,7 @@ from app.adapters import (
     PROVIDER_CATALOG,
     PROVIDER_META,
     WebsiteBridgeAdapter,
+    exchange_oauth_code,
     get_connection_public,
     get_connection_raw,
     record_integration_event,
@@ -111,12 +112,14 @@ def integrations_home():
 
 
 def _allow_mock_oauth() -> bool:
+    if os.environ.get("FLASK_ENV", "").strip().lower() == "production":
+        return os.environ.get("ALLOW_MOCK_OAUTH", "false").strip().lower() in ("1", "true", "yes")
     env_val = os.environ.get("ALLOW_MOCK_OAUTH", "").strip().lower()
     if env_val in ("1", "true", "yes"):
         return True
     if env_val in ("0", "false", "no"):
         return False
-    return bool(current_app.config.get("TESTING") or "localhost" in current_app.config.get("APP_BASE_URL", ""))
+    return bool(current_app.config.get("TESTING"))
 
 
 @integrations_bp.route("/integrations/oauth/<provider>/start", methods=["GET"])
@@ -178,6 +181,8 @@ def oauth_gateway_simulator(provider: str):
 @integrations_bp.route("/integrations/oauth/<provider>/callback", methods=["GET"])
 @require_module("integrations", "edit")
 def oauth_callback(provider: str):
+    from app.crypto_vault import decrypt_credentials
+
     meta = PROVIDER_META.get(provider)
     state = (request.args.get("state") or "").strip()
     code = (request.args.get("code") or "").strip()
@@ -193,30 +198,71 @@ def oauth_callback(provider: str):
     if not st_row:
         return jsonify({"error": "OAuth CSRF state mismatch or expired"}), 403
 
-    access_token = f"szoauth_{provider}_{secrets.token_urlsafe(18)}"
-    refresh_token = f"szref_{provider}_{secrets.token_urlsafe(18)}"
-    account_label = (request.args.get("account_label") or g.current_user["email"]).strip()
     existing = get_connection_raw(provider)
     cfg = (existing.get("config_json") or {}) if existing else {}
+    sec = decrypt_credentials(existing["credentials_encrypted"]) if existing else {}
+    account_label = (request.args.get("account_label") or g.current_user["email"]).strip()
+    scope_val = meta.get("scopes", "")
+
+    if code.startswith("szcode_") and _allow_mock_oauth():
+        access_token = f"szoauth_{provider}_{secrets.token_urlsafe(18)}"
+        refresh_token = f"szref_{provider}_{secrets.token_urlsafe(18)}"
+        is_sandbox = True
+        expires_at = utc_now() + timedelta(hours=1)
+        health_msg = f"Sandbox OAuth2 connected as {account_label}"
+    else:
+        token_url = meta.get("token_url") or ""
+        client_id = (cfg.get("client_id") or cfg.get("app_key") or os.environ.get(f"{provider.upper()}_CLIENT_ID", "")).strip()
+        client_secret = (sec.get("client_secret") or sec.get("app_secret") or os.environ.get(f"{provider.upper()}_CLIENT_SECRET", "")).strip()
+        if not token_url or not client_id or not client_secret:
+            return jsonify({"error": f"Live OAuth2 client credentials / token_url not configured for {provider}."}), 400
+        cb_url = url_for("integrations.oauth_callback", provider=provider, _external=True)
+        try:
+            tok = exchange_oauth_code(
+                provider=provider,
+                token_url=token_url,
+                client_id=client_id,
+                client_secret=client_secret,
+                code=code,
+                redirect_uri=cb_url,
+                code_verifier=st_row.get("code_verifier") or "",
+            )
+        except Exception as exc:
+            record_integration_event(provider, "oauth_exchange_failed", {"error": str(exc)[:240]}, status="failed", error_message=str(exc)[:240])
+            return jsonify({"error": f"OAuth2 authorization code exchange failed: {exc}"}), 502
+        access_token = (tok.get("access_token") or "").strip()
+        if not access_token:
+            return jsonify({"error": "OAuth2 provider response missing access_token"}), 502
+        refresh_token = (tok.get("refresh_token") or "").strip()
+        expires_in = int(tok.get("expires_in") or 3600)
+        scope_val = str(tok.get("scope") or scope_val)
+        is_sandbox = False
+        expires_at = utc_now() + timedelta(seconds=max(60, expires_in))
+        health_msg = f"OAuth2 connected as {account_label}"
+
+    new_sec = {"access_token": access_token}
+    if refresh_token:
+        new_sec["refresh_token"] = refresh_token
+
     saved = upsert_connection(
         provider=provider,
         is_enabled=True,
-        sandbox_mode=bool(_allow_mock_oauth()),
+        sandbox_mode=is_sandbox,
         config_json=cfg,
-        new_secrets={"access_token": access_token, "refresh_token": refresh_token},
+        new_secrets=new_sec,
         user_id=g.current_user["id"],
         auth_mode="oauth2",
-        token_expires_at=utc_now() + timedelta(hours=1),
-        oauth_scope=meta.get("scopes", ""),
+        token_expires_at=expires_at,
+        oauth_scope=scope_val,
         connected_account_label=account_label,
     )
     with db_cursor(commit=True) as cur:
         cur.execute(
             "UPDATE integration_connections SET last_health_status = 'healthy', last_health_message = %s, last_checked_at = %s WHERE provider = %s",
-            (f"OAuth2 connected as {account_label}", utc_now(), provider),
+            (health_msg, utc_now(), provider),
         )
-    log_audit("integration_oauth_connected", "integration", provider, new_data={"account_label": account_label, "scope": meta.get("scopes", "")})
-    record_integration_event(provider, "oauth_connected", {"account_label": account_label, "mode": saved["auth_mode"]}, status="sent")
+    log_audit("integration_oauth_connected", "integration", provider, new_data={"account_label": account_label, "scope": scope_val, "sandbox": is_sandbox})
+    record_integration_event(provider, "oauth_connected", {"account_label": account_label, "mode": saved["auth_mode"], "sandbox": is_sandbox}, status="sent")
     return redirect(f"/integrations?connected={provider}")
 
 
@@ -476,11 +522,13 @@ def webhook_review_event():
     if not _timestamp_fresh(ts_hdr):
         return jsonify({"error": "Missing or stale webhook timestamp"}), 401
     signed = ts_hdr.encode("utf-8") + b"." + raw
-    if not _verify_hmac(secret, signed, sig) and not _verify_hmac(secret, raw, sig):
+    if not _verify_hmac(secret, signed, sig):
         return jsonify({"error": "Invalid review webhook signature"}), 401
 
     data = request.get_json(silent=True) or {}
     event_id = (data.get("event_id") or data.get("idempotency_key") or "").strip()
+    if not event_id:
+        return jsonify({"error": "event_id or idempotency_key is required"}), 400
     event_type = (data.get("event_type") or "comment_created").strip()
     deliv_id = int(data.get("deliverable_id") or 0)
     if not deliv_id:
@@ -561,15 +609,52 @@ def webhook_slack_interactive():
         return jsonify({"error": "Invalid Slack signature"}), 401
 
     data = request.get_json(silent=True) or {}
+    if not data and request.form:
+        if request.form.get("payload"):
+            try:
+                parsed_payload = json.loads(request.form["payload"])
+                if isinstance(parsed_payload, dict):
+                    data = parsed_payload
+            except ValueError:
+                data = {}
+        if not data:
+            data = request.form.to_dict(flat=True)
+    if not data and "application/x-www-form-urlencoded" in (request.content_type or ""):
+        from urllib.parse import parse_qs
+        qs = parse_qs(raw.decode("utf-8", errors="ignore"), keep_blank_values=True)
+        if qs.get("payload"):
+            try:
+                data = json.loads(qs["payload"][0])
+            except ValueError:
+                data = {}
+        else:
+            data = {k: v[0] for k, v in qs.items() if v}
+
     action = (data.get("action") or data.get("command") or "").strip().lower()
+    if not action and isinstance(data.get("actions"), list) and data["actions"]:
+        first_act = data["actions"][0] or {}
+        action = (first_act.get("action_id") or "").strip().lower()
+        if not data.get("deliverable_id") and first_act.get("value"):
+            try:
+                val_obj = json.loads(first_act["value"])
+                if isinstance(val_obj, dict):
+                    data.update(val_obj)
+            except ValueError:
+                pass
     # Bind the action to a verified Slack identity link; never trust a self-declared actor_email.
-    slack_uid = str(data.get("slack_user_id") or data.get("user_id") or "").strip()
+    slack_user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+    slack_uid = str(data.get("slack_user_id") or data.get("user_id") or slack_user_obj.get("id") or "").strip()
     actor = None
+    from app.blueprints.production import can_access_deliverable, execute_stage_transition
+    from app.rbac import has_permission
+
     if slack_uid:
         actor = query_one(
             """
-            SELECT u.id, u.full_name FROM slack_user_links sl
+            SELECT u.id, u.full_name, u.designation_id, u.client_id, d.code AS designation_code
+            FROM slack_user_links sl
             JOIN users u ON u.id = sl.user_id
+            JOIN designations d ON d.id = u.designation_id
             WHERE sl.slack_user_id = %s AND sl.is_active = TRUE AND u.status = 'active'
             """,
             (slack_uid,),
@@ -578,18 +663,36 @@ def webhook_slack_interactive():
         return jsonify({"error": "Slack user is not linked to an active ERP account"}), 403
 
     if action in ("sla_status", "/sz-sla"):
-        rows = query_all("SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' LIMIT 8")
+        if not has_permission(actor, "production", "view"):
+            return jsonify({"error": "Forbidden: missing production.view permission"}), 403
+        if actor["designation_code"] == "editor":
+            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (actor["id"],))
+            rows = query_all(
+                "SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' AND assigned_editor_id = %s LIMIT 8",
+                (emp["id"] if emp else -1,),
+            )
+        else:
+            rows = query_all("SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' LIMIT 8")
         record_integration_event("slack", "interactive.sla_status", {"count": len(rows)}, status="sent")
         return jsonify({"ok": True, "response_type": "ephemeral", "at_risk_count": len(rows), "items": [dict(r) for r in rows]})
 
     if action in ("advance_stage", "/sz-stage"):
+        if not has_permission(actor, "production", "edit"):
+            return jsonify({"error": "Forbidden: missing production.edit permission"}), 403
         did = int(data.get("deliverable_id") or 0)
+        deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
+        if not deliv:
+            return jsonify({"error": "Deliverable not found"}), 404
+        if not can_access_deliverable(actor, deliv):
+            return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
         to_stage = (data.get("to_stage") or "").strip()
         payload, code = execute_stage_transition(did, to_stage, actor["id"], note=(data.get("note") or "Moved via Slack Action").strip())
         record_integration_event("slack", "interactive.advance_stage", {"deliverable_id": did, "to_stage": to_stage, "code": code}, status="sent")
         return jsonify(payload), code
 
     if action in ("remote_checkin", "/sz-checkin"):
+        if not has_permission(actor, "attendance", "create"):
+            return jsonify({"error": "Forbidden: missing attendance.create permission"}), 403
         emp = query_one("SELECT id, full_name FROM employees WHERE user_id = %s", (actor["id"],))
         if not emp:
             return jsonify({"error": "No employee profile for Slack user"}), 404

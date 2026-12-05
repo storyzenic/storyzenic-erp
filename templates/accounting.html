@@ -7,25 +7,29 @@
 {% block content %}
 <div class="sz-tabs">
   <button class="sz-tab active" data-tab="overview">Overview &amp; Cashflow</button>
-  <button class="sz-tab" data-tab="invoices">Invoices ({{ invoices | length }})</button>
-  <button class="sz-tab" data-tab="payments">Payments &amp; FX ({{ payments | length }})</button>
+  <button class="sz-tab" data-tab="invoices">Invoices ({{ total_invoices | default(invoices | length) }})</button>
+  <button class="sz-tab" data-tab="payments">Payments &amp; FX ({{ total_payments | default(payments | length) }})</button>
   <button class="sz-tab" data-tab="trial">Trial Balance (Diff: {{ tb.difference }} BDT)</button>
   <button class="sz-tab" data-tab="journal">Journal ({{ journal_entries | length }})</button>
   <button class="sz-tab" data-tab="expenses">Expenses ({{ expenses | length }})</button>
   <button class="sz-tab" data-tab="profit">Project Profitability</button>
   <button class="sz-tab" data-tab="fx">FX Rates</button>
+  {% if total_pages is defined and total_pages > 1 %}
+  <div style="display:flex;gap:6px;align-items:center;font-size:12px;">
+    {% if page > 1 %}<a class="br-btn" href="/accounting?page={{ page - 1 }}&amp;per_page={{ per_page }}">Prev</a>{% endif %}
+    <span>Page {{ page }} / {{ total_pages }}</span>
+    {% if page < total_pages %}<a class="br-btn" href="/accounting?page={{ page + 1 }}&amp;per_page={{ per_page }}">Next</a>{% endif %}
+  </div>
+  {% endif %}
   <button class="br-btn" style="margin-left:auto;" type="button" onclick="window.szOpenModuleSettings('accounting')">Settings</button>
   <a class="br-btn" href="/accounting/subscriptions">Subscriptions →</a>
   <button class="br-btn br-btn-primary" onclick="document.getElementById('inv-modal').classList.add('open')">+ New Invoice</button>
 </div>
 
 <div class="sz-panel active" id="tab-overview">
-  {% set total_inv_bdt = invoices | rejectattr('status', 'equalto', 'voided') | map(attribute='total_bdt_invoice_date') | sum %}
-  {% set total_cash_bdt = payments | rejectattr('status', 'equalto', 'voided') | map(attribute='actual_bdt_received') | sum %}
-  {% set open_ar_bdt = invoices | selectattr('status', 'in', ['sent', 'partial']) | map(attribute='total_bdt_invoice_date') | sum %}
   <div class="sz-grid-4" style="margin-bottom:16px;">
-    <div class="sz-metric-card"><div class="sz-kpi-lbl">Total Invoiced (BDT)</div><div class="sz-kpi-num" style="color:var(--brand-yellow);">{{ "{:,.0f}".format(total_inv_bdt) }}</div><div class="sz-kpi-sub">{{ invoices | length }} total invoices</div></div>
-    <div class="sz-metric-card"><div class="sz-kpi-lbl">Settled Cash (BDT)</div><div class="sz-kpi-num" style="color:var(--br-in);">{{ "{:,.0f}".format(total_cash_bdt) }}</div><div class="sz-kpi-sub">{{ payments | length }} posted settlements</div></div>
+    <div class="sz-metric-card"><div class="sz-kpi-lbl">Total Invoiced (BDT)</div><div class="sz-kpi-num" style="color:var(--brand-yellow);">{{ "{:,.0f}".format(total_inv_bdt) }}</div><div class="sz-kpi-sub">{{ total_invoices | default(invoices | length) }} total invoices</div></div>
+    <div class="sz-metric-card"><div class="sz-kpi-lbl">Settled Cash (BDT)</div><div class="sz-kpi-num" style="color:var(--br-in);">{{ "{:,.0f}".format(total_cash_bdt) }}</div><div class="sz-kpi-sub">{{ total_payments | default(payments | length) }} posted settlements</div></div>
     <div class="sz-metric-card"><div class="sz-kpi-lbl">Open AR Balance</div><div class="sz-kpi-num" style="color:var(--br-amber);">{{ "{:,.0f}".format(open_ar_bdt) }}</div><div class="sz-kpi-sub">Awaiting client settlement</div></div>
     <div class="sz-metric-card"><div class="sz-kpi-lbl">Trial Balance Proof</div><div class="sz-kpi-num" style="color:var(--br-in);">{{ tb.difference }} BDT</div><div class="sz-kpi-sub">Double-entry DR = CR invariant</div></div>
   </div>
@@ -58,7 +62,7 @@
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/pdf/invoice/{{ inv.id }}.pdf" target="_blank">PDF</a>
               <button class="br-btn" style="padding:4px 8px;font-size:11px;" data-sz-chatter="1" data-entity="invoice" data-id="{{ inv.id }}" data-label="{{ inv.invoice_number }}">Chatter</button>
               {% if inv.status in ['draft', 'sent', 'partial'] %}
-              <button class="br-btn br-btn-primary" data-action="open-settle" data-id="{{ inv.id }}" data-inv-number="{{ inv.invoice_number }}" data-currency="{{ inv.currency }}" data-remaining="{{ inv.total_amount - inv.paid_fx }}" data-fx="{{ inv.fx_rate_to_bdt }}">Settle</button>
+              <button class="br-btn br-btn-primary" data-action="open-settle" data-id="{{ inv.id }}" data-inv-number="{{ inv.invoice_number }}" data-currency="{{ inv.currency }}" data-remaining="{{ inv.total_amount - inv.paid_fx - (inv.credited_fx or 0) }}" data-fx="{{ inv.fx_rate_to_bdt }}">Settle</button>
               <button class="br-btn br-btn-danger" onclick="requestVoid({{ inv.id }})">Void</button>
               {% elif inv.status == 'voided' %}
               <span style="font-size:11px;color:var(--br-out);">{{ inv.void_reason }}</span>

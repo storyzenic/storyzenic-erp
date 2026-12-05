@@ -87,7 +87,7 @@ def render_sop_markdown(raw_md: str) -> dict[str, Any]:
         return (
             "<div class=\"sz-code-wrap\">"
             "<div class=\"sz-code-bar\"><span>CODE / SNIPPET</span>"
-            "<button type=\"button\" class=\"sz-code-copy\" onclick=\"window.szCopyCode(this)\" aria-label=\"Copy code snippet\">Copy</button></div>"
+            "<button type=\"button\" class=\"sz-code-copy\" aria-label=\"Copy code snippet\">Copy</button></div>"
             f"<pre><code>{body}</code></pre></div>"
         )
 
