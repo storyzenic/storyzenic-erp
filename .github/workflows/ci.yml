@@ -5,6 +5,7 @@ on:
     branches: ["main", "hardening/**"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 jobs:
   test-and-security:
