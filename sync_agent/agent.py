@@ -54,6 +54,10 @@ def save_since_utc(dt: datetime) -> None:
 
 
 def push_to_erp(erp_url: str, device_token: str, payload: dict) -> dict:
+    from urllib.parse import urlparse
+    parsed = urlparse(erp_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported ERP URL scheme: {parsed.scheme or 'none'}")
     endpoint = erp_url.rstrip("/") + "/api/v1/attendance/push"
     req = urllib.request.Request(
         endpoint,
@@ -64,7 +68,7 @@ def push_to_erp(erp_url: str, device_token: str, payload: dict) -> dict:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:  # nosec B310 - scheme validated above
         return json.loads(resp.read().decode("utf-8"))
 
 
