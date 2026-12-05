@@ -94,7 +94,20 @@ def run_sla_check() -> dict[str, int]:
 
 
 def run_device_health_check() -> int:
-    """Mark attendance devices stale if >30 minutes since last_sync_at."""
+    """Optionally poll live LAN K40 devices when ENABLE_DIRECT_K40_WORKER_SYNC=1, and mark stale devices."""
+    if os.environ.get("ENABLE_DIRECT_K40_WORKER_SYNC", "0").strip() == "1":
+        from app.blueprints.attendance import sync_live_k40_device
+
+        devs = query_all("SELECT * FROM devices ORDER BY id")
+        for dev in devs:
+            ip = (dev.get("ip_address") or "").strip()
+            if not ip or ip == "192.168.1.201":
+                continue
+            try:
+                sync_live_k40_device(dev, include_users=True)
+            except Exception as exc:
+                logger.warning("Direct K40 poll failed for %s (%s): %s", dev.get("name"), ip, exc)
+
     threshold = utc_now() - timedelta(minutes=30)
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -295,10 +308,12 @@ def run_once() -> None:
         auto_q = _run_step("automation_outbox", process_pending_automation_runs)
         int_outbox = _run_step("integration_outbox", process_queued_integration_events)
         oauth_ref = _run_step("oauth_refresh", refresh_expiring_oauth_tokens)
+        from app.crm_journey import process_due_email_sequences
+        seq_runs = _run_step("crm_email_sequences", process_due_email_sequences)
         purged_logins = _run_step("login_attempts_cleanup", cleanup_stale_login_attempts)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, absent_mat=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, purged_logins=%s",
-            sla, stale, absent_mat, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, purged_logins,
+            "Worker tick complete: sla=%s, stale_devices=%s, absent_mat=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, seq_runs=%s, purged_logins=%s",
+            sla, stale, absent_mat, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, seq_runs, purged_logins,
         )
     finally:
         try:

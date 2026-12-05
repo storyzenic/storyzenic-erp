@@ -43,6 +43,14 @@
 </div>
 
 <div class="sz-panel" id="tab-devices">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+    <div style="font-size:12.5px;color:var(--text-secondary);">
+      Direct LAN Sync (<code>pyzk TCP/UDP :4370</code>) &amp; ZKTeco-Pulse Webhook (<code>POST /api/v1/webhooks/zkteco-pulse</code>)
+    </div>
+    {% if current_user.designation_code in ['owner', 'pm'] %}
+    <button class="br-btn br-btn-primary" type="button" onclick="openDeviceModal()">+ Register / Edit K40 Device</button>
+    {% endif %}
+  </div>
   <div class="sz-grid-3" style="margin-bottom:18px;">
     {% for dev in devices %}
     <div class="sz-metric-card">
@@ -52,17 +60,48 @@
       </div>
       <div class="sz-timer" style="text-align:left;font-size:12px;color:var(--text-secondary);margin-top:8px;line-height:1.6;">
         {{ dev.ip_address }}:{{ dev.port }} ({{ dev.transport | upper }}) · TZ: {{ dev.timezone }}<br>
+        {% if dev.serial_number %}SN: <strong>{{ dev.serial_number }}</strong> · FW: {{ dev.firmware_version or '—' }}<br>{% endif %}
         Last Sync: {{ dev.last_sync_at | dhaka }}<br>
         Drift: <strong>{{ dev.clock_drift_seconds }}s</strong> · Records: <strong>{{ dev.last_record_count }}/{{ dev.device_capacity }}</strong>
+        {% if dev.pulse_bridge_url %}<br>Pulse Bridge: <code>{{ dev.pulse_bridge_url }}</code>{% endif %}
+        {% if dev.last_error %}<br><span style="color:#f87171;">Last Error: {{ dev.last_error }}</span>{% endif %}
       </div>
       {% if current_user.designation_code in ['owner', 'pm'] %}
-      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="br-btn br-btn-primary" onclick="runMockSync()">Simulate K40 Punch Sync</button>
+      <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="br-btn" type="button" onclick="testK40Device({{ dev.id }})">Test Connection</button>
+        <button class="br-btn br-btn-primary" type="button" onclick="liveK40Sync({{ dev.id }})">Live Pull Now</button>
+        {% if dev.pulse_bridge_url %}
+        <button class="br-btn" type="button" onclick="syncPulseBridge({{ dev.id }})">Pull Pulse</button>
+        {% endif %}
+        <button class="br-btn" type="button" onclick="editDevice({{ dev.id }}, '{{ dev.name | e }}', '{{ dev.ip_address | e }}', {{ dev.port }}, {{ dev.comm_key or 0 }}, '{{ dev.transport }}', '{{ dev.timezone | e }}', '{{ (dev.pulse_bridge_url or '') | e }}')">Edit</button>
+        <button class="br-btn" type="button" onclick="runMockSync()">Simulate</button>
       </div>
       {% endif %}
     </div>
     {% endfor %}
   </div>
+  {% if current_user.designation_code in ['owner', 'pm'] %}
+  <div class="sz-modal-backdrop" id="k40-device-modal">
+    <div class="sz-modal">
+      <h3 style="margin-top:0;" id="k40-modal-title">Register ZKTeco K40 Terminal</h3>
+      <form id="k40-device-form" class="sz-form-grid">
+        <input type="hidden" name="id" id="k40-id">
+        <div class="sz-field" style="grid-column:1/-1;"><label>Device Name *</label><input class="br-input" name="name" id="k40-name" required placeholder="K40 Studio Entrance"></div>
+        <div class="sz-field"><label>IP Address *</label><input class="br-input" name="ip_address" id="k40-ip" required placeholder="192.168.0.70"></div>
+        <div class="sz-field"><label>Port *</label><input class="br-input" name="port" id="k40-port" type="number" value="4370" required></div>
+        <div class="sz-field"><label>Comm Key</label><input class="br-input" name="comm_key" id="k40-key" type="number" value="0"></div>
+        <div class="sz-field"><label>Transport</label><select class="br-select" name="transport" id="k40-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
+        <div class="sz-field"><label>Timezone</label><input class="br-input" name="timezone" id="k40-tz" value="Asia/Dhaka"></div>
+        <div class="sz-field"><label>ZKTeco-Pulse URL (Optional)</label><input class="br-input" name="pulse_bridge_url" id="k40-pulse" placeholder="http://127.0.0.1:8080"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>Device Token (leave blank on edit to keep existing)</label><input class="br-input" name="device_token" id="k40-tok" placeholder="Auto-generated if empty"></div>
+        <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+          <button type="button" class="br-btn" onclick="document.getElementById('k40-device-modal').classList.remove('open')">Cancel</button>
+          <button type="submit" class="br-btn br-btn-primary">Save Device</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {% endif %}
   {% if unmapped and current_user.designation_code in ['owner', 'pm', 'accounts'] %}
   <div class="br-card" style="border-color:var(--br-amber);">
     <h3 style="margin-top:0;color:var(--br-amber);">Unmapped Device User Queue ({{ unmapped | length }})</h3>
@@ -163,22 +202,101 @@
 
 {% block extra_scripts %}
 <script>
+function activateAttTab(tabName) {
+  var btn = document.querySelector('.sz-tab[data-tab="' + tabName + '"]');
+  if (!btn) return;
+  document.querySelectorAll('.sz-tab[data-tab]').forEach(function (b) { b.classList.remove('active'); });
+  document.querySelectorAll('.sz-panel').forEach(function (p) { p.classList.remove('active'); });
+  btn.classList.add('active');
+  var p = document.getElementById('tab-' + tabName);
+  if (p) p.classList.add('active');
+}
 document.querySelectorAll('.sz-tab[data-tab]').forEach(function (btn) {
   btn.addEventListener('click', function () {
-    document.querySelectorAll('.sz-tab[data-tab]').forEach(function (b) { b.classList.remove('active'); });
-    document.querySelectorAll('.sz-panel').forEach(function (p) { p.classList.remove('active'); });
-    btn.classList.add('active');
-    var p = document.getElementById('tab-' + btn.dataset.tab);
-    if (p) p.classList.add('active');
+    activateAttTab(btn.dataset.tab);
+    if (history.replaceState) history.replaceState(null, '', '#' + btn.dataset.tab);
   });
 });
+if (location.hash && location.hash.length > 1) {
+  activateAttTab(location.hash.slice(1));
+}
+function reloadOnTab(tabName, delayMs) {
+  location.hash = '#' + tabName;
+  setTimeout(function () { location.reload(); }, delayMs || 800);
+}
+function openDeviceModal() {
+  document.getElementById('k40-id').value = '';
+  document.getElementById('k40-modal-title').textContent = 'Register ZKTeco K40 Terminal';
+  document.getElementById('k40-device-form').reset();
+  document.getElementById('k40-port').value = '4370';
+  document.getElementById('k40-tz').value = 'Asia/Dhaka';
+  document.getElementById('k40-device-modal').classList.add('open');
+}
+function editDevice(id, name, ip, port, key, transport, tz, pulse) {
+  document.getElementById('k40-id').value = id;
+  document.getElementById('k40-modal-title').textContent = 'Edit ZKTeco K40 Terminal';
+  document.getElementById('k40-name').value = name;
+  document.getElementById('k40-ip').value = ip;
+  document.getElementById('k40-port').value = port;
+  document.getElementById('k40-key').value = key;
+  document.getElementById('k40-transport').value = transport;
+  document.getElementById('k40-tz').value = tz;
+  document.getElementById('k40-pulse').value = pulse;
+  document.getElementById('k40-tok').value = '';
+  document.getElementById('k40-device-modal').classList.add('open');
+}
+var k40Form = document.getElementById('k40-device-form');
+if (k40Form) {
+  k40Form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/attendance/api/devices', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        window.szToast(res.j.device_token ? ('Saved! Token: ' + res.j.device_token) : 'Device saved');
+        reloadOnTab('devices', 900);
+      });
+  });
+}
+function testK40Device(id) {
+  window.szToast('Probing ZKTeco K40 over LAN...', 'info');
+  window.szFetch('/attendance/api/devices/' + id + '/test', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast('Offline: ' + (res.j.error || 'Connect failed'), 'error');
+      var p = res.j.probe || {};
+      window.szToast('Online! SN ' + (p.serial_number || 'K40') + ' · Records: ' + (p.records_count || 0) + ' · Drift: ' + (p.clock_drift_seconds || 0) + 's');
+      reloadOnTab('devices', 900);
+    });
+}
+function liveK40Sync(id) {
+  window.szToast('Pulling punches from ZKTeco K40...', 'info');
+  window.szFetch('/attendance/api/devices/' + id + '/live-sync', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast('Sync failed: ' + (res.j.error || 'Error'), 'error');
+      window.szToast('Live K40 Sync OK! Inserted: ' + res.j.inserted + ', Duplicates: ' + res.j.duplicates);
+      reloadOnTab('devices', 900);
+    });
+}
+function syncPulseBridge(id) {
+  window.szFetch('/attendance/api/devices/' + id + '/sync-pulse', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast('Pulse Bridge failed: ' + (res.j.error || 'Error'), 'error');
+      window.szToast('Pulse Bridge Sync OK! Inserted: ' + res.j.inserted);
+      reloadOnTab('devices', 900);
+    });
+}
 function runMockSync() {
   window.szFetch('/attendance/api/mock-sync', { method: 'POST', body: '{}' })
     .then(function (r) { return r.json(); })
     .then(function (res) {
       if (res.ok) {
         window.szToast('Synced! Inserted: ' + res.inserted + ', Duplicates ignored: ' + res.duplicates);
-        setTimeout(function () { location.reload(); }, 700);
+        reloadOnTab('devices', 700);
       }
     });
 }

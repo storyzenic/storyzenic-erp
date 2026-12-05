@@ -277,6 +277,37 @@ def collect_unified_events(user: dict[str, Any], start_dt: datetime, end_dt: dat
                 "editable": False,
             })
 
+    # 7. External Synced Events (Google Calendar, ClickUp Tasks, Outlook 365, Calendly, ICS Feeds)
+    if want("external"):
+        try:
+            erows = query_all(
+                """
+                SELECT ece.*, cef.name AS feed_name
+                FROM external_calendar_events ece
+                LEFT JOIN calendar_external_feeds cef ON cef.id = ece.feed_id
+                WHERE ece.start_at <= %s AND ece.end_at >= %s
+                ORDER BY ece.start_at ASC
+                """,
+                (end_dt, start_dt),
+            )
+            for er in erows:
+                items.append({
+                    "id": f"ext-{er['id']}",
+                    "layer": "external",
+                    "category": er["provider"],
+                    "title": er["title"],
+                    "start": er["start_at"].isoformat(),
+                    "end": er["end_at"].isoformat(),
+                    "all_day": bool(er["all_day"]),
+                    "color": er.get("color") or "#38bdf8",
+                    "location": er.get("location") or er.get("feed_name") or er["provider"].replace("_", " ").title(),
+                    "notes": er.get("description") or "",
+                    "source_url": er.get("external_url") or "/integrations",
+                    "editable": False,
+                })
+        except Exception:
+            pass
+
     items.sort(key=lambda x: x["start"])
     return items
 
@@ -483,6 +514,115 @@ def _build_ics(events: list[dict[str, Any]]) -> str:
             lines.append(_ics_fold(ln))
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
+
+
+@calendar_bp.route("/calendar/api/integrations", methods=["GET"])
+@require_module("calendar", "view")
+def api_calendar_integrations():
+    """Return status of Google Calendar, ClickUp, Outlook 365, Calendly + subscribed ICS feeds."""
+    providers = ("google_calendar", "clickup", "outlook_365", "calendly", "apple_ical", "notion")
+    conns = query_all(
+        """
+        SELECT provider, display_name, is_enabled, sandbox_mode, last_health_status, last_health_message
+        FROM integration_connections
+        WHERE provider = ANY(%s)
+        """,
+        (list(providers),),
+    )
+    by_p = {c["provider"]: c for c in conns}
+    summaries = [
+        by_p.get(p) or {"provider": p, "display_name": p.replace("_", " ").title(), "is_enabled": False, "sandbox_mode": True, "last_health_status": "unconfigured", "last_health_message": ""}
+        for p in providers
+    ]
+    feeds = query_all("SELECT * FROM calendar_external_feeds ORDER BY id DESC")
+    ext_count = (query_one("SELECT COUNT(*) AS c FROM external_calendar_events") or {}).get("c", 0)
+    return jsonify({"ok": True, "providers": summaries, "feeds": feeds, "external_event_count": ext_count})
+
+
+@calendar_bp.route("/calendar/api/feeds", methods=["POST"])
+@require_module("calendar", "create")
+def api_create_external_feed():
+    from app.calendar_sync import PROVIDER_COLORS, sync_external_ics_feed
+
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    provider = (data.get("provider") or "custom_ics").strip().lower()
+    url = (data.get("feed_url") or "").strip()
+    if provider not in PROVIDER_COLORS:
+        return jsonify({"error": f"Unsupported feed provider: {provider}"}), 400
+    if not name or not url or not (url.startswith("https://") or url.startswith("http://") or url.startswith("webcal://")):
+        return jsonify({"error": "Valid feed name and http(s)/webcal URL are required"}), 400
+    color = (data.get("color") or "").strip() or PROVIDER_COLORS[provider]
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        color = PROVIDER_COLORS[provider]
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO calendar_external_feeds (name, provider, feed_url, color, created_by)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (name[:120], provider, url[:500], color, g.current_user["id"]),
+        )
+        feed = cur.fetchone()
+    log_audit("calendar_feed_added", "calendar_external_feed", feed["id"], new_data={"name": name, "provider": provider})
+    sync_res = None
+    if data.get("sync_now"):
+        sync_res = sync_external_ics_feed(feed["id"])
+    return jsonify({"ok": True, "feed": feed, "sync": sync_res}), 201
+
+
+@calendar_bp.route("/calendar/api/feeds/<int:feed_id>/sync", methods=["POST"])
+@require_module("calendar", "edit")
+def api_sync_external_feed(feed_id: int):
+    from app.calendar_sync import sync_external_ics_feed
+
+    data = request.get_json(silent=True) or {}
+    res = sync_external_ics_feed(feed_id, ics_override_text=data.get("ics_content"))
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@calendar_bp.route("/calendar/api/feeds/<int:feed_id>/delete", methods=["POST"])
+@require_module("calendar", "edit")
+def api_delete_external_feed(feed_id: int):
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM calendar_external_feeds WHERE id = %s RETURNING id", (feed_id,))
+        row = cur.fetchone()
+    if not row:
+        return jsonify({"error": "Feed not found"}), 404
+    log_audit("calendar_feed_deleted", "calendar_external_feed", feed_id)
+    return jsonify({"ok": True})
+
+
+@calendar_bp.route("/calendar/api/sync/<provider>", methods=["POST"])
+@require_module("calendar", "edit")
+def api_sync_calendar_provider(provider: str):
+    from app.calendar_sync import sync_clickup_tasks, sync_google_calendar, sync_outlook_calendar
+
+    prov = provider.strip().lower()
+    if prov == "google_calendar":
+        res = sync_google_calendar(g.current_user["id"])
+    elif prov == "clickup":
+        res = sync_clickup_tasks(g.current_user["id"])
+    elif prov == "outlook_365":
+        res = sync_outlook_calendar(g.current_user["id"])
+    else:
+        return jsonify({"error": f"Unsupported calendar sync provider: {prov}"}), 400
+    log_audit("calendar_provider_synced", "integration", prov, new_data=res)
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@calendar_bp.route("/calendar/api/events/<int:ev_id>/push/<provider>", methods=["POST"])
+@require_module("calendar", "edit")
+def api_push_event_external(ev_id: int, provider: str):
+    from app.calendar_sync import push_studio_event_to_provider
+
+    res = push_studio_event_to_provider(ev_id, provider)
+    if res.get("ok"):
+        log_audit("calendar_event_pushed", "calendar_event", ev_id, new_data={"provider": provider, **res.get("external_refs", {})})
+        return jsonify(res), 200
+    return jsonify(res), 400
 
 
 @calendar_bp.route("/calendar/export.ics")

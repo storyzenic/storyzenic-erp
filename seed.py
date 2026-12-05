@@ -675,6 +675,56 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
                     """
                 )
 
+            cur.execute("SELECT COUNT(*) AS c FROM email_campaigns")
+            if cur.fetchone()["c"] == 0:
+                cur.execute(
+                    """
+                    INSERT INTO email_campaigns (name, subject, preview_text, body_text, target_segment, email_provider, status, created_by)
+                    VALUES
+                        ('Q4 YouTube Retention Audit', 'Quick retention cut idea for {{brand_name}}', '48h creator edit sprint slots open', 'Hi {{lead_name}},\n\nLoved your recent uploads on {{brand_name}}. We put together a custom retention edit framework tailored to {{service_interest}}.\n\nBest,\n{{owner_name}}', 'all_leads', 'resend', 'draft', %s)
+                    """,
+                    (user_ids["bd@storyzenic.com"],),
+                )
+
+            cur.execute("SELECT COUNT(*) AS c FROM email_sequences")
+            if cur.fetchone()["c"] == 0:
+                cur.execute(
+                    """
+                    INSERT INTO email_sequences (name, description, trigger_type, email_provider, is_active, created_by)
+                    VALUES ('Creator Outbound 3-Step', 'Day 0 intro + Day 3 sample cut + Day 7 case study', 'lead_created', 'resend', TRUE, %s)
+                    RETURNING id
+                    """,
+                    (user_ids["bd@storyzenic.com"],),
+                )
+                sq_id = cur.fetchone()["id"]
+                for step_ord, ddays, subj, btxt in [
+                    (1, 0, "Retention editing idea for {{brand_name}}", "Hi {{lead_name}}, noticed great momentum on {{brand_name}}."),
+                    (2, 3, "Free 60s sample cut for {{brand_name}}", "Quick follow-up — happy to edit a 60s cold open sample for {{brand_name}}."),
+                    (3, 7, "How creators scale 48h YouTube delivery", "Sharing a quick breakdown of our 48h post-production turnaround."),
+                ]:
+                    cur.execute(
+                        "INSERT INTO email_sequence_steps (sequence_id, step_order, delay_days, subject, body_text) VALUES (%s, %s, %s, %s, %s)",
+                        (sq_id, step_ord, ddays, subj, btxt),
+                    )
+
+            cur.execute("SELECT COUNT(*) AS c FROM client_onboarding_checklists")
+            if cur.fetchone()["c"] == 0 and c1_id:
+                for sk, stitle, sorder, isd in [
+                    ("drive_folder", "Google Drive Raw Footage & Export Folders Provisioned", 10, True),
+                    ("brand_style_memory", "Brand Guidelines, LUTs & Editing Style Memory Captured", 20, True),
+                    ("portal_access", "White-Labeled Client Portal Access Sent", 30, False),
+                    ("kickoff_call", "Creative Kickoff Call Scheduled on Master Calendar", 40, False),
+                    ("deposit_settled", "Deposit Invoice Settled & Producer Assigned", 50, True),
+                ]:
+                    cur.execute(
+                        """
+                        INSERT INTO client_onboarding_checklists (client_id, step_key, title, sort_order, is_done)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (client_id, step_key) DO NOTHING
+                        """,
+                        (c1_id, sk, stitle, sorder, isd),
+                    )
+
             conn.commit()
     try:
         from app.blueprints.enterprise import sync_sops_to_wiki

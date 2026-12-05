@@ -345,6 +345,9 @@
 
     document.getElementById('br-burger').onclick = function () { b.classList.toggle('br-side-open'); };
     back.onclick = function () { b.classList.remove('br-side-open'); };
+    window.addEventListener('resize', function () {
+      if (window.innerWidth <= 900) b.classList.remove('br-side-open');
+    });
     document.getElementById('br-collapse').onclick = function () {
       var mini = b.classList.toggle('br-side-mini');
       store('sz_side_mini', mini ? '1' : '0');

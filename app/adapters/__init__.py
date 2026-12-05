@@ -55,6 +55,8 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("brevo", "Brevo (Sendinblue)", "email", "manual", ["api_key"], ["sender_name", "sender_email"]),
     _prov("zoho_mail", "Zoho Mail", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "account_id"], "https://accounts.zoho.com/oauth/v2/auth", "https://accounts.zoho.com/oauth/v2/token", "ZohoMail.messages.ALL"),
     _prov("google_calendar", "Google Calendar", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "calendar_id"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/calendar.events"),
+    _prov("calendly", "Calendly Scheduling", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "ics_feed_url", "scheduling_url"], "https://auth.calendly.com/oauth/authorize", "https://auth.calendly.com/oauth/token", "default"),
+    _prov("apple_ical", "Apple iCloud / CalDAV ICS", "email", "manual", [], ["ics_feed_url", "calendar_name"]),
     # Storage & Video Review (8)
     _prov("google_drive", "Google Drive", "storage", "oauth2", ["client_secret", "oauth_refresh_token"], ["client_id", "root_folder_id", "template_folders"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/drive.file"),
     _prov("dropbox", "Dropbox Business", "storage", "oauth2", ["app_secret", "refresh_token"], ["app_key", "root_path"], "https://www.dropbox.com/oauth2/authorize", "https://api.dropboxapi.com/oauth2/token", "files.content.write"),
@@ -90,7 +92,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("notion", "Notion Workspace", "ai", "oauth2", ["client_secret", "access_token"], ["client_id", "database_id"], "https://api.notion.com/v1/oauth/authorize", "https://api.notion.com/v1/oauth/token", "read_content"),
     _prov("linear", "Linear Issues", "ai", "oauth2", ["client_secret", "access_token"], ["client_id", "team_key"], "https://linear.app/oauth/authorize", "https://api.linear.app/oauth/token", "read,write"),
     _prov("figma", "Figma Files", "ai", "oauth2", ["client_secret", "refresh_token"], ["client_id", "team_id"], "https://www.figma.com/oauth", "https://api.figma.com/v1/oauth/token", "files:read"),
-    _prov("clickup", "ClickUp Tasks", "ai", "oauth2", ["client_secret", "access_token"], ["client_id", "workspace_id"], "https://app.clickup.com/api", "https://api.clickup.com/api/v2/oauth/token", "task:write"),
+    _prov("clickup", "ClickUp Tasks", "ai", "oauth2", ["client_secret", "access_token"], ["client_id", "workspace_id", "list_id"], "https://app.clickup.com/api", "https://api.clickup.com/api/v2/oauth/token", "task:write"),
 ]
 PROVIDER_META = {p["provider"]: p for p in PROVIDER_CATALOG}
 

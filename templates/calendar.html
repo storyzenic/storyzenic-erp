@@ -20,6 +20,7 @@
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
     <a class="br-btn" href="/calendar/export.ics">Export .ics</a>
+    <button class="br-btn" type="button" onclick="openExternalSyncModal()">Google / ClickUp Sync</button>
     <button class="br-btn" type="button" onclick="issueFeedUrl()">Sync Feed URL</button>
     <button class="br-btn br-btn-primary" type="button" onclick="openEventModal()">+ New Event</button>
   </div>
@@ -32,6 +33,7 @@
   {% if can_crm_layer %}<label class="sz-mark-pill" style="cursor:pointer;"><input type="checkbox" class="cal-layer" value="crm" checked> CRM Follow-ups</label>{% endif %}
   <label class="sz-mark-pill" style="cursor:pointer;"><input type="checkbox" class="cal-layer" value="assets" checked> Gear Bookings</label>
   <label class="sz-mark-pill" style="cursor:pointer;"><input type="checkbox" class="cal-layer" value="people" checked> Leaves &amp; Holidays</label>
+  <label class="sz-mark-pill" style="cursor:pointer;"><input type="checkbox" class="cal-layer" value="external" checked> External (Google/ClickUp/ICS)</label>
   {% if can_finance_layer %}<label class="sz-mark-pill" style="cursor:pointer;"><input type="checkbox" class="cal-layer" value="finance" checked> Invoices &amp; Renewals</label>{% endif %}
 </div>
 
@@ -83,10 +85,48 @@
     </div>
     <h3 id="cd-title" style="margin:4px 0 8px;">Event Title</h3>
     <div id="cd-meta" style="font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:14px;"></div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;">
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+      <button class="br-btn" id="cd-push-gcal" type="button" style="display:none;">Push → Google Cal</button>
+      <button class="br-btn" id="cd-push-clickup" type="button" style="display:none;">Create ClickUp Task</button>
       <a class="br-btn br-btn-primary" id="cd-open-src" href="#">Open Source Module →</a>
       <button class="br-btn br-btn-danger" id="cd-del-btn" type="button" style="display:none;">Delete Event</button>
     </div>
+  </div>
+</div>
+
+<!-- External Calendar Sync Hub Modal (Google Calendar, ClickUp, Outlook 365, Calendly, ICS) -->
+<div class="sz-modal-backdrop" id="cal-ext-modal">
+  <div class="sz-modal" style="max-width:720px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;">External Calendar &amp; Task Sync Hub</h3>
+      <button type="button" class="br-btn" onclick="document.getElementById('cal-ext-modal').classList.remove('open')">Close</button>
+    </div>
+    <p style="font-size:12px;color:var(--text-secondary);margin-top:0;">
+      Connect two-way OAuth providers in <a href="/integrations" style="color:var(--brand-yellow);">Integrations Hub</a> or subscribe to any private Google Calendar, ClickUp, Calendly, Notion, or Apple <code>.ics</code> feed below.
+    </p>
+    <div id="cal-ext-providers" class="sz-grid-3" style="margin-bottom:14px;"></div>
+    <div class="br-card" style="background:var(--bg-elevated);margin-bottom:12px;">
+      <strong style="font-size:13px;">Subscribe to External .ics / Webcal Feed</strong>
+      <form id="cal-ext-feed-form" class="sz-form-grid" style="margin-top:8px;">
+        <div class="sz-field"><label>Provider</label>
+          <select class="br-select" name="provider">
+            <option value="google_calendar">Google Calendar (.ics)</option>
+            <option value="clickup">ClickUp Calendar Feed</option>
+            <option value="outlook_365">Outlook 365 (.ics)</option>
+            <option value="calendly">Calendly Events</option>
+            <option value="notion">Notion Calendar</option>
+            <option value="apple_ical">Apple iCloud Calendar</option>
+            <option value="custom_ics">Other Webcal / ICS</option>
+          </select>
+        </div>
+        <div class="sz-field"><label>Feed Name *</label><input class="br-input" name="name" required placeholder="Studio Google Calendar"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>ICS / Webcal HTTPS URL *</label><input class="br-input" name="feed_url" required placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"></div>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+          <button type="submit" class="br-btn br-btn-primary">Add &amp; Sync Feed</button>
+        </div>
+      </form>
+    </div>
+    <div id="cal-ext-feeds-list"></div>
   </div>
 </div>
 {% endblock %}
@@ -213,6 +253,8 @@
     document.getElementById('cd-meta').innerHTML = 'Start: <strong>' + window.szEsc(ev.start) + '</strong><br>Location: ' + window.szEsc(ev.location || 'Studio') + '<br>Notes: ' + window.szEsc(ev.notes || '—');
     document.getElementById('cd-open-src').href = ev.source_url || '/';
     var delBtn = document.getElementById('cd-del-btn');
+    var pushGcal = document.getElementById('cd-push-gcal');
+    var pushCu = document.getElementById('cd-push-clickup');
     if (ev.editable && ev.raw_id) {
       delBtn.style.display = 'inline-flex';
       delBtn.onclick = function () {
@@ -222,11 +264,98 @@
           loadEvents();
         });
       };
+      pushGcal.style.display = 'inline-flex';
+      pushGcal.onclick = function () { pushEventTo(ev.raw_id, 'google_calendar'); };
+      pushCu.style.display = 'inline-flex';
+      pushCu.onclick = function () { pushEventTo(ev.raw_id, 'clickup'); };
     } else {
       delBtn.style.display = 'none';
+      pushGcal.style.display = 'none';
+      pushCu.style.display = 'none';
     }
     document.getElementById('cal-detail-modal').classList.add('open');
   };
+
+  window.pushEventTo = function (rawId, prov) {
+    window.szFetch('/calendar/api/events/' + rawId + '/push/' + prov, { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Enable ' + prov + ' in Integrations Hub first', 'warn');
+        window.szToast('Pushed to ' + prov.replace('_', ' ') + (res.j.simulated ? ' (sandbox)' : ' (live)'));
+      });
+  };
+
+  window.openExternalSyncModal = function () {
+    document.getElementById('cal-ext-modal').classList.add('open');
+    loadExternalHub();
+  };
+
+  window.loadExternalHub = function () {
+    window.szFetch('/calendar/api/integrations').then(function (r) { return r.json(); }).then(function (d) {
+      var provWrap = document.getElementById('cal-ext-providers');
+      var syncables = ['google_calendar', 'clickup', 'outlook_365'];
+      provWrap.innerHTML = (d.providers || []).filter(function (p) { return syncables.indexOf(p.provider) > -1; }).map(function (p) {
+        var badge = p.is_enabled ? '<span class="br-badge ok">ENABLED</span>' : '<span class="br-badge">DISABLED</span>';
+        return '<div class="sz-metric-card" style="padding:10px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong style="font-size:13px;">' + window.szEsc(p.display_name) + '</strong>' + badge + '</div>' +
+          '<div style="font-size:11px;color:var(--text-muted);margin:6px 0;">' + (p.sandbox_mode ? 'Sandbox / OAuth ready' : 'Live API active') + '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" onclick="syncCalProvider(\'' + p.provider + '\')">Sync Now</button>' +
+            '<a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/integrations">Configure</a>' +
+          '</div></div>';
+      }).join('');
+
+      var fWrap = document.getElementById('cal-ext-feeds-list');
+      var feeds = d.feeds || [];
+      fWrap.innerHTML = feeds.length ? feeds.map(function (f) {
+        return '<div class="br-card" style="padding:10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<div><strong>' + window.szEsc(f.name) + '</strong> <span class="br-badge accent">' + window.szEsc(f.provider) + '</span>' +
+          '<div style="font-size:11px;color:var(--text-muted);">Status: ' + window.szEsc(f.last_sync_status) + ' · Events: ' + (f.last_event_count || 0) + '</div></div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" onclick="syncCalFeed(' + f.id + ')">Sync</button>' +
+            '<button class="br-btn br-btn-danger" type="button" style="padding:4px 8px;font-size:11px;" onclick="deleteCalFeed(' + f.id + ')">Remove</button>' +
+          '</div></div>';
+      }).join('') : '<div class="sz-empty" style="padding:12px;">No external .ics feeds subscribed yet.</div>';
+    });
+  };
+
+  window.syncCalProvider = function (prov) {
+    window.szFetch('/calendar/api/sync/' + prov, { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.message || res.j.error || 'Enable in Integrations Hub first', 'warn');
+        window.szToast(res.j.message || ('Synced ' + res.j.synced + ' items'));
+        loadEvents();
+        loadExternalHub();
+      });
+  };
+  window.syncCalFeed = function (fid) {
+    window.szFetch('/calendar/api/feeds/' + fid + '/sync', { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        window.szToast(res.ok ? ('Synced ' + res.synced + ' events') : (res.error || 'Sync failed'), res.ok ? 'info' : 'error');
+        loadEvents();
+        loadExternalHub();
+      });
+  };
+  window.deleteCalFeed = function (fid) {
+    window.szFetch('/calendar/api/feeds/' + fid + '/delete', { method: 'POST', body: '{}' })
+      .then(function () { window.szToast('Feed removed'); loadEvents(); loadExternalHub(); });
+  };
+  document.getElementById('cal-ext-feed-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = { sync_now: true };
+    new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/calendar/api/feeds', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Error', 'error');
+        window.szToast('External calendar feed added');
+        e.target.reset();
+        loadEvents();
+        loadExternalHub();
+      });
+  });
 
   window.issueFeedUrl = function () {
     window.szFetch('/calendar/api/feed-token', { method: 'POST', body: '{}' }).then(function (r) { return r.json(); }).then(function (d) {

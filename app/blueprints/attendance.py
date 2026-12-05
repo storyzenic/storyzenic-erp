@@ -349,6 +349,279 @@ def attendance_home():
     )
 
 
+@attendance_bp.route("/attendance/api/devices", methods=["GET", "POST"])
+@require_module("attendance", "edit")
+def api_upsert_device():
+    """Register or update a live physical ZKTeco K40 device and optionally its ZKTeco-Pulse bridge URL."""
+    if request.method == "GET":
+        rows = query_all(
+            "SELECT id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, serial_number, firmware_version, last_sync_at, last_record_count, device_capacity, clock_drift_seconds, last_device_time, last_error, status FROM devices ORDER BY id"
+        )
+        return jsonify({"ok": True, "devices": rows})
+
+    import secrets as _secrets
+
+    data = request.get_json(silent=True) or {}
+    dev_id = data.get("id")
+    name = (data.get("name") or "").strip()
+    ip_addr = (data.get("ip_address") or "").strip()
+    if not name or not ip_addr:
+        return jsonify({"error": "Device name and ip_address are required"}), 400
+    try:
+        port = int(data.get("port", 4370))
+        comm_key = int(data.get("comm_key", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "port and comm_key must be integers"}), 400
+    if not (1 <= port <= 65535):
+        return jsonify({"error": "port must be between 1 and 65535"}), 400
+    transport = (data.get("transport") or "tcp").strip().lower()
+    if transport not in ("tcp", "udp"):
+        return jsonify({"error": "transport must be 'tcp' or 'udp'"}), 400
+    tz_name = (data.get("timezone") or "Asia/Dhaka").strip()
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        return jsonify({"error": f"Invalid timezone: {tz_name}"}), 400
+    pulse_url = (data.get("pulse_bridge_url") or "").strip()
+    if pulse_url and not (pulse_url.startswith("http://") or pulse_url.startswith("https://")):
+        return jsonify({"error": "pulse_bridge_url must start with http:// or https://"}), 400
+
+    raw_token = (data.get("device_token") or "").strip()
+    issued_token = None
+    if dev_id:
+        with db_cursor(commit=True) as cur:
+            if raw_token:
+                cur.execute(
+                    """
+                    UPDATE devices
+                    SET name = %s, ip_address = %s, port = %s, comm_key = %s, timezone = %s,
+                        transport = %s, pulse_bridge_url = %s, api_token_hash = %s
+                    WHERE id = %s
+                    RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
+                    """,
+                    (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, hash_device_token(raw_token), int(dev_id)),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE devices
+                    SET name = %s, ip_address = %s, port = %s, comm_key = %s, timezone = %s,
+                        transport = %s, pulse_bridge_url = %s
+                    WHERE id = %s
+                    RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
+                    """,
+                    (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, int(dev_id)),
+                )
+            row = cur.fetchone()
+        if not row:
+            return jsonify({"error": "Device not found"}), 404
+        log_audit("device_updated", "device", row["id"], new_data={"name": name, "ip": ip_addr, "port": port})
+        return jsonify({"ok": True, "device": row})
+
+    if not raw_token:
+        issued_token = "szk40_" + _secrets.token_urlsafe(18)
+        raw_token = issued_token
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO devices (name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, api_token_hash, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'online')
+            ON CONFLICT (name) DO UPDATE SET
+                ip_address = EXCLUDED.ip_address,
+                port = EXCLUDED.port,
+                comm_key = EXCLUDED.comm_key,
+                timezone = EXCLUDED.timezone,
+                transport = EXCLUDED.transport,
+                pulse_bridge_url = EXCLUDED.pulse_bridge_url
+            RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
+            """,
+            (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, hash_device_token(raw_token)),
+        )
+        row = cur.fetchone()
+    log_audit("device_registered", "device", row["id"], new_data={"name": name, "ip": ip_addr, "port": port})
+    resp = {"ok": True, "device": row}
+    if issued_token:
+        resp["device_token"] = issued_token
+    return jsonify(resp), 201
+
+
+@attendance_bp.route("/attendance/api/devices/<int:device_id>/test", methods=["POST"])
+@require_module("attendance", "edit")
+def api_test_k40_device(device_id: int):
+    """Live TCP/UDP hardware connectivity check against a ZKTeco K40 terminal."""
+    from sync_agent.zk_pull import probe_k40_device
+
+    device = query_one("SELECT * FROM devices WHERE id = %s", (device_id,))
+    if not device:
+        return jsonify({"error": "Device not found"}), 404
+
+    try:
+        info = probe_k40_device(
+            device["ip_address"],
+            port=int(device["port"] or 4370),
+            comm_key=int(device.get("comm_key") or 0),
+            transport=device.get("transport") or "tcp",
+            timeout=6,
+        )
+        new_status = "warning" if abs(info["clock_drift_seconds"]) > 120 else "online"
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                UPDATE devices
+                SET status = %s,
+                    serial_number = COALESCE(NULLIF(%s, ''), serial_number),
+                    firmware_version = COALESCE(NULLIF(%s, ''), firmware_version),
+                    last_record_count = %s,
+                    clock_drift_seconds = %s,
+                    last_device_time = %s,
+                    last_error = ''
+                WHERE id = %s
+                """,
+                (
+                    new_status,
+                    info.get("serial_number", ""),
+                    info.get("firmware_version", ""),
+                    info.get("records_count", 0),
+                    info.get("clock_drift_seconds", 0),
+                    info.get("device_time", ""),
+                    device_id,
+                ),
+            )
+        log_audit("device_probe_ok", "device", device_id, new_data=info)
+        return jsonify({"ok": True, "probe": info, "status": new_status})
+    except Exception as exc:
+        err_str = str(exc)[:240]
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE devices SET status = 'offline', last_error = %s WHERE id = %s", (err_str, device_id))
+        log_audit("device_probe_failed", "device", device_id, new_data={"error": err_str})
+        return jsonify({"ok": False, "status": "offline", "error": err_str}), 502
+
+
+def sync_live_k40_device(device: dict, include_users: bool = True) -> dict:
+    """Pull live attendance punches (and optionally map users) directly from K40 over pyzk."""
+    from sync_agent.zk_pull import pull_punches_from_k40
+
+    pulled = pull_punches_from_k40(
+        device["ip_address"],
+        port=int(device["port"] or 4370),
+        comm_key=int(device.get("comm_key") or 0),
+        transport=device.get("transport") or "tcp",
+        since_utc=None,
+        device_timezone=device.get("timezone") or "Asia/Dhaka",
+        include_users=include_users,
+    )
+    auto_mapped = 0
+    if pulled.get("users"):
+        with db_cursor(commit=True) as cur:
+            for u in pulled["users"]:
+                cur.execute("SELECT id FROM employees WHERE device_user_id = %s", (u["device_user_id"],))
+                if cur.fetchone():
+                    continue
+                cur.execute(
+                    "SELECT id FROM employees WHERE LOWER(full_name) = LOWER(%s) AND (device_user_id IS NULL OR device_user_id = '') LIMIT 1",
+                    (u["name"],),
+                )
+                matched = cur.fetchone()
+                if matched:
+                    cur.execute("UPDATE employees SET device_user_id = %s WHERE id = %s", (u["device_user_id"], matched["id"]))
+                    auto_mapped += 1
+
+    res = ingest_raw_punches(
+        device,
+        pulled.get("punches") or [],
+        clock_drift_seconds=int(pulled.get("clock_drift_seconds") or 0),
+        record_count=pulled.get("record_count"),
+    )
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE devices
+            SET serial_number = COALESCE(NULLIF(%s, ''), serial_number),
+                firmware_version = COALESCE(NULLIF(%s, ''), firmware_version),
+                last_device_time = COALESCE(NULLIF(%s, ''), last_device_time),
+                last_error = ''
+            WHERE id = %s
+            """,
+            (pulled.get("serial_number", ""), pulled.get("firmware_version", ""), pulled.get("device_time", ""), device["id"]),
+        )
+    return {
+        **res,
+        "record_count": pulled.get("record_count", 0),
+        "users_discovered": len(pulled.get("users") or []),
+        "auto_mapped_users": auto_mapped,
+        "clock_drift_seconds": pulled.get("clock_drift_seconds", 0),
+        "device_time": pulled.get("device_time", ""),
+        "serial_number": pulled.get("serial_number", ""),
+    }
+
+
+@attendance_bp.route("/attendance/api/devices/<int:device_id>/live-sync", methods=["POST"])
+@require_module("attendance", "edit")
+def api_live_k40_sync(device_id: int):
+    """Trigger immediate live read-only sync from a physical ZKTeco K40 terminal via pyzk."""
+    device = query_one("SELECT * FROM devices WHERE id = %s", (device_id,))
+    if not device:
+        return jsonify({"error": "Device not found"}), 404
+    try:
+        res = sync_live_k40_device(device, include_users=True)
+        log_audit("device_live_sync", "device", device_id, new_data=res)
+        return jsonify({"ok": True, **res})
+    except Exception as exc:
+        err_str = str(exc)[:240]
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE devices SET status = 'offline', last_error = %s WHERE id = %s", (err_str, device_id))
+        log_audit("device_live_sync_failed", "device", device_id, new_data={"error": err_str})
+        return jsonify({"ok": False, "error": err_str}), 502
+
+
+@attendance_bp.route("/attendance/api/devices/<int:device_id>/sync-pulse", methods=["POST"])
+@require_module("attendance", "edit")
+def api_sync_via_pulse_bridge(device_id: int):
+    """Pull attendance logs from an operator-configured ZKTeco-Pulse service on the LAN/loopback."""
+    import json as _json
+    import urllib.request as _ureq
+    from urllib.parse import urlparse as _urlparse
+
+    device = query_one("SELECT * FROM devices WHERE id = %s", (device_id,))
+    if not device:
+        return jsonify({"error": "Device not found"}), 404
+    bridge_url = (device.get("pulse_bridge_url") or os.environ.get("ZKTECO_PULSE_URL", "")).strip().rstrip("/")
+    if not bridge_url:
+        return jsonify({"error": "pulse_bridge_url is not configured on this device (e.g. http://127.0.0.1:8080)"}), 400
+    parsed = _urlparse(bridge_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return jsonify({"error": "Invalid pulse_bridge_url"}), 400
+
+    api_key = (request.get_json(silent=True) or {}).get("api_key") or os.environ.get("ZKTECO_PULSE_API_KEY", "")
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["X-API-Key"] = api_key
+
+    try:
+        # Optional live pull via ZKTeco-Pulse HTTP API (LAN bridge only)
+        logs_url = f"{bridge_url}/api/logs?limit=250"
+        req = _ureq.Request(logs_url, headers=headers, method="GET")  # nosec B310 - scheme validated http/https above for configured LAN K40 bridge
+        with _ureq.urlopen(req, timeout=8) as resp:  # nosec B310
+            payload = _json.loads(resp.read().decode("utf-8"))
+        raw_logs = payload.get("logs") or payload if isinstance(payload, dict) else (payload or [])
+        punches = []
+        for lg in raw_logs:
+            duid = str(lg.get("badge_number") or lg.get("device_user_id") or "").strip()
+            pt = lg.get("punch_time") or lg.get("punch_time_local")
+            if duid and pt:
+                punches.append({
+                    "device_user_id": duid,
+                    "punch_time_local": str(pt).replace(" ", "T"),
+                    "raw_status": int(lg.get("punch_state") or 0),
+                    "source": "zk_k40",
+                })
+        res = ingest_raw_punches(device, punches, clock_drift_seconds=0)
+        log_audit("device_pulse_sync", "device", device_id, new_data=res)
+        return jsonify({"ok": True, "bridge_url": bridge_url, **res})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)[:240]}), 502
+
+
 @attendance_bp.route("/attendance/api/mock-sync", methods=["POST"])
 @require_module("attendance", "edit")
 def api_mock_sync():

@@ -1,44 +1,73 @@
 {% extends "base.html" %}
-{% block title %}CRM &amp; Pipeline — {{ app_name }}{% endblock %}
-{% block page_title %}CRM &amp; PIPELINE{% endblock %}
-{% block page_sub %}LEADS · PROPOSALS · 1-CLICK CONVERSION · BD COMMISSIONS{% endblock %}
+{% block title %}CRM, Email Marketing &amp; Client Journey — {{ app_name }}{% endblock %}
+{% block page_title %}CRM &amp; GROWTH JOURNEY{% endblock %}
+{% block page_sub %}EMAIL MARKETING · DRIP SEQUENCES · SCORING · PROPOSALS · 1-CLICK ONBOARDING{% endblock %}
 {% block back_url %}/{% endblock %}
 
 {% block content %}
+<div class="sz-grid-5" style="margin-bottom:14px;">
+  <div class="sz-metric-card"><span class="sz-eyebrow">Open Pipeline</span><div style="font-size:22px;font-weight:800;font-family:var(--font-display);margin-top:4px;">${{ "{:,.0f}".format(funnel_kpis.pipeline_value) }}</div></div>
+  <div class="sz-metric-card"><span class="sz-eyebrow">Active Leads</span><div style="font-size:22px;font-weight:800;font-family:var(--font-display);margin-top:4px;">{{ funnel_kpis.total_leads }}</div></div>
+  <div class="sz-metric-card"><span class="sz-eyebrow">Hot Leads (&ge;70)</span><div style="font-size:22px;font-weight:800;font-family:var(--font-display);color:var(--brand-yellow);margin-top:4px;">{{ funnel_kpis.hot_leads }}</div></div>
+  <div class="sz-metric-card"><span class="sz-eyebrow">Emails Dispatched</span><div style="font-size:22px;font-weight:800;font-family:var(--font-display);margin-top:4px;">{{ funnel_kpis.emails_sent }} <small style="font-size:11px;color:var(--text-muted);">({{ funnel_kpis.emails_engaged }} engaged)</small></div></div>
+  <div class="sz-metric-card"><span class="sz-eyebrow">Clients Onboarding</span><div style="font-size:22px;font-weight:800;font-family:var(--font-display);margin-top:4px;">{{ funnel_kpis.onboarding_active }} <small style="font-size:11px;color:var(--text-muted);">({{ funnel_kpis.won_count }} won)</small></div></div>
+</div>
+
 <div class="sz-tabs">
-  <button class="sz-tab active" data-tab="leads">All Leads &amp; Bulk Assign ({{ leads | length }})</button>
+  <button class="sz-tab active" data-tab="leads">Leads &amp; Scoring ({{ leads | length }})</button>
   <button class="sz-tab" data-tab="board">Pipeline Board</button>
+  <button class="sz-tab" data-tab="email">Email Marketing &amp; Sequences ({{ campaigns | length }})</button>
   <button class="sz-tab" data-tab="proposals">Proposals &amp; E-Sign ({{ proposals | length }})</button>
+  <button class="sz-tab" data-tab="onboarding">Client Onboarding ({{ onboarding_clients | length }})</button>
   <button class="sz-tab" data-tab="commissions">BD Commissions ({{ commissions | length }})</button>
   <button class="sz-tab" data-tab="sources">Lead Sources &amp; Rules</button>
-  <button class="br-btn" style="margin-left:auto;" type="button" onclick="window.szOpenModuleSettings('crm', 'lead')">Settings</button>
+  <button class="br-btn" style="margin-left:auto;" type="button" onclick="openModal('import-leads-modal')">Import CSV</button>
+  <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('crm', 'lead')">Settings</button>
   <button class="br-btn br-btn-primary" onclick="openModal('lead-modal')">+ New Lead</button>
 </div>
 
 <div class="sz-panel active" id="tab-leads">
   <div class="br-card" style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-    <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:240px;" oninput="filterLeadsTable()">
+    <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:220px;" oninput="filterLeadsTable()">
     <select class="br-select" id="crm-stage-filter" aria-label="Filter by stage" style="width:auto;" onchange="filterLeadsTable()">
       <option value="">All Stages</option>
       {% for s in stages %}<option value="{{ s }}">{{ s.replace('_', ' ').title() }}</option>{% endfor %}
     </select>
-    <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+    <select class="br-select" id="crm-temp-filter" aria-label="Filter by temperature" style="width:auto;" onchange="filterLeadsTable()">
+      <option value="">All Temps</option>
+      <option value="hot">Hot (&ge;70)</option>
+      <option value="warm">Warm (40–69)</option>
+      <option value="cold">Cold (&lt;40)</option>
+    </select>
+    <div style="margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <select class="br-select" id="crm-bulk-seq" aria-label="Enroll sequence" style="width:auto;">
+        <option value="">Enroll Sequence...</option>
+        {% for seq in sequences %}<option value="{{ seq.id }}">{{ seq.name }}</option>{% endfor %}
+      </select>
+      <button class="br-btn" type="button" onclick="bulkEnrollSequence()">Enroll Selected</button>
       <select class="br-select" id="crm-bulk-owner" aria-label="Bulk assign owner" style="width:auto;">
         {% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}
       </select>
-      <button class="br-btn" type="button" onclick="bulkAssignLeads()">Bulk Assign Selected</button>
+      <button class="br-btn" type="button" onclick="bulkAssignLeads()">Bulk Assign</button>
     </div>
   </div>
   <div class="br-table-wrap">
     <table class="br-table" id="crm-leads-tbl">
-      <thead><tr><th><input type="checkbox" aria-label="Select all leads" onclick="document.querySelectorAll('.crm-sel').forEach(function(c){c.checked=this.checked;}.bind(this))"></th><th>Lead / Brand</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Next Action</th><th>Actions</th></tr></thead>
+      <thead><tr><th><input type="checkbox" aria-label="Select all leads" onclick="document.querySelectorAll('.crm-sel').forEach(function(c){c.checked=this.checked;}.bind(this))"></th><th>Lead / Brand</th><th>Score</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Actions</th></tr></thead>
       <tbody>
         {% for l in leads %}
-        <tr data-stage="{{ l.stage }}" data-q="{{ (l.lead_name ~ ' ' ~ (l.brand_name or '') ~ ' ' ~ (l.contact_email or '')) | lower }}">
+        <tr data-stage="{{ l.stage }}" data-temp="{{ l.temperature or 'warm' }}" data-q="{{ (l.lead_name ~ ' ' ~ (l.brand_name or '') ~ ' ' ~ (l.contact_email or '')) | lower }}">
           <td><input type="checkbox" class="crm-sel" value="{{ l.id }}" aria-label="Select lead {{ l.lead_name }}"></td>
           <td>
             <strong>{{ l.lead_name }}</strong>
+            {% if l.email_opt_out %}<span class="br-badge bad" style="font-size:9px;">OPT-OUT</span>{% endif %}
             <div style="font-size:11.5px;color:var(--text-muted);">{{ l.brand_name }} · {{ l.contact_email }}</div>
+          </td>
+          <td>
+            <span class="br-badge {% if (l.lead_score or 50) >= 70 %}ok{% elif (l.lead_score or 50) >= 40 %}accent{% else %}warn{% endif %}">
+              {{ l.lead_score or 50 }} · {{ (l.temperature or 'warm') | upper }}
+            </span>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:3px;">{{ (l.journey_stage or 'awareness').replace('_', ' ') }}</div>
           </td>
           <td>
             {% set u = (l.creator_channel_url or '') | lower %}
@@ -52,16 +81,16 @@
           </td>
           <td class="sz-num"><strong>{{ l.currency }} {{ l.estimated_budget }}</strong></td>
           <td>
-            <select class="br-select" style="min-width:140px;" onchange="changeLeadStage({{ l.id }}, this.value)">
+            <select class="br-select" style="min-width:130px;" onchange="changeLeadStage({{ l.id }}, this.value)">
               {% for s in stages %}
               <option value="{{ s }}" {% if l.stage == s %}selected{% endif %}>{{ s.replace('_', ' ').title() }}</option>
               {% endfor %}
             </select>
           </td>
           <td>{{ l.owner_name or '—' }}</td>
-          <td>{{ l.next_action or '—' }} {% if l.next_action_due %}<div style="font-size:11px;color:var(--text-muted);">{{ l.next_action_due }}</div>{% endif %}</td>
           <td>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="br-btn br-btn-primary" type="button" onclick="openJourneyModal({{ l.id }})">Journey</button>
               <button class="br-btn" data-action="open-proposal" data-id="{{ l.id }}" data-name="{{ l.brand_name or l.lead_name }}" data-currency="{{ l.currency }}" data-budget="{{ l.estimated_budget }}">+ Proposal</button>
               <button class="br-btn" data-sz-chatter="1" data-entity="lead" data-id="{{ l.id }}" data-label="{{ l.brand_name or l.lead_name }}">Chatter</button>
             </div>
@@ -84,8 +113,11 @@
         <span class="br-badge">{{ leads | selectattr('stage', 'equalto', s) | list | length }}</span>
       </div>
       {% for l in leads if l.stage == s %}
-      <div class="br-card" style="padding:10px;margin-bottom:8px;background:var(--bg-elevated);">
-        <strong style="font-size:13px;">{{ l.brand_name or l.lead_name }}</strong>
+      <div class="br-card" style="padding:10px;margin-bottom:8px;background:var(--bg-elevated);cursor:pointer;" onclick="openJourneyModal({{ l.id }})">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong style="font-size:13px;">{{ l.brand_name or l.lead_name }}</strong>
+          <span class="br-badge accent" style="font-size:10px;">{{ l.lead_score or 50 }}</span>
+        </div>
         <div style="font-size:11.5px;color:var(--text-secondary);">{{ l.lead_name }} · {{ l.currency }} {{ l.estimated_budget }}</div>
       </div>
       {% else %}
@@ -93,6 +125,99 @@
       {% endfor %}
     </div>
     {% endfor %}
+  </div>
+</div>
+
+<div class="sz-panel" id="tab-email">
+  <div class="sz-grid-2" style="margin-bottom:16px;">
+    <div class="br-card">
+      <h3 style="margin:0 0 10px;font-size:15px;">Email Marketing Campaigns</h3>
+      <form id="campaign-form" class="sz-form-grid" style="margin-bottom:14px;">
+        <div class="sz-field"><label>Campaign Name *</label><input class="br-input" name="name" required placeholder="Q1 Creator Channel Audit Offer"></div>
+        <div class="sz-field"><label>Target Segment</label>
+          <select class="br-select" name="target_segment">
+            <option value="all_leads">All Active Leads</option>
+            <option value="new_cold">New / Cold Outreach</option>
+            <option value="warm_hot">Warm &amp; Hot Leads</option>
+            <option value="proposal_followup">Proposal Follow-Up</option>
+            <option value="active_clients">Active Clients (Upsell)</option>
+          </select>
+        </div>
+        <div class="sz-field"><label>Email Subject *</label><input class="br-input" name="subject" required placeholder="Quick editing idea for {{ '{{brand_name}}' }}"></div>
+        <div class="sz-field"><label>Provider</label>
+          <select class="br-select" name="email_provider">
+            <option value="resend">Resend API</option>
+            <option value="gmail">Gmail SMTP / OAuth</option>
+            <option value="brevo">Brevo</option>
+            <option value="zoho">Zoho Mail</option>
+          </select>
+        </div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>Personalized Body ({{ '{{lead_name}}' }}, {{ '{{brand_name}}' }}) *</label><textarea class="br-textarea" name="body_text" rows="3" required>Hi {{ '{{lead_name}}' }}, noticed great momentum on {{ '{{brand_name}}' }}. Would love to share a 60s retention cut sample for your next upload.</textarea></div>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+          <button class="br-btn br-btn-primary" type="submit">Save Campaign Draft</button>
+        </div>
+      </form>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Campaign</th><th>Segment</th><th>Stats</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for c in campaigns %}
+            <tr>
+              <td><strong>{{ c.name }}</strong><div style="font-size:11px;color:var(--text-muted);">{{ c.subject }} · {{ c.email_provider }}</div></td>
+              <td><span class="br-badge">{{ c.target_segment }}</span></td>
+              <td style="font-size:11.5px;">Sent: <strong>{{ c.sent_count }}</strong> · Opens: <strong>{{ c.open_count }}</strong> · Clicks: <strong>{{ c.click_count }}</strong></td>
+              <td>
+                <button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" onclick="sendCampaign({{ c.id }})">Send Now</button>
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="sz-empty">No email campaigns created yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;font-size:15px;">Automated Drip Sequences</h3>
+        <button class="br-btn" type="button" onclick="processSequences()">Run Due Steps</button>
+      </div>
+      <form id="sequence-form" class="sz-form-grid" style="margin-bottom:14px;">
+        <div class="sz-field"><label>Sequence Name *</label><input class="br-input" name="name" required placeholder="Creator Nurture 2-Step"></div>
+        <div class="sz-field"><label>Trigger</label>
+          <select class="br-select" name="trigger_type">
+            <option value="manual">Manual / Import</option>
+            <option value="lead_created">New Lead Captured</option>
+            <option value="proposal_sent">Proposal Follow-Up</option>
+          </select>
+        </div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>Step 1 Subject (Day 0) *</label><input class="br-input" name="step1_subject" required placeholder="Intro: StoryZenic x {{ '{{brand_name}}' }}"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>Step 1 Body *</label><textarea class="br-textarea" name="step1_body" rows="2" required>Hi {{ '{{lead_name}}' }}, sharing our creator post-production reel for {{ '{{brand_name}}' }}.</textarea></div>
+        <div class="sz-field"><label>Step 2 Delay (Days)</label><input class="br-input" name="step2_delay" type="number" value="3"></div>
+        <div class="sz-field"><label>Step 2 Subject</label><input class="br-input" name="step2_subject" value="Quick follow-up on {{ '{{brand_name}}' }}"></div>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+          <button class="br-btn br-btn-primary" type="submit">Create Drip Sequence</button>
+        </div>
+      </form>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Sequence</th><th>Steps</th><th>Enrolled</th><th>Trigger</th></tr></thead>
+          <tbody>
+            {% for sq in sequences %}
+            <tr>
+              <td><strong>{{ sq.name }}</strong><div style="font-size:11px;color:var(--text-muted);">{{ sq.email_provider }}</div></td>
+              <td>{{ sq.step_count }} steps</td>
+              <td><strong>{{ sq.active_enrolled }}</strong> active</td>
+              <td><span class="br-badge accent">{{ sq.trigger_type }}</span></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="sz-empty">No sequences configured yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -127,6 +252,27 @@
         {% endfor %}
       </tbody>
     </table>
+  </div>
+</div>
+
+<div class="sz-panel" id="tab-onboarding">
+  <div class="sz-grid-2">
+    {% for oc in onboarding_clients %}
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>{{ oc.company_name }}</strong>
+        <span class="br-badge {% if oc.done == oc.total %}ok{% else %}accent{% endif %}">{{ oc.done }}/{{ oc.total }} Done</span>
+      </div>
+      {% for st in oc.steps %}
+      <label class="ob-step-row" style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-subtle);cursor:pointer;font-size:12.5px;">
+        <input type="checkbox" {% if st.is_done %}checked{% endif %} onchange="toggleOnboardingStep({{ st.id }}, this)">
+        <span style="{% if st.is_done %}text-decoration:line-through;color:var(--text-muted);{% endif %}">{{ st.title }}</span>
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="br-card sz-empty" style="grid-column:1/-1;">No client onboarding checklists yet. Convert any Proposal to auto-generate one!</div>
+    {% endfor %}
   </div>
 </div>
 
@@ -177,6 +323,58 @@
   </div>
 </div>
 
+<!-- End-to-End Client Journey Modal -->
+<div class="sz-modal-backdrop" id="journey-modal">
+  <div class="sz-modal" style="max-width:740px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 id="jr-title" style="margin:0;">End-to-End Client Journey</h3>
+      <button type="button" class="br-btn" onclick="closeModal('journey-modal')">Close</button>
+    </div>
+    <div id="jr-summary" style="font-size:12.5px;color:var(--text-secondary);margin-bottom:12px;"></div>
+    <form id="jr-touch-form" class="sz-form-grid" style="margin-bottom:14px;">
+      <input type="hidden" id="jr-lead-id">
+      <div class="sz-field"><label>Touch Type</label>
+        <select class="br-select" id="jr-ttype">
+          <option value="discovery_call">Discovery Call</option>
+          <option value="email_replied">Email Reply Logged</option>
+          <option value="meeting">Kickoff / Strategy Meeting</option>
+          <option value="note">Growth Note</option>
+        </select>
+      </div>
+      <div class="sz-field"><label>Summary Title *</label><input class="br-input" id="jr-ttitle" required placeholder="Discovery call completed"></div>
+      <div class="sz-field"><label>Details</label><input class="br-input" id="jr-tdetail" placeholder="Discussed 4x YouTube retainers"></div>
+      <div class="sz-field"><label>Add to Calendar (Optional)</label><input class="br-input" id="jr-cal-at" type="datetime-local"></div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+        <button class="br-btn br-btn-primary" type="submit">Log Touchpoint</button>
+      </div>
+    </form>
+    <div id="jr-timeline" style="max-height:320px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<!-- Bulk CSV Lead Import Modal -->
+<div class="sz-modal-backdrop" id="import-leads-modal">
+  <div class="sz-modal">
+    <h3 style="margin-top:0;">Bulk Import Leads (CSV)</h3>
+    <form id="import-leads-form" class="sz-form-grid">
+      <div class="sz-field" style="grid-column:1/-1;"><label>CSV Rows (headers: lead_name,brand_name,contact_email,source,estimated_budget)</label>
+        <textarea class="br-textarea" name="csv_text" rows="5" required>lead_name,brand_name,contact_email,source,estimated_budget
+Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;"><label>Auto-Enroll in Drip Sequence (Optional)</label>
+        <select class="br-select" name="sequence_id">
+          <option value="">None</option>
+          {% for seq in sequences %}<option value="{{ seq.id }}">{{ seq.name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="br-btn" onclick="closeModal('import-leads-modal')">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Import Leads</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="sz-modal-backdrop" id="lead-modal">
   <div class="sz-modal">
     <h3 style="margin-top:0;">Create Lead</h3>
@@ -224,9 +422,9 @@
 
 {% block extra_scripts %}
 <script>
-document.querySelectorAll('.sz-tab').forEach(function (btn) {
+document.querySelectorAll('.sz-tab[data-tab]').forEach(function (btn) {
   btn.addEventListener('click', function () {
-    document.querySelectorAll('.sz-tab').forEach(function (b) { b.classList.remove('active'); });
+    document.querySelectorAll('.sz-tab[data-tab]').forEach(function (b) { b.classList.remove('active'); });
     document.querySelectorAll('.sz-panel').forEach(function (p) { p.classList.remove('active'); });
     btn.classList.add('active');
     document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
@@ -284,12 +482,12 @@ document.getElementById('proposal-form').addEventListener('submit', function (e)
 });
 
 function convertProposal(id) {
-  if (!confirm('Convert proposal into Client, Contract v1, Project, and Deposit Invoice?')) return;
+  if (!confirm('Convert proposal into Client, Contract v1, Project, Deposit Invoice, and Onboarding Checklist?')) return;
   window.szFetch('/crm/api/proposals/' + id + '/convert', { method: 'POST', body: '{}' })
     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
-      window.szToast('Converted! Invoice ' + res.j.invoice_number + ' created.');
+      window.szToast('Converted! Invoice ' + res.j.invoice_number + ' & onboarding ready.');
       setTimeout(function () { location.reload(); }, 800);
     });
 }
@@ -297,17 +495,16 @@ function createESign(etype, eid) {
   window.szFetch('/api/esign/create', { method: 'POST', body: JSON.stringify({ entity_type: etype, entity_id: eid }) })
     .then(function (r) { return r.json(); })
     .then(function (d) {
-      if (d.ok) {
-        window.szToast('E-Sign link ready: ' + d.sign_url);
-        window.open(d.sign_url, '_blank');
-      } else window.szToast(d.error || 'Failed', 'error');
+      if (d.ok) { window.szToast('E-Sign link ready: ' + d.sign_url); window.open(d.sign_url, '_blank'); }
+      else window.szToast(d.error || 'Failed', 'error');
     });
 }
 function filterLeadsTable() {
   var q = (document.getElementById('crm-search').value || '').trim().toLowerCase();
   var st = document.getElementById('crm-stage-filter').value;
+  var tp = document.getElementById('crm-temp-filter').value;
   document.querySelectorAll('#crm-leads-tbl tbody tr[data-stage]').forEach(function (tr) {
-    var ok = (!q || tr.dataset.q.indexOf(q) > -1) && (!st || tr.dataset.stage === st);
+    var ok = (!q || tr.dataset.q.indexOf(q) > -1) && (!st || tr.dataset.stage === st) && (!tp || tr.dataset.temp === tp);
     tr.style.display = ok ? '' : 'none';
   });
 }
@@ -319,6 +516,146 @@ function bulkAssignLeads() {
     .then(function (r) { return r.json(); })
     .then(function (d) { if (d.ok) { window.szToast('Assigned ' + d.updated + ' leads'); location.reload(); } else window.szToast(d.error || 'Failed', 'error'); });
 }
+function bulkEnrollSequence() {
+  var ids = Array.from(document.querySelectorAll('.crm-sel:checked')).map(function (c) { return Number(c.value); });
+  var seqId = Number(document.getElementById('crm-bulk-seq').value || 0);
+  if (!ids.length || !seqId) return window.szToast('Select leads and a target sequence first', 'warn');
+  window.szFetch('/crm/api/sequences/' + seqId + '/enroll', { method: 'POST', body: JSON.stringify({ lead_ids: ids }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) { window.szToast(d.ok ? ('Enrolled ' + d.enrolled + ' lead(s)') : (d.error || 'Failed'), d.ok ? 'info' : 'error'); });
+}
+
+document.getElementById('campaign-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var body = {};
+  new FormData(e.target).forEach(function (v, k) { body[k] = v; });
+  window.szFetch('/crm/api/campaigns', { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast('Email campaign created');
+      location.reload();
+    });
+});
+function sendCampaign(cid) {
+  window.szFetch('/crm/api/campaigns/' + cid + '/send', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Send failed', 'error');
+      window.szToast('Dispatched ' + res.j.sent + ' emails (' + res.j.simulated + ' sandboxed)');
+      setTimeout(function () { location.reload(); }, 800);
+    });
+}
+document.getElementById('sequence-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var fd = new FormData(e.target);
+  var steps = [{ delay_days: 0, subject: fd.get('step1_subject'), body_text: fd.get('step1_body') }];
+  if (fd.get('step2_subject')) {
+    steps.push({ delay_days: Number(fd.get('step2_delay') || 3), subject: fd.get('step2_subject'), body_text: 'Following up for {{brand_name}} — let us know if you want a free 60s sample cut!' });
+  }
+  window.szFetch('/crm/api/sequences', {
+    method: 'POST',
+    body: JSON.stringify({ name: fd.get('name'), trigger_type: fd.get('trigger_type'), email_provider: 'resend', steps: steps })
+  }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }).then(function (res) {
+    if (!res.ok) return window.szToast(res.j.error || 'Error', 'error');
+    window.szToast('Drip sequence created');
+    location.reload();
+  });
+});
+function processSequences() {
+  window.szFetch('/crm/api/sequences/process', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) { window.szToast('Processed ' + d.processed + ' enrollments (' + d.sent_steps + ' emails sent)'); setTimeout(function () { location.reload(); }, 700); });
+}
+function toggleOnboardingStep(itemId, cbEl) {
+  window.szFetch('/crm/api/onboarding/' + itemId + '/toggle', { method: 'POST', body: '{}' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d.ok) return window.szToast(d.error || 'Update failed', 'error');
+      window.szToast('Onboarding step updated');
+      if (cbEl) {
+        var card = cbEl.closest('.br-card');
+        var lblSpan = cbEl.nextElementSibling;
+        if (lblSpan) {
+          lblSpan.style.textDecoration = d.step.is_done ? 'line-through' : '';
+          lblSpan.style.color = d.step.is_done ? 'var(--text-muted)' : '';
+        }
+        if (card) {
+          var boxes = card.querySelectorAll('input[type="checkbox"]');
+          var doneCnt = Array.from(boxes).filter(function (b) { return b.checked; }).length;
+          var badge = card.querySelector('.br-badge');
+          if (badge) {
+            badge.textContent = doneCnt + '/' + boxes.length + ' Done';
+            badge.className = 'br-badge ' + (doneCnt === boxes.length ? 'ok' : 'accent');
+          }
+        }
+      }
+    });
+}
+
+function openJourneyModal(leadId) {
+  document.getElementById('jr-lead-id').value = leadId;
+  var btn = document.querySelector('#jr-touch-form button[type="submit"]');
+  if (btn) btn.disabled = false;
+  openModal('journey-modal');
+  window.szFetch('/crm/api/leads/' + leadId + '/journey')
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok || !res.j.ok) {
+        window.szToast((res.j && res.j.error) || 'Failed to load journey', 'error');
+        return;
+      }
+      var d = res.j;
+      var l = d.lead;
+      document.getElementById('jr-title').textContent = (l.brand_name || l.lead_name) + ' — Client Journey';
+      document.getElementById('jr-summary').innerHTML =
+        'Lead Score: <strong>' + (l.lead_score || 50) + '/100 (' + window.szEsc(String(l.temperature || 'warm').toUpperCase()) + ')</strong> · Journey: <strong>' + window.szEsc(l.journey_stage || 'awareness') + '</strong> · Stage: <strong>' + window.szEsc(l.stage) + '</strong>';
+      var items = (d.touchpoints || []).map(function (t) {
+        return '<div class="br-card" style="padding:8px 10px;margin-bottom:6px;background:var(--bg-elevated);">' +
+          '<div style="display:flex;justify-content:space-between;gap:8px;"><strong style="font-size:12.5px;">' + window.szEsc(t.title) + '</strong><span class="br-badge">' + window.szEsc(t.touch_type) + '</span></div>' +
+          (t.detail ? '<div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px;">' + window.szEsc(t.detail) + '</div>' : '') +
+          '</div>';
+      }).join('');
+      document.getElementById('jr-timeline').innerHTML = items || '<div class="sz-empty">No journey touchpoints logged yet.</div>';
+    })
+    .catch(function () { window.szToast('Network error loading journey', 'error'); });
+}
+document.getElementById('jr-touch-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var btn = e.target.querySelector('button[type="submit"]');
+  var lid = Number(document.getElementById('jr-lead-id').value);
+  var payload = {
+    touch_type: document.getElementById('jr-ttype').value,
+    title: document.getElementById('jr-ttitle').value,
+    detail: document.getElementById('jr-tdetail').value,
+    schedule_calendar_at: document.getElementById('jr-cal-at').value || ''
+  };
+  if (btn) btn.disabled = true;
+  window.szFetch('/crm/api/leads/' + lid + '/touchpoints', { method: 'POST', body: JSON.stringify(payload) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (btn) btn.disabled = false;
+      var d = res.j;
+      if (!res.ok || !d.ok) return window.szToast(d.error || 'Failed', 'error');
+      window.szToast('Touchpoint logged (score: ' + (d.score ? d.score.lead_score : 'updated') + ')');
+      document.getElementById('jr-ttitle').value = '';
+      document.getElementById('jr-tdetail').value = '';
+      openJourneyModal(lid);
+    })
+    .catch(function () { if (btn) btn.disabled = false; window.szToast('Failed to log touchpoint', 'error'); });
+});
+document.getElementById('import-leads-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var fd = new FormData(e.target);
+  window.szFetch('/crm/api/leads/import', {
+    method: 'POST',
+    body: JSON.stringify({ csv_text: fd.get('csv_text'), sequence_id: fd.get('sequence_id') || null })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) return window.szToast(d.error || 'Import failed', 'error');
+    window.szToast('Imported ' + d.imported + ' lead(s)!');
+    location.reload();
+  });
+});
 
 document.addEventListener('click', function (ev) {
   var b = ev.target.closest('[data-action="open-proposal"]');
