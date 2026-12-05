@@ -9,14 +9,18 @@ Run once on a fresh Ubuntu 24.04 LTS KVM2 VPS as root:
 5. Install Docker Engine + Docker Compose plugin.
 
 ## 2. Environment & Caddy HTTPS Setup
-1. Clone the private repository into `/opt/storyzenic-erp`.
-2. Copy `.env.example` to `.env` and populate strong secrets (`SECRET_KEY`, `POSTGRES_PASSWORD`, `DEVICE_PUSH_SHARED_SALT`), `APP_DOMAIN=app.storyzenic.com`, `APP_BASE_URL=https://app.storyzenic.com`, `SESSION_COOKIE_SECURE=1`.
+1. Clone the repository into `/opt/storyzenic-erp`.
+2. Copy `.env.example` to `.env` and populate strong secrets (`SECRET_KEY` >=32 chars, `INTEGRATION_ENCRYPTION_KEY` >=32 chars distinct from `SECRET_KEY`, `POSTGRES_PASSWORD`, `DEVICE_PUSH_SHARED_SALT`), `FLASK_ENV=production`, `APP_DOMAIN=app.storyzenic.com`, `PUBLIC_SITE_DOMAIN=storyzenic.com`, `APP_BASE_URL=https://app.storyzenic.com`, `SESSION_COOKIE_SECURE=1`, `TRUST_PROXY=1`.
 3. Point DNS `A` record for `app.storyzenic.com` to the VPS IP.
-4. Start the production stack with Caddy automatic TLS:
+4. Start the production stack with Caddy automatic TLS (never use dev `docker-compose.yml` in production):
    ```bash
-   docker compose --profile prod up -d --build
+   docker compose -f docker-compose.prod.yml up -d --build
    ```
-5. Verify HTTPS health check: `curl -fsS https://app.storyzenic.com/healthz`.
+5. Bootstrap your initial Owner account (migrations already create designations, default RBAC matrix, Chart of Accounts, and base FX rates with zero demo users):
+   ```bash
+   docker compose -f docker-compose.prod.yml exec app python scripts/create_admin.py --email owner@storyzenic.com --name "Your Name"
+   ```
+6. Verify HTTPS health check: `curl -fsS https://app.storyzenic.com/healthz`.
 
 ## 3. Nightly Backups & Offsite Sync (`scripts/backup.sh`)
 - Keeps 14 days of nightly compressed `pg_dump` backups locally in `/opt/storyzenic-backups/daily/`.
@@ -35,8 +39,8 @@ The script restores into `storyzenic_restore_test`, checks row counts across `us
 
 ## 5. Under-2-Hour Rebuild Procedure
 1. Provision replacement Ubuntu 24.04 VPS → run `scripts/vps_hardening.sh`.
-2. Restore `.env` from password manager → `git clone` repo → `docker compose up -d postgres`.
-3. Restore latest offsite `.sql.gz` into `storyzenic_erp` → `docker compose --profile prod up -d`.
+2. Restore `.env` from password manager → `git clone` repo → `docker compose -f docker-compose.prod.yml up -d postgres`.
+3. Restore latest offsite `.sql.gz` into `storyzenic_erp` → `docker compose -f docker-compose.prod.yml up -d`.
 4. Verify `/healthz` and Trial Balance (`difference == 0.00`).
 
 

@@ -34,12 +34,14 @@ def ensure_csrf_token() -> str:
 IP_WINDOW_SEC = 300
 IP_MAX_ATTEMPTS = 15
 PAIR_MAX_ATTEMPTS = 5
+ACCOUNT_MAX_ATTEMPTS = 15
+MFA_MAX_ATTEMPTS = 5
 UNIFORM_LOGIN_ERROR = "Invalid email or password."
 _DUMMY_SCRYPT_HASH = generate_password_hash("storyzenic-constant-time-timing-guard", method="scrypt")
 
 
 def _is_ip_rate_limited(ip: str) -> bool:
-    """PostgreSQL-backed sliding window shared by every gunicorn worker/replica."""
+    """PostgreSQL-backed sliding window shared by every gunicorn worker/replica (failed attempts only)."""
     if current_app.config.get("DISABLE_IP_RATE_LIMIT"):
         return False
     row = query_one(
@@ -50,7 +52,7 @@ def _is_ip_rate_limited(ip: str) -> bool:
 
 
 def _is_pair_rate_limited(ip: str, email: str) -> bool:
-    """Per-(IP, email) brute-force throttle so an attacker cannot globally lock out another user's account."""
+    """Per-(IP, email) brute-force throttle (failed attempts only)."""
     if current_app.config.get("DISABLE_IP_RATE_LIMIT") or not email:
         return False
     row = query_one(
@@ -60,11 +62,37 @@ def _is_pair_rate_limited(ip: str, email: str) -> bool:
     return int(row["c"]) >= PAIR_MAX_ATTEMPTS
 
 
-def _record_ip_attempt(ip: str, email: str = "") -> None:
+def _is_account_rate_limited(email: str) -> bool:
+    """Per-account distributed brute-force throttle across IPs (failed attempts only)."""
+    if current_app.config.get("DISABLE_IP_RATE_LIMIT") or not email:
+        return False
+    row = query_one(
+        "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - make_interval(secs => %s)",
+        (f"acct|{email}", IP_WINDOW_SEC),
+    )
+    return int(row["c"]) >= ACCOUNT_MAX_ATTEMPTS
+
+
+def _is_mfa_rate_limited(user_id: int) -> bool:
+    """Per-account MFA verification attempt throttle (always enforced, including tests)."""
+    row = query_one(
+        "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - make_interval(secs => %s)",
+        (f"mfa|{user_id}", IP_WINDOW_SEC),
+    )
+    return int(row["c"]) >= MFA_MAX_ATTEMPTS
+
+
+def _record_failed_login(ip: str, email: str = "") -> None:
     with db_cursor(commit=True) as cur:
         cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (ip,))
         if email:
             cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (f"{ip}|{email}",))
+            cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (f"acct|{email}",))
+
+
+def _record_mfa_failure(user_id: int) -> None:
+    with db_cursor(commit=True) as cur:
+        cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (f"mfa|{user_id}",))
 
 
 def _safe_next_url(raw: str | None, default: str) -> str:
@@ -89,7 +117,6 @@ def login():
 
         email = (request.form.get("email") or "").strip().lower()
         password = request.form.get("password") or ""
-        _record_ip_attempt(ip, email)
 
         user = query_one(
             """
@@ -105,11 +132,12 @@ def login():
         candidate_hash = user["password_hash"] if user else _DUMMY_SCRYPT_HASH
         pw_ok = verify_password(candidate_hash, password)
 
-        if _is_pair_rate_limited(ip, email):
-            log_audit("login_blocked_pair_throttle", "user", user["id"] if user else email, actor_id=user["id"] if user else None, actor_email=email)
+        if _is_pair_rate_limited(ip, email) or _is_account_rate_limited(email):
+            log_audit("login_blocked_throttle", "user", user["id"] if user else email, actor_id=user["id"] if user else None, actor_email=email)
             return render_template("login.html", error=UNIFORM_LOGIN_ERROR), 401
 
         if not user or user["status"] != "active" or not pw_ok:
+            _record_failed_login(ip, email)
             if user:
                 fails = (user["failed_login_attempts"] or 0) + 1
                 with db_cursor(commit=True) as cur:
@@ -330,7 +358,14 @@ def mfa_verify_page():
         return redirect(url_for("auth.login"))
     if request.method == "POST":
         from app.crypto_vault import decrypt_credentials
-        from app.mfa import verify_totp
+        from app.mfa import verify_totp_step
+
+        if int(session.get("mfa_attempts") or 0) >= MFA_MAX_ATTEMPTS or _is_mfa_rate_limited(int(pending_uid)):
+            session.pop("mfa_pending_user_id", None)
+            session.pop("mfa_pending_next", None)
+            session.pop("mfa_attempts", None)
+            log_audit("mfa_verify_throttled", "user", pending_uid, actor_id=pending_uid)
+            return render_template("mfa_verify.html", error="Too many invalid MFA attempts. Please sign in again later."), 429
 
         code = (request.form.get("code") or "").strip()
         user = query_one(
@@ -346,11 +381,27 @@ def mfa_verify_page():
             session.clear()
             return redirect(url_for("auth.login"))
         sec = decrypt_credentials(user.get("totp_secret_encrypted") or "").get("secret", "")
-        if not verify_totp(sec, code):
+        last_step = int(user.get("totp_last_used_step") or 0)
+        matched_step = verify_totp_step(sec, code, last_used_step=last_step)
+        if matched_step is None:
+            session["mfa_attempts"] = int(session.get("mfa_attempts") or 0) + 1
+            _record_mfa_failure(user["id"])
             log_audit("mfa_verify_failed", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
-            return render_template("mfa_verify.html", error="Invalid or expired 6-digit code."), 401
+            return render_template("mfa_verify.html", error="Invalid, expired, or already-used 6-digit code."), 401
+
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                "UPDATE users SET totp_last_used_step = %s WHERE id = %s AND COALESCE(totp_last_used_step, 0) < %s",
+                (matched_step, user["id"], matched_step),
+            )
+            if cur.rowcount != 1:
+                _record_mfa_failure(user["id"])
+                log_audit("mfa_verify_replay_blocked", "user", user["id"], actor_id=user["id"], actor_email=user["email"])
+                return render_template("mfa_verify.html", error="This 6-digit code was already used. Wait for the next code."), 401
+
         next_dest = session.pop("mfa_pending_next", "/")
         session.pop("mfa_pending_user_id", None)
+        session.pop("mfa_attempts", None)
         session["user_id"] = user["id"]
         session["session_version"] = int(user.get("session_version") or 1)
         session["csrf_token"] = secrets.token_urlsafe(32)
@@ -364,15 +415,30 @@ def mfa_verify_page():
 @auth_bp.route("/api/auth/mfa/setup", methods=["POST"])
 @require_login
 def api_mfa_setup():
-    from app.crypto_vault import encrypt_credentials
-    from app.mfa import generate_totp_secret, provisioning_uri
+    from app.crypto_vault import decrypt_credentials, encrypt_credentials
+    from app.mfa import generate_totp_secret, provisioning_uri, verify_totp_step
 
     user = g.current_user
+    data = request.get_json(silent=True) or {}
+    row = query_one(
+        "SELECT totp_enabled, totp_secret_encrypted, totp_last_used_step FROM users WHERE id = %s",
+        (user["id"],),
+    )
+    if row and row.get("totp_enabled"):
+        pw = data.get("current_password") or ""
+        code = (data.get("code") or "").strip()
+        if not verify_password(user["password_hash"], pw):
+            return jsonify({"error": "Current password required to rotate active MFA."}), 401
+        cur_sec = decrypt_credentials(row.get("totp_secret_encrypted") or "").get("secret", "")
+        if verify_totp_step(cur_sec, code, last_used_step=int(row.get("totp_last_used_step") or 0)) is None:
+            return jsonify({"error": "Valid current 6-digit authenticator code required to rotate active MFA."}), 401
+
     secret = generate_totp_secret()
     enc = encrypt_credentials({"secret": secret})
     with db_cursor(commit=True) as cur:
+        # Never disable active MFA during setup; store in pending column until verified by /api/auth/mfa/enable
         cur.execute(
-            "UPDATE users SET totp_secret_encrypted = %s, totp_enabled = FALSE WHERE id = %s",
+            "UPDATE users SET totp_pending_secret_encrypted = %s WHERE id = %s",
             (enc, user["id"]),
         )
     log_audit("mfa_setup_initiated", "user", user["id"])
@@ -387,19 +453,36 @@ def api_mfa_setup():
 @require_login
 def api_mfa_enable():
     from app.crypto_vault import decrypt_credentials
-    from app.mfa import verify_totp
+    from app.mfa import verify_totp_step
 
     user = g.current_user
     data = request.get_json(silent=True) or {}
     code = (data.get("code") or "").strip()
-    row = query_one("SELECT totp_secret_encrypted FROM users WHERE id = %s", (user["id"],))
-    sec = decrypt_credentials((row or {}).get("totp_secret_encrypted") or "").get("secret", "")
+    row = query_one(
+        "SELECT totp_pending_secret_encrypted, totp_secret_encrypted, totp_enabled FROM users WHERE id = %s",
+        (user["id"],),
+    )
+    pending_enc = (row or {}).get("totp_pending_secret_encrypted") or ""
+    if not pending_enc and row and not row.get("totp_enabled"):
+        pending_enc = row.get("totp_secret_encrypted") or ""
+    sec = decrypt_credentials(pending_enc).get("secret", "") if pending_enc else ""
     if not sec:
         return jsonify({"error": "Run MFA setup first."}), 400
-    if not verify_totp(sec, code):
+    matched_step = verify_totp_step(sec, code)
+    if matched_step is None:
         return jsonify({"error": "Invalid 6-digit authenticator code."}), 400
     with db_cursor(commit=True) as cur:
-        cur.execute("UPDATE users SET totp_enabled = TRUE WHERE id = %s", (user["id"],))
+        cur.execute(
+            """
+            UPDATE users
+            SET totp_secret_encrypted = %s,
+                totp_pending_secret_encrypted = '',
+                totp_enabled = TRUE,
+                totp_last_used_step = %s
+            WHERE id = %s
+            """,
+            (pending_enc, matched_step, user["id"]),
+        )
     log_audit("mfa_enabled", "user", user["id"])
     return jsonify({"ok": True, "totp_enabled": True})
 
@@ -408,7 +491,7 @@ def api_mfa_enable():
 @require_login
 def api_mfa_disable():
     from app.crypto_vault import decrypt_credentials
-    from app.mfa import verify_totp
+    from app.mfa import verify_totp_step
 
     user = g.current_user
     data = request.get_json(silent=True) or {}
@@ -416,12 +499,15 @@ def api_mfa_disable():
     code = (data.get("code") or "").strip()
     if not verify_password(user["password_hash"], pw):
         return jsonify({"error": "Current password is incorrect."}), 401
-    row = query_one("SELECT totp_secret_encrypted, totp_enabled FROM users WHERE id = %s", (user["id"],))
+    row = query_one("SELECT totp_secret_encrypted, totp_enabled, totp_last_used_step FROM users WHERE id = %s", (user["id"],))
     if row and row["totp_enabled"]:
         sec = decrypt_credentials(row.get("totp_secret_encrypted") or "").get("secret", "")
-        if not verify_totp(sec, code):
+        if verify_totp_step(sec, code, last_used_step=int(row.get("totp_last_used_step") or 0)) is None:
             return jsonify({"error": "Valid 6-digit authenticator code required."}), 401
     with db_cursor(commit=True) as cur:
-        cur.execute("UPDATE users SET totp_enabled = FALSE, totp_secret_encrypted = '' WHERE id = %s", (user["id"],))
+        cur.execute(
+            "UPDATE users SET totp_enabled = FALSE, totp_secret_encrypted = '', totp_pending_secret_encrypted = '' WHERE id = %s",
+            (user["id"],),
+        )
     log_audit("mfa_disabled", "user", user["id"])
     return jsonify({"ok": True, "totp_enabled": False})

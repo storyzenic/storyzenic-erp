@@ -106,17 +106,48 @@ def decide_approval(
 
         if decision == "approved":
             _apply_approved_payload(cur, updated, approver_id)
+        elif decision == "rejected":
+            _apply_rejected_payload(cur, updated, approver_id)
 
-    log_audit(
-        action=f"approval_{decision}",
-        entity_type=updated["entity_type"],
-        entity_id=updated["entity_id"] or approval_id,
-        old_data={"status": "pending"},
-        new_data={"status": decision, "approver_id": approver_id, "decision_note": decision_note},
-        actor_id=approver_id,
-        commit=True,
-    )
+        log_audit(
+            action=f"approval_{decision}",
+            entity_type=updated["entity_type"],
+            entity_id=updated["entity_id"] or approval_id,
+            old_data={"status": "pending"},
+            new_data={"status": decision, "approver_id": approver_id, "decision_note": decision_note},
+            actor_id=approver_id,
+            cur=cur,
+        )
     return updated
+
+
+def _apply_rejected_payload(cur: Any, approval: dict[str, Any], approver_id: int) -> None:
+    """Propagate rejection to underlying dual-control entities so direct endpoints cannot bypass it."""
+    etype = approval["entity_type"]
+    eid = approval["entity_id"]
+    if etype == "pay_item" and eid:
+        cur.execute(
+            """
+            UPDATE pay_items
+            SET status = 'voided', approver_id = %s, approved_at = NOW()
+            WHERE id = %s AND status = 'pending'
+            """,
+            (approver_id, eid),
+        )
+    elif etype == "punch_correction" and eid:
+        cur.execute(
+            """
+            UPDATE punch_corrections
+            SET status = 'rejected', approver_id = %s, decided_at = NOW()
+            WHERE id = %s AND status = 'pending'
+            """,
+            (approver_id, eid),
+        )
+    elif etype == "pay_profile" and eid:
+        cur.execute(
+            "UPDATE pay_profiles SET status = 'rejected', approved_by = %s WHERE id = %s AND status = 'pending'",
+            (approver_id, eid),
+        )
 
 
 def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int) -> None:

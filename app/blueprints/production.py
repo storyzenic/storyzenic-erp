@@ -563,7 +563,18 @@ def api_approve_overage(deliv_id: int):
     if not deliv:
         return jsonify({"error": "Deliverable not found"}), 404
 
-    fee = d2(data.get("overage_fee") or deliv.get("extra_revision_fee") or 150) if bill_client else Decimal("0.00")
+    if not deliv.get("extra_revision_overage_flagged"):
+        return jsonify({"error": "No active extra-revision overage flag on this deliverable."}), 409
+    if deliv.get("extra_revision_approved"):
+        return jsonify({"error": "Extra-revision overage has already been approved for this deliverable."}), 409
+
+    try:
+        raw_fee = data.get("overage_fee")
+        fee = d2(raw_fee if raw_fee not in (None, "") else (deliv.get("extra_revision_fee") or 150)) if bill_client else Decimal("0.00")
+    except (InvalidOperation, ValueError, TypeError):
+        return jsonify({"error": "Invalid numeric overage_fee"}), 400
+    if fee < Decimal("0.00"):
+        return jsonify({"error": "overage_fee must be non-negative"}), 400
 
     with db_cursor(commit=True) as cur:
         cur.execute(

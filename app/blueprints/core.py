@@ -147,14 +147,24 @@ def dashboard():
             """,
             (user["id"],),
         )
-        chatter_feed = query_all(
+        raw_chatter = query_all(
             """
             SELECT cm.*, u.full_name AS author_name
             FROM chatter_messages cm
             LEFT JOIN users u ON u.id = cm.author_id
-            ORDER BY cm.created_at DESC LIMIT 8
+            ORDER BY cm.created_at DESC LIMIT 40
             """
         )
+        # SZ-025: Filter dashboard chatter by module RBAC so editors never see finance/invoice notes
+        from app.blueprints.enterprise import _CHATTER_ENTITY_MODULE
+
+        chatter_feed = []
+        for cm in raw_chatter:
+            mod = _CHATTER_ENTITY_MODULE.get(cm.get("entity_type") or "")
+            if mod is None or has_permission(user, mod, "view"):
+                chatter_feed.append(cm)
+                if len(chatter_feed) >= 8:
+                    break
     except Exception:
         my_activities, chatter_feed = [], []
 

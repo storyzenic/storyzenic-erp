@@ -33,20 +33,38 @@ def totp_code(secret: str, for_time: int | None = None, step: int = 30, digits: 
     return str(binary % (10 ** digits)).zfill(digits)
 
 
-def verify_totp(secret: str, code: str, window: int = 1, for_time: int | None = None) -> bool:
-    """Verify a 6-digit TOTP code within +/- `window` 30-second steps using constant-time compare."""
+def verify_totp_step(
+    secret: str,
+    code: str,
+    window: int = 1,
+    for_time: int | None = None,
+    last_used_step: int | None = None,
+) -> int | None:
+    """Verify a 6-digit TOTP code and return the matched 30s time-step (or None).
+
+    If `last_used_step` is provided, steps <= `last_used_step` are rejected to prevent code replay.
+    """
     clean_code = (code or "").strip().replace(" ", "")
     if not clean_code.isdigit() or len(clean_code) != 6 or not secret:
-        return False
+        return None
     ts = int(time.time()) if for_time is None else int(for_time)
+    base_counter = ts // 30
     try:
         for delta in range(-window, window + 1):
-            expected = totp_code(secret, for_time=ts + (delta * 30))
+            counter = base_counter + delta
+            if last_used_step is not None and counter <= int(last_used_step):
+                continue
+            expected = totp_code(secret, for_time=counter * 30)
             if hmac.compare_digest(expected, clean_code):
-                return True
+                return counter
     except Exception:
-        return False
-    return False
+        return None
+    return None
+
+
+def verify_totp(secret: str, code: str, window: int = 1, for_time: int | None = None) -> bool:
+    """Verify a 6-digit TOTP code within +/- `window` 30-second steps using constant-time compare."""
+    return verify_totp_step(secret, code, window=window, for_time=for_time) is not None
 
 
 def provisioning_uri(email: str, secret: str, issuer: str = "StoryZenic ERP") -> str:

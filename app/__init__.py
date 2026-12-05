@@ -48,21 +48,37 @@ def create_app(test_config: dict | None = None) -> Flask:
     if test_config:
         app.config.update(test_config)
 
-    # Fail fast in production if critical secrets are missing or insecure defaults
+    # Fail closed if critical secrets are missing or insecure defaults, regardless of FLASK_ENV.
+    # Local development may opt out only with explicit ALLOW_INSECURE_DEV=1 (or pytest TESTING=True).
     _env_mode = (os.environ.get("FLASK_ENV") or os.environ.get("ENV") or "").strip().lower()
-    if _env_mode == "production" and not app.config.get("TESTING"):
-        _bad = {"", "dev-insecure-change-me", "change-me", "change-me-to-a-long-random-hex-string", "change-me-device-salt"}
+    _allow_insecure_dev = os.environ.get("ALLOW_INSECURE_DEV", "0").strip().lower() in ("1", "true", "yes")
+    if not app.config.get("TESTING") and not (_allow_insecure_dev and _env_mode != "production"):
+        _bad = {
+            "",
+            "dev-insecure-change-me",
+            "change-me",
+            "change-me-to-a-long-random-hex-string",
+            "change-me-device-salt",
+            "change-me-framer-secret",
+        }
         _sec = (app.config.get("SECRET_KEY") or "").strip()
-        _enc = (os.environ.get("INTEGRATION_ENCRYPTION_KEY") or "").strip()
-        _dev_salt = (os.environ.get("DEVICE_PUSH_SHARED_SALT") or "").strip()
-        if _sec in _bad or len(_sec) < 24:
-            raise RuntimeError("SECRET_KEY must be a strong (>=24 char) random secret in production.")
-        if _enc in _bad or len(_enc) < 24:
-            raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be set (>=24 char) separately from SECRET_KEY in production.")
-        if _enc == _sec:
-            raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be distinct from SECRET_KEY in production.")
-        if _dev_salt in _bad or len(_dev_salt) < 16:
-            raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set (>=16 char) in production.")
+        if _sec in _bad or len(_sec) < 32:
+            raise RuntimeError(
+                "SECRET_KEY must be a strong (>=32 char) random secret. "
+                "For local development only, set ALLOW_INSECURE_DEV=1."
+            )
+        if _env_mode == "production":
+            _enc = (os.environ.get("INTEGRATION_ENCRYPTION_KEY") or "").strip()
+            _dev_salt = (os.environ.get("DEVICE_PUSH_SHARED_SALT") or "").strip()
+            _framer = (os.environ.get("FRAMER_WEBHOOK_SECRET") or "").strip()
+            if _enc in _bad or len(_enc) < 32:
+                raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be set (>=32 char) separately from SECRET_KEY in production.")
+            if _enc == _sec:
+                raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be distinct from SECRET_KEY in production.")
+            if _dev_salt in _bad or len(_dev_salt) < 16:
+                raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set (>=16 char) in production.")
+            if _framer in _bad and _framer != "":
+                raise RuntimeError("FRAMER_WEBHOOK_SECRET must not use a placeholder default in production.")
 
     # Trust reverse proxy headers only when explicitly running behind Caddy / trusted proxy (prevents IP spoofing)
     trust_proxy = bool(app.config.get("TRUST_PROXY")) or os.environ.get("TRUST_PROXY", "0").strip().lower() in ("1", "true", "yes")
@@ -246,6 +262,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.errorhandler(InvalidOperation)
     @app.errorhandler(pg_errors.InvalidTextRepresentation)
+    @app.errorhandler(pg_errors.NumericValueOutOfRange)
     @app.errorhandler(pg_errors.CheckViolation)
     @app.errorhandler(pg_errors.ForeignKeyViolation)
     def err_bad_input_or_fk(e):

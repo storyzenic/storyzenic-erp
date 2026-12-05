@@ -42,8 +42,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      app:
-        condition: service_healthy
     command:
       [
         "sh",
@@ -85,6 +83,11 @@ services:
     image: caddy:2.9.1-alpine
     restart: unless-stopped
     logging: *default-logging
+    env_file:
+      - .env
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-app.storyzenic.com}
+      PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:-storyzenic.com}
     ports:
       - "80:80"
       - "443:443"

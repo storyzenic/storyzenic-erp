@@ -111,18 +111,40 @@ def run_sync_cycle(
             return {"ok": False, "pushed": pushed_total, "queued": len(remaining), "error": str(exc)}
 
     save_queue([])
+    from zoneinfo import ZoneInfo
+
+    device_tz_name = os.environ.get("DEVICE_TIMEZONE", "Asia/Dhaka")
+    try:
+        device_tz = ZoneInfo(device_tz_name)
+    except Exception:
+        device_tz = timezone.utc
+
     max_ts: datetime | None = None
     for p in combined:
-        raw_t = p.get("punch_time_utc") or p.get("punch_time_local") or p.get("punch_time")
-        if raw_t:
+        raw_utc = p.get("punch_time_utc")
+        raw_local = p.get("punch_time_local") or p.get("punch_time")
+        parsed: datetime | None = None
+        if raw_utc:
             try:
-                parsed = datetime.fromisoformat(str(raw_t))
+                parsed = datetime.fromisoformat(str(raw_utc))
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=timezone.utc)
-                if max_ts is None or parsed > max_ts:
-                    max_ts = parsed
+                else:
+                    parsed = parsed.astimezone(timezone.utc)
             except ValueError:
-                pass
+                parsed = None
+        elif raw_local:
+            try:
+                parsed = datetime.fromisoformat(str(raw_local))
+                if parsed.tzinfo is None:
+                    # K40 punch_time_local is in device local time (Asia/Dhaka), NOT UTC (SZ-057)
+                    parsed = parsed.replace(tzinfo=device_tz).astimezone(timezone.utc)
+                else:
+                    parsed = parsed.astimezone(timezone.utc)
+            except ValueError:
+                parsed = None
+        if parsed is not None and (max_ts is None or parsed > max_ts):
+            max_ts = parsed
     save_since_utc(max_ts or datetime.now(timezone.utc))
     return {"ok": True, "pushed": pushed_total, "queued": 0, "last_response": last_resp}
 

@@ -87,8 +87,19 @@ ROLE_MATRIX = {
 }
 
 
-def run_seed(database_url: str | None = None) -> None:
+def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
     import time as _time
+    env_mode = (os.environ.get("FLASK_ENV") or os.environ.get("ENV") or "").strip().lower()
+    if env_mode == "production":
+        raise RuntimeError(
+            "Refusing to run demo seed.py in production (FLASK_ENV=production). "
+            "Use `python migrate.py` + `python scripts/create_admin.py` instead."
+        )
+    if not allow_demo and os.environ.get("SEED_DEMO", "0").strip().lower() not in ("1", "true", "yes"):
+        raise RuntimeError(
+            "seed.py creates demo accounts and sample data. Pass SEED_DEMO=1 for local dev/demo environments, "
+            "or use `python migrate.py` + `python scripts/create_admin.py` for production."
+        )
     dsn = database_url or get_database_url()
     for attempt in range(10):
         try:

@@ -209,7 +209,11 @@ def test_helpdesk_wiki_leave_calendar_and_vendors_po_journal(app, client):
     vid = r_v.get_json()["vendor"]["id"]
     r_po = client.post("/vendors/api/purchase-orders", headers={"X-CSRF-Token": csrf_own}, json={"vendor_id": vid, "description": "3D Intro Pack", "amount": 15000, "currency": "BDT"})
     po_id = r_po.get_json()["purchase_order"]["id"]
-    assert client.post(f"/vendors/api/purchase-orders/{po_id}/post-bill", headers={"X-CSRF-Token": csrf_own}, json={}).status_code == 200
+    # Dual-control: creator cannot post bill for their own PO
+    assert client.post(f"/vendors/api/purchase-orders/{po_id}/post-bill", headers={"X-CSRF-Token": csrf_own}, json={}).status_code == 403
+    csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
+    assert client.post(f"/vendors/api/purchase-orders/{po_id}/post-bill", headers={"X-CSRF-Token": csrf_acc}, json={}).status_code == 200
+    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     assert client.post(f"/vendors/api/purchase-orders/{po_id}/void", headers={"X-CSRF-Token": csrf_own}, json={}).status_code == 200
 
     tb = client.get("/accounting/api/trial-balance").get_json()

@@ -20,6 +20,7 @@ def log_audit(
     actor_id: int | None = None,
     actor_email: str | None = None,
     commit: bool = True,
+    cur: Any = None,
 ) -> None:
     if actor_id is None and has_request_context():
         user = getattr(g, "current_user", None)
@@ -29,24 +30,27 @@ def log_audit(
     ip_addr = request.remote_addr or "" if has_request_context() else ""
     email = actor_email or "system"
 
-    with db_cursor(commit=commit) as cur:
-        cur.execute(
-            """
-            INSERT INTO audit_log (actor_id, actor_email, action, entity_type, entity_id, old_data, new_data, ip_address, source)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                actor_id,
-                email,
-                action,
-                entity_type,
-                str(entity_id) if entity_id is not None else "",
-                Jsonb(old_data) if old_data is not None else None,
-                Jsonb(new_data) if new_data is not None else None,
-                ip_addr,
-                source,
-            ),
-        )
+    sql = """
+        INSERT INTO audit_log (actor_id, actor_email, action, entity_type, entity_id, old_data, new_data, ip_address, source)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+    """
+    params = (
+        actor_id,
+        email,
+        action,
+        entity_type,
+        str(entity_id) if entity_id is not None else "",
+        Jsonb(old_data) if old_data is not None else None,
+        Jsonb(new_data) if new_data is not None else None,
+        ip_addr,
+        source,
+    )
+    if cur is not None:
+        cur.execute(sql, params)
+        return
+
+    with db_cursor(commit=commit) as _cur:
+        _cur.execute(sql, params)
 
 
 def push_notification(

@@ -207,6 +207,15 @@ def api_approve_pay_item(item_id: int):
 
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT id, status FROM pay_items WHERE id = %s FOR UPDATE", (item_id,))
+        lk = cur.fetchone()
+        if not lk or lk["status"] != "pending":
+            return jsonify({"error": f"Pay item already {lk['status'] if lk else 'missing'}"}), 409
+        cur.execute(
+            "SELECT id FROM approvals WHERE entity_type = 'pay_item' AND entity_id = %s AND status = 'rejected' LIMIT 1",
+            (item_id,),
+        )
+        if cur.fetchone():
+            return jsonify({"error": "Cannot approve pay item: linked approval request was already rejected."}), 409
         cur.execute(
             "UPDATE pay_items SET status = 'approved', approver_id = %s, approved_at = NOW() WHERE id = %s AND status = 'pending' AND creator_id <> %s RETURNING *",
             (g.current_user["id"], item_id, g.current_user["id"]),
@@ -224,7 +233,7 @@ def api_approve_pay_item(item_id: int):
                 """,
                 (g.current_user["id"], item_id),
             )
-    log_audit("pay_item_approved", "pay_item", item_id, new_data={"approver_id": g.current_user["id"]})
+            log_audit("pay_item_approved", "pay_item", item_id, new_data={"approver_id": g.current_user["id"]}, cur=cur)
     return jsonify({"ok": True, "pay_item": updated})
 
 
@@ -237,6 +246,8 @@ def api_pay_single_item(item_id: int):
         return jsonify({"error": "Pay item not found"}), 404
     if item["status"] != "approved":
         return jsonify({"error": "Pay item must be approved before payout"}), 409
+    if item.get("source_type") == "deduction":
+        return jsonify({"error": "Deduction pay items cannot be disbursed as cash payouts; apply them via monthly payroll runs."}), 400
 
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5000'")
     cash_acc = query_one("SELECT id FROM accounts WHERE code = '1010'")

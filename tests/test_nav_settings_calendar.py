@@ -1,7 +1,7 @@
 """Verification suite for Navigation Overhaul, Unified Settings Hub, Deep Sub-Modules, & Master Calendar."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from app.db import db_cursor, query_one
 from tests.conftest import login_as
@@ -98,18 +98,16 @@ def test_master_calendar_crud_role_isolation_ics_and_mcp(app, client):
     csrf_owner = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     assert client.get("/calendar").status_code == 200
 
-    # Create open invoice due inside calendar window so finance layer is populated
+    # Create open invoice due inside calendar window via accounting API so finance layer is populated with valid JE
     with app.app_context():
         cl = query_one("SELECT id FROM clients LIMIT 1")
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO invoices (invoice_number, client_id, milestone_type, currency, subtotal, total_amount, fx_rate_to_bdt, total_bdt_invoice_date, issue_date, due_date, status)
-                VALUES ('INV-CAL-TEST-01', %s, 'retainer', 'USD', 500, 500, 120, 60000, CURRENT_DATE, CURRENT_DATE + 3, 'sent')
-                ON CONFLICT (invoice_number) DO NOTHING
-                """,
-                (cl["id"],),
-            )
+    due_str = (date.today() + timedelta(days=3)).isoformat()
+    r_cal_inv = client.post(
+        "/accounting/api/invoices",
+        headers={"X-CSRF-Token": csrf_owner},
+        json={"client_id": cl["id"], "currency": "USD", "total_amount": 500, "milestone_type": "retainer", "due_date": due_str, "description": "Calendar Finance Layer Test"},
+    )
+    assert r_cal_inv.status_code == 201
 
     t0 = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
     ev_res = client.post(

@@ -1061,6 +1061,8 @@ def api_post_po_bill(po_id: int):
         return jsonify({"error": "Purchase order not found"}), 404
     if po["status"] in ("billed", "paid", "voided"):
         return jsonify({"error": f"Cannot post bill from status {po['status']}"}), 409
+    if po.get("created_by") == g.current_user["id"]:
+        return jsonify({"error": "Dual-control violation: PO creator cannot approve and post bill for their own purchase order"}), 403
 
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5400'") or query_one("SELECT id FROM accounts WHERE code = '5000'")
     ap_acc = query_one("SELECT id FROM accounts WHERE code = '2010'") or query_one("SELECT id FROM accounts WHERE code = '2100'")

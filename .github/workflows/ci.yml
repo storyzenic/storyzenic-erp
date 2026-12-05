@@ -38,12 +38,19 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt pip-audit ruff bandit
+          pip install -r requirements-dev.txt pip-audit ruff bandit
 
       - name: Lint & Security Static Analysis (ruff + bandit)
         run: |
-          ruff check --select E9,F63,F7,F82 app worker.py sync_agent tests
-          bandit -q -r app worker.py sync_agent -lll
+          ruff check --select E9,F63,F7,F82 app worker.py sync_agent scripts tests
+          bandit -q -r app worker.py sync_agent scripts -lll
+
+      - name: Verify fresh production bootstrap (migrate.py without seed.py)
+        env:
+          DATABASE_URL: postgresql://storyzenic:ci_test_password@localhost:5432/storyzenic_erp
+        run: |
+          python migrate.py
+          python -c "import os, psycopg; c = psycopg.connect(os.environ['DATABASE_URL']); cur = c.cursor(); cur.execute('SELECT (SELECT COUNT(*) FROM designations), (SELECT COUNT(*) FROM access_rules), (SELECT COUNT(*) FROM accounts), (SELECT COUNT(*) FROM users)'); d, ar, a, u = cur.fetchone(); assert d == 6 and ar >= 100 and a >= 16 and u == 0, f'Bad bootstrap: {d},{ar},{a},{u}'; print(f'Fresh prod bootstrap OK: designations={d}, access_rules={ar}, accounts={a}, users={u}')"
 
       - name: Run Pytest suite
         env:

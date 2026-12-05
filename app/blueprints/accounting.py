@@ -488,8 +488,8 @@ def api_create_invoice():
         )
         cur.execute("UPDATE invoices SET journal_entry_id = %s WHERE id = %s", (je_id, inv["id"]))
         inv["journal_entry_id"] = je_id
+        log_audit("invoice_created", "invoice", inv["id"], new_data={"invoice_number": inv_num, "total_fx": str(total_fx), "total_bdt": str(total_bdt)}, cur=cur)
 
-    log_audit("invoice_created", "invoice", inv["id"], new_data={"invoice_number": inv_num, "total_fx": str(total_fx), "total_bdt": str(total_bdt)})
     return jsonify({"ok": True, "invoice": inv}), 201
 
 
@@ -516,8 +516,8 @@ def execute_invoice_settlement(
     inv = cur.fetchone()
     if not inv:
         return {"error": "Invoice not found"}, 404
-    if inv["status"] in ("paid", "voided"):
-        return {"error": f"Cannot settle invoice in status '{inv['status']}'"}, 409
+    if inv["status"] in ("paid", "voided", "draft") or inv.get("journal_entry_id") is None:
+        return {"error": f"Cannot settle invoice in status '{inv['status']}' without a posted journal entry; issue draft invoices first."}, 409
 
     cur.execute(
         "SELECT COALESCE(SUM(amount_received_fx), 0) AS fx FROM payments WHERE invoice_id = %s AND status = 'posted'",
@@ -626,11 +626,95 @@ def execute_invoice_settlement(
     return {"ok": True, "payment": payment, "invoice_status": new_inv_status, "fx_gain_loss_bdt": str(fx_diff)}, 201
 
 
+def _idempotency_key_from_request(data: dict) -> str:
+    raw = (request.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip()
+    return raw[:128]
+
+
+def _lookup_idempotent_response(cur, scope: str, key: str):
+    if not key:
+        return None
+    cur.execute(
+        "SELECT status_code, response_json FROM api_idempotency_keys WHERE scope = %s AND idempotency_key = %s",
+        (scope, key),
+    )
+    return cur.fetchone()
+
+
+def _store_idempotent_response(cur, scope: str, key: str, status_code: int, payload: dict) -> None:
+    if not key:
+        return
+    import json
+    from psycopg.types.json import Jsonb
+
+    clean = json.loads(json.dumps(payload, default=str))
+    cur.execute(
+        """
+        INSERT INTO api_idempotency_keys (scope, idempotency_key, status_code, response_json)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (scope, idempotency_key) DO NOTHING
+        """,
+        (scope, key, status_code, Jsonb(clean)),
+    )
+
+
+@accounting_bp.route("/accounting/api/invoices/<int:invoice_id>/issue", methods=["POST"])
+@require_module("accounting", "edit")
+def api_issue_draft_invoice(invoice_id: int):
+    """Issue a draft invoice (e.g. monthly retainer draft): posts AR/Revenue JE and sets status='sent'."""
+    ar_acc = query_one("SELECT id FROM accounts WHERE code = '1100'")
+    vat_acc = query_one("SELECT id FROM accounts WHERE code = '2210'")
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM invoices WHERE id = %s FOR UPDATE", (invoice_id,))
+        inv = cur.fetchone()
+        if not inv:
+            return jsonify({"error": "Invoice not found"}), 404
+        if inv["status"] != "draft" or inv.get("journal_entry_id") is not None:
+            return jsonify({"error": f"Invoice is already in status '{inv['status']}'"}), 409
+
+        rev_code = "4000" if inv.get("milestone_type") == "retainer" else "4010"
+        cur.execute("SELECT id FROM accounts WHERE code = %s", (rev_code,))
+        rev_acc = cur.fetchone() or query_one("SELECT id FROM accounts WHERE code = '4010'")
+
+        total_bdt = d2(inv["total_bdt_invoice_date"])
+        vat_bdt = d2(inv.get("vat_bdt") or 0)
+        rev_bdt = d2(total_bdt - vat_bdt) if vat_bdt > Decimal("0.00") else total_bdt
+        fx = d4(inv["fx_rate_to_bdt"])
+        j_lines = [
+            {"account_id": ar_acc["id"], "debit_bdt": total_bdt, "credit_bdt": 0, "currency": inv["currency"], "amount_fx": inv["total_amount"], "fx_rate": fx, "memo": f"AR {inv['invoice_number']}"},
+            {"account_id": rev_acc["id"], "debit_bdt": 0, "credit_bdt": rev_bdt, "currency": inv["currency"], "amount_fx": inv["total_amount"], "fx_rate": fx, "memo": f"Revenue {inv['invoice_number']}"},
+        ]
+        if vat_bdt > Decimal("0.00") and vat_acc:
+            j_lines.append({"account_id": vat_acc["id"], "debit_bdt": 0, "credit_bdt": vat_bdt, "currency": "BDT", "amount_fx": vat_bdt, "fx_rate": 1, "memo": f"VAT {inv['invoice_number']}"})
+
+        try:
+            je_id = post_balanced_journal(
+                cur,
+                inv["issue_date"] or date.today(),
+                "invoice",
+                invoice_id,
+                f"Issue Invoice {inv['invoice_number']}",
+                j_lines,
+                g.current_user["id"],
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
+
+        cur.execute(
+            "UPDATE invoices SET status = 'sent', journal_entry_id = %s WHERE id = %s RETURNING *",
+            (je_id, invoice_id),
+        )
+        updated = cur.fetchone()
+        log_audit("invoice_issued", "invoice", invoice_id, old_data={"status": "draft"}, new_data={"status": "sent", "journal_entry_id": je_id}, cur=cur)
+    return jsonify({"ok": True, "invoice": updated, "journal_entry_id": je_id}), 200
+
+
 @accounting_bp.route("/accounting/api/invoices/<int:invoice_id>/pay", methods=["POST"])
 @require_module("accounting", "edit")
 def api_settle_invoice(invoice_id: int):
     """Settle invoice with row-level lock, overpayment guard, FX tolerance guard & exact FX Gain/Loss."""
     data = request.get_json(silent=True) or {}
+    idem_key = _idempotency_key_from_request(data)
     channel = data.get("channel", "Wise")
     if channel not in CHANNEL_ACCOUNT_CODE:
         return jsonify({"error": "Invalid payment channel"}), 400
@@ -648,6 +732,16 @@ def api_settle_invoice(invoice_id: int):
 
     ref_code = (data.get("reference_code") or "").strip()
     with db_cursor(commit=True) as cur:
+        cached = _lookup_idempotent_response(cur, f"invoice_pay:{invoice_id}", idem_key)
+        if cached:
+            return jsonify(cached["response_json"]), int(cached["status_code"])
+        if ref_code:
+            cur.execute(
+                "SELECT id FROM payments WHERE invoice_id = %s AND reference_code = %s AND status = 'posted' LIMIT 1",
+                (invoice_id, ref_code),
+            )
+            if cur.fetchone():
+                return jsonify({"error": f"Duplicate payment reference_code '{ref_code}' for this invoice"}), 409
         res_payload, status_code = execute_invoice_settlement(
             cur,
             invoice_id=invoice_id,
@@ -659,6 +753,16 @@ def api_settle_invoice(invoice_id: int):
             reference_code=ref_code,
             actor_user_id=g.current_user["id"],
         )
+        if status_code < 400:
+            payment = res_payload["payment"]
+            log_audit(
+                "invoice_settled",
+                "payment",
+                payment["id"],
+                new_data={"invoice_id": invoice_id, "actual_bdt": str(actual_bdt), "fx_gain_loss_bdt": res_payload["fx_gain_loss_bdt"]},
+                cur=cur,
+            )
+            _store_idempotent_response(cur, f"invoice_pay:{invoice_id}", idem_key, 201, res_payload)
 
     if status_code == 422 and res_payload.get("approval_required") and data.get("request_approval"):
         reason = (data.get("reason") or "").strip()
@@ -692,8 +796,6 @@ def api_settle_invoice(invoice_id: int):
     if status_code >= 400:
         return jsonify(res_payload), status_code
 
-    payment = res_payload["payment"]
-    log_audit("invoice_settled", "payment", payment["id"], new_data={"invoice_id": invoice_id, "actual_bdt": str(actual_bdt), "fx_gain_loss_bdt": res_payload["fx_gain_loss_bdt"]})
     return jsonify(res_payload), 201
 
 
@@ -775,7 +877,11 @@ def api_create_expense():
     exp_acc = query_one("SELECT id FROM accounts WHERE code = '5400'")
     cash_acc = query_one("SELECT id FROM accounts WHERE code = '1010'")
 
+    idem_key = _idempotency_key_from_request(data)
     with db_cursor(commit=True) as cur:
+        cached = _lookup_idempotent_response(cur, "expense_create", idem_key)
+        if cached:
+            return jsonify(cached["response_json"]), int(cached["status_code"])
         je_id = post_balanced_journal(
             cur,
             date.today(),
@@ -797,8 +903,10 @@ def api_create_expense():
             (category, desc, curr, amt, fx_rate, amt_bdt, receipt_url, data.get("project_id") or None, g.current_user["id"], je_id),
         )
         exp = cur.fetchone()
-    log_audit("expense_recorded", "expense", exp["id"], new_data={"amount_bdt": str(amt_bdt), "category": category})
-    return jsonify({"ok": True, "expense": exp}), 201
+        log_audit("expense_recorded", "expense", exp["id"], new_data={"amount_bdt": str(amt_bdt), "category": category}, cur=cur)
+        resp_body = {"ok": True, "expense": exp}
+        _store_idempotent_response(cur, "expense_create", idem_key, 201, resp_body)
+    return jsonify(resp_body), 201
 
 
 @accounting_bp.route("/accounting/subscriptions")
@@ -835,6 +943,16 @@ def api_pay_subscription(sub_id: int):
     delta_days = 365 if sub["billing_cycle"] == "yearly" else 30
 
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM subscriptions WHERE id = %s FOR UPDATE", (sub_id,))
+        lk_sub = cur.fetchone()
+        if not lk_sub:
+            return jsonify({"error": "Subscription not found"}), 404
+        if lk_sub.get("last_paid_at") is not None:
+            from app.utils import utc_now
+
+            min_gap_days = 300 if lk_sub["billing_cycle"] == "yearly" else 20
+            if (utc_now() - lk_sub["last_paid_at"]).days < min_gap_days:
+                return jsonify({"error": "Subscription was already paid for the current billing cycle."}), 409
         je_id = post_balanced_journal(
             cur,
             date.today(),
@@ -848,10 +966,10 @@ def api_pay_subscription(sub_id: int):
             g.current_user["id"],
         )
         cur.execute(
-            "UPDATE subscriptions SET last_paid_at = (NOW() AT TIME ZONE 'UTC'), renewal_date = renewal_date + (%s || ' days')::interval WHERE id = %s",
+            "UPDATE subscriptions SET last_paid_at = NOW(), renewal_date = renewal_date + (%s || ' days')::interval WHERE id = %s",
             (delta_days, sub_id),
         )
-    log_audit("subscription_paid", "subscription", sub_id, new_data={"amount_bdt": str(amt_bdt), "je_id": je_id})
+        log_audit("subscription_paid", "subscription", sub_id, new_data={"amount_bdt": str(amt_bdt), "je_id": je_id}, cur=cur)
     return jsonify({"ok": True, "journal_entry_id": je_id})
 
 
@@ -862,26 +980,45 @@ def api_accounting_periods():
         return jsonify({"ok": True, "periods": query_all("SELECT * FROM accounting_periods ORDER BY start_date DESC")})
     data = request.get_json(silent=True) or {}
     period_key = (data.get("period_key") or "").strip()
-    start_date = (data.get("start_date") or "").strip()
-    end_date = (data.get("end_date") or "").strip()
+    start_date_s = (data.get("start_date") or "").strip()
+    end_date_s = (data.get("end_date") or "").strip()
     status = (data.get("status") or "open").strip()
-    if status not in ("open", "closed") or not period_key or not start_date or not end_date:
+    reason = (data.get("reason") or "").strip()
+    if status not in ("open", "closed") or not period_key or not start_date_s or not end_date_s:
         return jsonify({"error": "period_key, start_date, end_date, and valid status required"}), 400
+    try:
+        sd = date.fromisoformat(start_date_s)
+        ed = date.fromisoformat(end_date_s)
+    except ValueError:
+        return jsonify({"error": "Invalid start_date or end_date format (YYYY-MM-DD required)"}), 400
+    if sd > ed:
+        return jsonify({"error": "start_date must be on or before end_date"}), 400
+
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM accounting_periods WHERE period_key = %s FOR UPDATE", (period_key,))
+        existing = cur.fetchone()
+        if existing and existing["status"] == "closed" and status == "open":
+            if g.current_user.get("designation_code") != "owner":
+                return jsonify({"error": "Only Owner can reopen a closed fiscal period"}), 403
+            if existing.get("closed_by") == g.current_user["id"]:
+                return jsonify({"error": "Dual-control violation: the user who closed a fiscal period cannot reopen it"}), 403
+            if not reason:
+                return jsonify({"error": "A mandatory reason is required to reopen a closed fiscal period"}), 400
+
         cur.execute(
             """
             INSERT INTO accounting_periods (period_key, fiscal_year, start_date, end_date, status, closed_by, closed_at)
-            VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s = 'closed' THEN (NOW() AT TIME ZONE 'UTC') ELSE NULL END)
+            VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s = 'closed' THEN NOW() ELSE NULL END)
             ON CONFLICT (period_key) DO UPDATE SET
                 status = EXCLUDED.status,
                 closed_by = CASE WHEN EXCLUDED.status = 'closed' THEN EXCLUDED.closed_by ELSE NULL END,
-                closed_at = CASE WHEN EXCLUDED.status = 'closed' THEN (NOW() AT TIME ZONE 'UTC') ELSE NULL END
+                closed_at = CASE WHEN EXCLUDED.status = 'closed' THEN NOW() ELSE NULL END
             RETURNING *
             """,
-            (period_key, (data.get("fiscal_year") or "FY2026-27").strip(), start_date, end_date, status, g.current_user["id"], status),
+            (period_key, (data.get("fiscal_year") or "FY2026-27").strip(), sd, ed, status, g.current_user["id"], status),
         )
         row = cur.fetchone()
-    log_audit("accounting_period_updated", "accounting_period", row["id"], new_data={"period_key": period_key, "status": status})
+        log_audit("accounting_period_updated", "accounting_period", row["id"], new_data={"period_key": period_key, "status": status, "reason": reason}, cur=cur)
     return jsonify({"ok": True, "period": row}), 201
 
 
@@ -905,13 +1042,17 @@ def api_create_credit_note():
     ar_acc = query_one("SELECT id FROM accounts WHERE code = '1100'")
     cr_acc = ar_acc if refund_channel == "ar_credit" else query_one("SELECT id FROM accounts WHERE code = %s", (CHANNEL_ACCOUNT_CODE[refund_channel],))
 
+    idem_key = _idempotency_key_from_request(data)
     with db_cursor(commit=True) as cur:
+        cached = _lookup_idempotent_response(cur, f"credit_note:{invoice_id}", idem_key)
+        if cached:
+            return jsonify(cached["response_json"]), int(cached["status_code"])
         cur.execute("SELECT * FROM invoices WHERE id = %s FOR UPDATE", (invoice_id,))
         inv = cur.fetchone()
         if not inv:
             return jsonify({"error": "Invoice not found"}), 404
-        if inv["status"] == "voided":
-            return jsonify({"error": "Cannot issue credit note on a voided invoice"}), 409
+        if inv["status"] in ("voided", "draft") or inv.get("journal_entry_id") is None:
+            return jsonify({"error": f"Cannot issue credit note on invoice in status '{inv['status']}'"}), 409
 
         rev_code = "4000" if inv.get("milestone_type") == "retainer" else "4010"
         cur.execute("SELECT id FROM accounts WHERE code = %s", (rev_code,))
@@ -922,7 +1063,8 @@ def api_create_credit_note():
         cur.execute(
             """
             SELECT COALESCE(SUM(amount_fx), 0) AS all_fx,
-                   COALESCE(SUM(CASE WHEN refund_channel = 'ar_credit' THEN amount_fx ELSE 0 END), 0) AS ar_fx
+                   COALESCE(SUM(CASE WHEN refund_channel = 'ar_credit' THEN amount_fx ELSE 0 END), 0) AS ar_fx,
+                   COALESCE(SUM(CASE WHEN refund_channel <> 'ar_credit' THEN amount_fx ELSE 0 END), 0) AS cash_fx
             FROM credit_notes WHERE invoice_id = %s
             """,
             (invoice_id,),
@@ -930,6 +1072,7 @@ def api_create_credit_note():
         cn_totals = cur.fetchone()
         prev_all_fx = d2(cn_totals["all_fx"])
         prev_ar_fx = d2(cn_totals["ar_fx"])
+        prev_cash_fx = d2(cn_totals["cash_fx"])
 
         inv_total_fx = d2(inv["total_amount"])
         if d2(prev_all_fx + amount_fx) > inv_total_fx:
@@ -938,6 +1081,10 @@ def api_create_credit_note():
             remaining_ar_fx = d2(inv_total_fx - paid_fx - prev_ar_fx)
             if amount_fx > remaining_ar_fx:
                 return jsonify({"error": f"AR credit ({amount_fx}) exceeds remaining unpaid AR balance ({remaining_ar_fx})"}), 400
+        else:
+            refundable_cash_fx = d2(paid_fx - prev_cash_fx)
+            if amount_fx > refundable_cash_fx:
+                return jsonify({"error": f"Cash refund ({amount_fx}) exceeds net paid amount ({refundable_cash_fx}); use ar_credit for unpaid balances."}), 400
 
         fx = d4(inv["fx_rate_to_bdt"])
         amt_bdt = d2(amount_fx * fx)
@@ -971,8 +1118,10 @@ def api_create_credit_note():
             new_status = "paid" if settled_fx >= inv_total_fx else ("partial" if inv["status"] in ("sent", "draft") else inv["status"])
             if new_status != inv["status"]:
                 cur.execute("UPDATE invoices SET status = %s WHERE id = %s", (new_status, invoice_id))
-    log_audit("credit_note_issued", "credit_note", cn["id"], new_data={"credit_note_number": cn_num, "amount_bdt": str(amt_bdt)})
-    return jsonify({"ok": True, "credit_note": cn}), 201
+        log_audit("credit_note_issued", "credit_note", cn["id"], new_data={"credit_note_number": cn_num, "amount_bdt": str(amt_bdt), "refund_channel": refund_channel}, cur=cur)
+        resp_body = {"ok": True, "credit_note": cn}
+        _store_idempotent_response(cur, f"credit_note:{invoice_id}", idem_key, 201, resp_body)
+    return jsonify(resp_body), 201
 
 
 @accounting_bp.route("/accounting/api/payments/<int:payment_id>/reconcile", methods=["POST"])

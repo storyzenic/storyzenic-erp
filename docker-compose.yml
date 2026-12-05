@@ -24,6 +24,9 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-storyzenic}:${POSTGRES_PASSWORD:-storyzenic_dev_pass}@postgres:5432/${POSTGRES_DB:-storyzenic_erp}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5050}
+      ALLOW_INSECURE_DEV: "1"
+      SEED_DEMO: "1"
+      TRUST_PROXY: ${TRUST_PROXY:-1}
     ports:
       - "127.0.0.1:5050:5000"
     depends_on:
@@ -62,6 +65,9 @@ services:
     image: caddy:2-alpine
     profiles: ["prod"]
     restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-app.storyzenic.com}
+      PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:-storyzenic.com}
     ports:
       - "80:80"
       - "443:443"

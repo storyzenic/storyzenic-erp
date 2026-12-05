@@ -174,6 +174,29 @@ def _validate_module_setting(module_key: str, setting_key: str, val: Any) -> Any
     if isinstance(expected, list):
         if not isinstance(val, list):
             raise ValueError(f"Setting '{module_key}.{setting_key}' must be a JSON array.")
+        if module_key == "payroll" and setting_key == "tax_slabs_bdt":
+            cleaned_slabs = []
+            for idx, item in enumerate(val):
+                if not isinstance(item, dict) or "percent" not in item:
+                    raise ValueError(f"tax_slabs_bdt[{idx}] must be an object with 'up_to' and 'percent'.")
+                up_to = item.get("up_to")
+                if up_to is not None:
+                    try:
+                        up_to_num = float(up_to)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be numeric or null.") from exc
+                    if up_to_num < 0:
+                        raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be non-negative.")
+                else:
+                    up_to_num = None
+                try:
+                    pct = float(item["percent"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"tax_slabs_bdt[{idx}].percent must be numeric.") from exc
+                if pct < 0 or pct > 100:
+                    raise ValueError(f"tax_slabs_bdt[{idx}].percent must be between 0 and 100.")
+                cleaned_slabs.append({"up_to": up_to_num, "percent": pct})
+            return cleaned_slabs
         return val
     if isinstance(expected, dict):
         if not isinstance(val, dict):

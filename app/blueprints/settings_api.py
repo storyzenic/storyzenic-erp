@@ -38,8 +38,9 @@ def api_module_settings(module_key: str):
             "custom_fields": get_custom_fields(etype) if etype else [],
         })
 
-    if user["designation_code"] != ROLE_OWNER and not has_permission(user, module_key, "edit") and not has_permission(user, "admin", "approve"):
-        return jsonify({"error": "Forbidden: edit/admin permission required"}), 403
+    # SZ-010: Only Owner or users with admin.approve may modify module settings (blocks editors disabling controls)
+    if user["designation_code"] != ROLE_OWNER and not has_permission(user, "admin", "approve"):
+        return jsonify({"error": "Forbidden: Owner or admin.approve permission required to modify settings"}), 403
     data = request.get_json(silent=True) or {}
     updates = data.get("settings") if isinstance(data.get("settings"), dict) else data
     try:

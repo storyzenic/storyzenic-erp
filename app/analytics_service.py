@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from app.db import query_all, query_one
@@ -59,10 +60,16 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
     mrr_bdt = float(mrr_row["mrr_bdt"] or 0) if mrr_row else 0.0
 
     rev_row = query_one(
-        f"SELECT COALESCE(SUM(i.total_bdt_invoice_date), 0) AS total_rev_bdt FROM invoices i WHERE i.status <> 'voided' {inv_date_filter}",
+        f"SELECT COALESCE(SUM(i.total_bdt_invoice_date), 0) AS total_rev_bdt FROM invoices i WHERE i.status NOT IN ('voided', 'draft') {inv_date_filter}",
         inv_params,
     )
-    rev_bdt = float(rev_row["total_rev_bdt"] or 0) if rev_row else 0.0
+    cn_date_filter = "AND cn.created_at >= %s" if since_dt else ""
+    cn_params: tuple = (since_dt,) if since_dt else ()
+    cn_row = query_one(
+        f"SELECT COALESCE(SUM(cn.amount_bdt), 0) AS total_cn_bdt FROM credit_notes cn WHERE 1=1 {cn_date_filter}",
+        cn_params,
+    )
+    rev_bdt = float(Decimal(str((rev_row or {}).get("total_rev_bdt") or 0)) - Decimal(str((cn_row or {}).get("total_cn_bdt") or 0)))
 
     cash_row = query_one(
         f"SELECT COALESCE(SUM(ip.actual_bdt_received), 0) AS cash_bdt FROM payments ip WHERE ip.status <> 'voided' {pay_date_filter}",

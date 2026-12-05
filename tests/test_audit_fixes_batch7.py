@@ -22,8 +22,10 @@ def test_totp_mfa_setup_enable_login_challenge_and_disable(app, client):
     # Wrong code rejected
     assert client.post("/api/auth/mfa/enable", headers={"X-CSRF-Token": csrf_own}, json={"code": "000000"}).status_code == 400
 
-    # Valid code activates 2FA
-    valid_code = totp_code(secret)
+    # Valid code activates 2FA (use step -1 so login can use step 0 and disable step +1 under replay protection)
+    import time as _time
+    now_ts = int(_time.time())
+    valid_code = totp_code(secret, for_time=now_ts - 30)
     r_en = client.post("/api/auth/mfa/enable", headers={"X-CSRF-Token": csrf_own}, json={"code": valid_code})
     assert r_en.status_code == 200 and r_en.get_json()["totp_enabled"] is True
 
@@ -46,20 +48,26 @@ def test_totp_mfa_setup_enable_login_challenge_and_disable(app, client):
         csrf_mfa = get_csrf_from_html(client.get("/mfa-verify").get_data(as_text=True))
         assert client.post("/mfa-verify", data={"code": "000000", "csrf_token": csrf_mfa}).status_code == 401
 
-        # Valid TOTP code completes login
+        # Valid TOTP code (step 0) completes login
         csrf_mfa2 = get_csrf_from_html(client.get("/mfa-verify").get_data(as_text=True))
-        r_ok = client.post("/mfa-verify", data={"code": totp_code(secret), "csrf_token": csrf_mfa2}, follow_redirects=False)
+        r_ok = client.post("/mfa-verify", data={"code": totp_code(secret, for_time=now_ts), "csrf_token": csrf_mfa2}, follow_redirects=False)
         assert r_ok.status_code == 302
         assert r_ok.headers["Location"].endswith("/")
-    finally:
-        # Cleanly disable MFA so subsequent tests log in normally
+
+        # Cleanly disable MFA using next step (+1)
         csrf_after = get_csrf_from_html(client.get("/admin").get_data(as_text=True))
         r_dis = client.post(
             "/api/auth/mfa/disable",
             headers={"X-CSRF-Token": csrf_after},
-            json={"current_password": "StoryZenic!2026", "code": totp_code(secret)},
+            json={"current_password": "StoryZenic!2026", "code": totp_code(secret, for_time=now_ts + 30)},
         )
         assert r_dis.status_code == 200
+    finally:
+        from app.db import db_cursor
+        with app.app_context():
+            with db_cursor(commit=True) as cur:
+                cur.execute("UPDATE users SET totp_enabled = FALSE, totp_secret_encrypted = '', totp_pending_secret_encrypted = '', totp_last_used_step = 0 WHERE email = 'owner@storyzenic.com'")
+                cur.execute("DELETE FROM login_attempts WHERE ip LIKE 'mfa|%'")
 
 
 def test_bank_pii_encrypted_at_rest_when_enabled(app, client, monkeypatch):

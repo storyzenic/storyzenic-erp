@@ -26,7 +26,7 @@ def fmt_dhaka(dt: datetime | None, fmt: str = "%Y-%m-%d %I:%M %p") -> str:
     local_dt = to_dhaka(dt)
     if local_dt is None:
         return "—"
-    return local_dt.strftime(fmt) + " BST"
+    return local_dt.strftime(fmt) + " BDT (UTC+6)"
 
 
 def d2(value: Decimal | int | float | str | None) -> Decimal:

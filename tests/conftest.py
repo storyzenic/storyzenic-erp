@@ -42,7 +42,7 @@ def test_db_url() -> str:
             cur.execute(f'CREATE DATABASE "{target_db}"')
 
     run_migrations(dsn)
-    run_seed(dsn)
+    run_seed(dsn, allow_demo=True)
     return dsn
 
 
