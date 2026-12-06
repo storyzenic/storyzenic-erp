@@ -733,8 +733,26 @@ def public_esign(token: str):
             if req_row is None:
                 current = query_one("SELECT * FROM esign_requests WHERE token = %s", (token,)) or {}
                 return render_template("esign_public.html", esign=current, error="This signature link was already finalized."), 409
-            if new_status == "signed" and req_row["entity_type"] == "proposal":
-                cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+            if req_row["entity_type"] == "proposal":
+                if new_status == "signed":
+                    cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+                elif new_status == "declined":
+                    cur.execute("UPDATE proposals SET status = 'declined' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+                cur.execute("SELECT lead_id FROM proposals WHERE id = %s", (req_row["entity_id"],))
+                prop_meta = cur.fetchone()
+                if prop_meta:
+                    from app.crm_journey import recompute_lead_score, record_touchpoint
+
+                    record_touchpoint(
+                        prop_meta["lead_id"],
+                        None,
+                        f"esign_{new_status}",
+                        f"Proposal E-Sign {new_status.title()}",
+                        f"Signer: {signer_name or req_row['recipient_name']}",
+                        {"esign_id": req_row["id"], "proposal_id": req_row["entity_id"]},
+                        cur=cur,
+                    )
+                    recompute_lead_score(prop_meta["lead_id"], cur=cur)
             elif new_status == "signed" and req_row["entity_type"] == "contract":
                 cur.execute("UPDATE contracts SET status = 'active' WHERE id = %s AND status = 'paused'", (req_row["entity_id"],))
             cur.execute(

@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import logging
 import uuid
 
-from flask import Blueprint, g, jsonify, render_template, request
+from flask import Blueprint, Response, g, jsonify, redirect, render_template, request
 from markupsafe import escape
 from psycopg.types.json import Jsonb
 
@@ -15,7 +15,7 @@ from app.audit import log_audit, push_notification
 from app.crm_journey import CAMPAIGN_SEGMENTS, lead_in_scope, lead_visibility_clause, suppress_email, unsubscribe_token_hash
 from app.db import db_cursor, query_all, query_one
 from app.rate_limit import hit as rate_hit
-from app.rbac import has_permission, require_module
+from app.rbac import has_permission, require_login, require_module
 from app.safe_input import (
     ValidationError,
     ascii_digits,
@@ -54,9 +54,14 @@ MANUAL_STAGE_TRANSITIONS: dict[str, set[str]] = {
     "won": set(),
     "lost": {"new"},
 }
-EMAIL_PROVIDERS = ("resend", "brevo", "gmail", "custom_email")
+EMAIL_PROVIDERS = ("resend", "brevo", "gmail", "zoho", "zoho_mail", "custom_email")
 CAMPAIGNS_PER_USER_PER_DAY = 20
 LEAD_LIST_LIMIT = 500
+_TRANSPARENT_GIF = (
+    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
+    b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00"
+    b"\x00\x02\x02D\x01\x00;"
+)
 
 
 def _is_pipeline_admin(user: dict | None) -> bool:
@@ -110,9 +115,15 @@ def crm_home():
     )
     proposals = query_all(
         f"""
-        SELECT p.*, l.lead_name, l.brand_name
+        SELECT p.*, l.lead_name, l.brand_name,
+               er.status AS esign_status
         FROM proposals p
         JOIN leads l ON l.id = p.lead_id
+        LEFT JOIN LATERAL (
+            SELECT status FROM esign_requests
+            WHERE entity_type = 'proposal' AND entity_id = p.id
+            ORDER BY id DESC LIMIT 1
+        ) er ON TRUE
         WHERE {lead_where}
         ORDER BY p.created_at DESC
         LIMIT 200
@@ -219,6 +230,11 @@ def crm_home():
         onboarding_clients=list(onboarding_clients.values()),
         funnel_kpis=funnel_kpis,
         stages=LEAD_STAGES,
+        can_create=has_permission(user, "crm", "create"),
+        can_edit=has_permission(user, "crm", "edit"),
+        can_approve=has_permission(user, "crm", "approve"),
+        can_toggle_onboarding=has_permission(user, "crm", "edit") or has_permission(user, "clients", "edit"),
+        show_commissions=_is_pipeline_admin(user),
     )
 
 
@@ -383,6 +399,127 @@ def api_create_lead():
     return jsonify({"ok": True, "deduplicated": True, "lead": existing}), 200
 
 
+@crm_bp.route("/crm/api/leads/<int:lead_id>", methods=["GET", "POST", "PATCH", "PUT"])
+@require_module("crm", "view")
+def api_lead_detail_or_update(lead_id: int):
+    lead = query_one("SELECT * FROM leads WHERE id = %s", (lead_id,))
+    if not lead or not lead_in_scope(g.current_user, lead):
+        return jsonify({"error": "Lead not found"}), 404
+    if request.method == "GET":
+        return jsonify({"ok": True, "lead": lead})
+    if not has_permission(g.current_user, "crm", "edit"):
+        return jsonify({"error": "Forbidden: missing crm.edit permission"}), 403
+
+    data = json_body()
+    lead_name = clean_text(data["lead_name"], 200, keep_newlines=False) if "lead_name" in data else lead["lead_name"]
+    if not lead_name:
+        return jsonify({"error": "lead_name is required"}), 400
+    brand_name = clean_text(data["brand_name"], 200, keep_newlines=False) if "brand_name" in data else (lead.get("brand_name") or "")
+
+    if "contact_email" in data:
+        raw_em = clean_text(data.get("contact_email"), 254, keep_newlines=False)
+        if raw_em:
+            email = clean_email(raw_em)
+            if email is None:
+                raise ValidationError("contact_email must be a single valid e-mail address")
+        else:
+            email = ""
+    else:
+        email = lead.get("contact_email") or ""
+
+    if "creator_channel_url" in data:
+        raw_url = data.get("creator_channel_url")
+        url = safe_http_url(raw_url) if raw_url not in (None, "") else ""
+        if raw_url not in (None, "") and not url:
+            raise ValidationError("creator_channel_url must be a valid http(s) URL")
+    else:
+        url = lead.get("creator_channel_url") or ""
+
+    currency = str(data.get("currency") or lead.get("currency") or "USD").strip().upper()
+    if currency not in LEAD_CURRENCIES:
+        return jsonify({"error": "currency must be one of USD, EUR, GBP, BDT"}), 400
+
+    budget = (
+        bounded_decimal(data.get("estimated_budget"), Decimal("0"), Decimal("1000000000"), Decimal("0.00"))
+        if "estimated_budget" in data
+        else d2(lead.get("estimated_budget") or 0)
+    )
+    owner_id = lead.get("owner_id")
+    if "owner_id" in data and data.get("owner_id") not in (None, ""):
+        requested_owner = bounded_int(data.get("owner_id"), 1, 2**31 - 1)
+        if requested_owner != owner_id:
+            if not _is_pipeline_admin(g.current_user):
+                return jsonify({"error": "Only owner/accounts may assign a lead to another user"}), 403
+            if not _active_assignee(requested_owner):
+                return jsonify({"error": "owner_id must be an active BD or owner user"}), 400
+            owner_id = requested_owner
+
+    next_due = lead.get("next_action_due")
+    if "next_action_due" in data:
+        due_raw = clean_text(data.get("next_action_due"), 10, keep_newlines=False)
+        if due_raw:
+            try:
+                next_due = date.fromisoformat(due_raw)
+            except ValueError:
+                return jsonify({"error": "next_action_due must be YYYY-MM-DD"}), 400
+        else:
+            next_due = None
+
+    email_opt_out = bool(data.get("email_opt_out")) if "email_opt_out" in data else bool(lead.get("email_opt_out"))
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE leads
+            SET lead_name = %s,
+                brand_name = %s,
+                contact_email = %s,
+                contact_phone = %s,
+                creator_channel_url = %s,
+                source = %s,
+                service_interest = %s,
+                estimated_budget = %s,
+                currency = %s,
+                owner_id = %s,
+                next_action = %s,
+                next_action_due = %s,
+                notes = %s,
+                email_opt_out = %s,
+                updated_at = (NOW() AT TIME ZONE 'UTC')
+            WHERE id = %s
+            RETURNING *
+            """,
+            (
+                lead_name,
+                brand_name,
+                email,
+                clean_text(data.get("contact_phone"), 40, keep_newlines=False) if "contact_phone" in data else (lead.get("contact_phone") or ""),
+                url,
+                clean_text(data.get("source"), 100, keep_newlines=False) if "source" in data else (lead.get("source") or "manual"),
+                clean_text(data.get("service_interest"), 200, keep_newlines=False) if "service_interest" in data else (lead.get("service_interest") or ""),
+                budget,
+                currency,
+                owner_id,
+                clean_text(data.get("next_action"), 300, keep_newlines=False) if "next_action" in data else (lead.get("next_action") or ""),
+                next_due,
+                clean_text(data.get("notes"), 2000) if "notes" in data else (lead.get("notes") or ""),
+                email_opt_out,
+                lead_id,
+            ),
+        )
+        updated = cur.fetchone()
+        if email_opt_out and email:
+            suppress_email(cur, email, reason="manual_opt_out", source="lead_edit")
+        from app.crm_journey import recompute_lead_score
+
+        scored = recompute_lead_score(lead_id, cur=cur)
+        if scored:
+            updated["lead_score"] = scored["lead_score"]
+            updated["temperature"] = scored["temperature"]
+            updated["journey_stage"] = scored["journey_stage"]
+        log_audit("lead_updated", "lead", lead_id, old_data={"lead_name": lead["lead_name"], "budget": str(lead.get("estimated_budget") or 0)}, new_data={"lead_name": lead_name, "budget": str(budget)}, cur=cur)
+    return jsonify({"ok": True, "lead": updated})
+
+
 @crm_bp.route("/crm/api/leads/<int:lead_id>/stage", methods=["POST"])
 @require_module("crm", "edit")
 def api_update_lead_stage(lead_id: int):
@@ -532,6 +669,32 @@ def api_create_proposal():
         cur.execute("UPDATE leads SET stage = 'proposal', updated_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s AND stage IN ('new', 'discovery')", (lead_id,))
         log_audit("proposal_created", "proposal", prop["id"], new_data={"lead_id": lead_id, "total": str(total), "deposit_percent": str(deposit_percent)}, cur=cur)
     return jsonify({"ok": True, "proposal": prop}), 201
+
+
+@crm_bp.route("/crm/api/proposals/<int:proposal_id>/status", methods=["POST"])
+@require_module("crm", "edit")
+def api_update_proposal_status(proposal_id: int):
+    data = json_body()
+    new_status = clean_text(data.get("status"), 30, keep_newlines=False).lower()
+    if new_status != "declined":
+        return jsonify({"error": "Only status 'declined' can be set via this endpoint"}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM proposals WHERE id = %s FOR UPDATE", (proposal_id,))
+        prop = cur.fetchone()
+        if not prop:
+            return jsonify({"error": "Proposal not found"}), 404
+        cur.execute("SELECT id, owner_id FROM leads WHERE id = %s", (prop["lead_id"],))
+        lead = cur.fetchone()
+        if not lead or not lead_in_scope(g.current_user, lead):
+            return jsonify({"error": "Proposal not found"}), 404
+        if prop["status"] == "converted":
+            return jsonify({"error": "Converted proposals cannot be declined"}), 409
+        if prop["status"] not in ("draft", "sent", "declined"):
+            return jsonify({"error": f"Proposal in status '{prop['status']}' cannot be declined"}), 409
+        cur.execute("UPDATE proposals SET status = 'declined' WHERE id = %s RETURNING *", (proposal_id,))
+        updated = cur.fetchone()
+        log_audit("proposal_status_changed", "proposal", proposal_id, old_data={"status": prop["status"]}, new_data={"status": "declined"}, cur=cur)
+    return jsonify({"ok": True, "proposal": updated})
 
 
 @crm_bp.route("/crm/api/proposals/<int:proposal_id>/convert", methods=["POST"])
@@ -978,7 +1141,21 @@ def api_lead_journey(lead_id: int):
         "SELECT id, subject, provider, status, sent_at, opened_at, clicked_at, replied_at FROM email_deliveries WHERE lead_id = %s ORDER BY id DESC LIMIT 30",
         (lead_id,),
     )
-    proposals = query_all("SELECT id, title, total_amount, currency, status, created_at FROM proposals WHERE lead_id = %s ORDER BY id DESC", (lead_id,))
+    proposals = query_all(
+        """
+        SELECT p.id, p.title, p.total_amount, p.currency, p.status, p.created_at,
+               er.status AS esign_status
+        FROM proposals p
+        LEFT JOIN LATERAL (
+            SELECT status FROM esign_requests
+            WHERE entity_type = 'proposal' AND entity_id = p.id
+            ORDER BY id DESC LIMIT 1
+        ) er ON TRUE
+        WHERE p.lead_id = %s
+        ORDER BY p.id DESC
+        """,
+        (lead_id,),
+    )
     onboarding = (
         query_all("SELECT * FROM client_onboarding_checklists WHERE client_id = %s ORDER BY sort_order ASC", (lead["converted_client_id"],))
         if lead.get("converted_client_id")
@@ -1053,16 +1230,20 @@ def api_email_campaigns():
         return jsonify({"error": f"email_provider must be one of {', '.join(EMAIL_PROVIDERS)}"}), 400
     if seg == "active_clients" and not _is_pipeline_admin(g.current_user):
         return jsonify({"error": "Only owner/accounts can target the active_clients segment"}), 403
+    raw_target = data.get("target_url")
+    target_url = safe_http_url(raw_target) if raw_target not in (None, "") else ""
+    if raw_target not in (None, "") and not target_url:
+        return jsonify({"error": "target_url must be a valid http(s) URL"}), 400
     if not rate_hit(f"crm_campaign_create:{g.current_user['id']}", CAMPAIGNS_PER_USER_PER_DAY, 86400):
         return jsonify({"error": "Daily campaign creation limit reached"}), 429
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            INSERT INTO email_campaigns (name, subject, preview_text, body_text, target_segment, email_provider, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO email_campaigns (name, subject, preview_text, body_text, target_segment, email_provider, target_url, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (name, subject, clean_text(data.get("preview_text"), 200, keep_newlines=False), body_text, seg, prov, g.current_user["id"]),
+            (name, subject, clean_text(data.get("preview_text"), 200, keep_newlines=False), body_text, seg, prov, target_url, g.current_user["id"]),
         )
         camp = cur.fetchone()
         log_audit("crm_campaign_created", "email_campaign", camp["id"], new_data={"name": name, "segment": seg}, cur=cur)
@@ -1150,10 +1331,14 @@ def api_email_sequences():
         for idx, st in enumerate(steps, start=1):
             if not isinstance(st, dict):
                 raise ValidationError("Each step must be an object")
+            raw_turl = st.get("target_url")
+            turl = safe_http_url(raw_turl) if raw_turl not in (None, "") else ""
+            if raw_turl not in (None, "") and not turl:
+                raise ValidationError(f"steps[{idx}].target_url must be a valid http(s) URL")
             cur.execute(
                 """
-                INSERT INTO email_sequence_steps (sequence_id, step_order, delay_days, subject, body_text)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO email_sequence_steps (sequence_id, step_order, delay_days, subject, body_text, target_url)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
                     seq["id"],
@@ -1161,6 +1346,7 @@ def api_email_sequences():
                     bounded_int(st.get("delay_days") or 0, 0, 365),
                     clean_text(st.get("subject") or f"Step {idx}", 200, keep_newlines=False),
                     clean_text(st.get("body_text"), 20000),
+                    turl,
                 ),
             )
         log_audit("crm_sequence_created", "email_sequence", seq["id"], new_data={"name": name, "steps": len(steps)}, cur=cur)
@@ -1250,8 +1436,10 @@ def api_process_sequences_now():
 
 
 @crm_bp.route("/crm/api/onboarding/<int:item_id>/toggle", methods=["POST"])
-@require_module("crm", "edit")
+@require_login
 def api_toggle_onboarding_step(item_id: int):
+    if not (has_permission(g.current_user, "crm", "edit") or has_permission(g.current_user, "clients", "edit")):
+        return jsonify({"error": "Forbidden: missing crm.edit or clients.edit"}), 403
     client_where, client_params = _client_scope(g.current_user, "cl")
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -1315,6 +1503,17 @@ def public_track_email_event(event_kind: str, token: str):
 
         record_touchpoint(deliv["lead_id"], deliv.get("client_id"), f"email_{new_status}", f"Email {new_status}: {deliv['subject'][:100]}")
         recompute_lead_score(deliv["lead_id"])
+    if kind == "click":
+        target = safe_http_url(deliv.get("target_url") or "")
+        wants_json = request.args.get("json") == "1" or "application/json" in (request.headers.get("Accept") or "")
+        if target and not wants_json:
+            return redirect(target, code=302)
+    wants_pixel = kind == "open" and (
+        request.args.get("pixel") == "1"
+        or ("image/" in (request.headers.get("Accept") or "") and "application/json" not in (request.headers.get("Accept") or ""))
+    )
+    if wants_pixel:
+        return Response(_TRANSPARENT_GIF, status=200, mimetype="image/gif", headers={"Cache-Control": "no-store, max-age=0"})
     return jsonify({"ok": True, "recorded": new_status})
 
 
@@ -1351,6 +1550,12 @@ def public_email_unsubscribe(token: str):
                 cur.execute("UPDATE leads SET email_opt_out = TRUE WHERE id = %s", (deliv["lead_id"],))
                 cur.execute("UPDATE email_sequence_enrollments SET status = 'unsubscribed' WHERE lead_id = %s AND status = 'active'", (deliv["lead_id"],))
         suppress_email(cur, recipient)
+        if deliv and deliv.get("client_id"):
+            cur.execute("UPDATE clients SET email_opt_out = TRUE WHERE id = %s AND email_opt_out = FALSE", (deliv["client_id"],))
+        cur.execute(
+            "UPDATE clients SET email_opt_out = TRUE WHERE lower(primary_email) = lower(%s) AND email_opt_out = FALSE",
+            (recipient,),
+        )
         cur.execute(
             """
             UPDATE leads SET email_opt_out = TRUE

@@ -874,6 +874,19 @@ def api_convert_submission_to_lead(sub_id: int):
         lead_row = cur.fetchone()
         lead_id = lead_row["id"] if lead_row else query_one("SELECT id FROM leads WHERE idempotency_key = %s", (idem,))["id"]
         cur.execute("UPDATE website_submissions SET status = 'converted', converted_lead_id = %s WHERE id = %s", (lead_id, sub_id))
+        if lead_row:
+            from app.crm_journey import recompute_lead_score, record_touchpoint
+
+            recompute_lead_score(lead_id, cur=cur)
+            record_touchpoint(
+                lead_id,
+                None,
+                "lead_created",
+                "Website Contact Converted to Lead",
+                sub["brief"][:200],
+                actor_id=g.current_user["id"],
+                cur=cur,
+            )
         log_audit("website_submission_converted", "website_submission", sub_id, new_data={"lead_id": lead_id}, cur=cur)
     return jsonify({"ok": True, "lead_id": lead_id}), 201
 

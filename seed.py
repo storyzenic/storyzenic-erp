@@ -64,6 +64,7 @@ ROLE_MATRIX = {
     },
     "pm": {
         "calendar": (True, True, True, True),
+        "crm": (True, False, False, False),
         "clients": (True, True, True, True),
         "production": (True, True, True, True),
         "capacity": (True, True, True, True),

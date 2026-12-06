@@ -1097,9 +1097,18 @@ html[data-theme="light"] th {
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .br-modal {
+  .br-modal, .sz-modal {
     width: calc(100vw - 24px) !important;
     max-width: calc(100vw - 24px) !important;
     margin: 12px !important;
+    padding: 16px !important;
+  }
+  .sz-crm-toolbar, .sz-crm-bulk, .sz-crm-actions {
+    width: 100%;
+    margin-left: 0 !important;
+  }
+  .sz-crm-toolbar > *, .sz-crm-bulk > * {
+    flex: 1 1 100%;
+    max-width: 100% !important;
   }
 }

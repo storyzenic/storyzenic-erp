@@ -407,8 +407,7 @@
         if (window.openSzCommand) window.openSzCommand();
       } else if (e.key === 'Escape') {
         b.classList.remove('br-side-open');
-        var cmd = document.getElementById('sz-cmd-modal');
-        if (cmd) cmd.classList.remove('open');
+        document.querySelectorAll('.sz-modal-backdrop.open').forEach(function (m) { m.classList.remove('open'); });
       }
     });
 
@@ -764,16 +763,20 @@ window.szOpenCustomFields = async function (entityType, entityId, label) {
   if (!modal) {
     modal = document.createElement('div');
     modal.id = 'sz-cf-modal';
-    modal.className = 'br-modal-bg';
+    modal.className = 'sz-modal-backdrop';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'sz-cf-title');
     modal.innerHTML =
-      '<div class="br-modal" style="max-width:480px;">' +
-      '<h3 id="sz-cf-title" style="margin-bottom:12px;">Custom Fields</h3>' +
+      '<div class="sz-modal" style="max-width:480px;">' +
+      '<h3 id="sz-cf-title" style="margin-top:0;margin-bottom:12px;">Custom Fields</h3>' +
       '<form id="sz-cf-form" class="sz-form-grid"></form>' +
       '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">' +
       '<button type="button" class="br-btn" id="sz-cf-cancel">Close</button>' +
       '<button type="button" class="br-btn br-btn-primary" id="sz-cf-save">Save Fields</button>' +
       '</div></div>';
     document.body.appendChild(modal);
+    modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.remove('open'); });
     document.getElementById('sz-cf-cancel').addEventListener('click', function () { modal.classList.remove('open'); });
   }
   document.getElementById('sz-cf-title').textContent = 'Custom Fields — ' + (label || (entityType + ' #' + entityId));

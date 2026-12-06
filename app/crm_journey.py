@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import hashlib
+import html as _html
 import logging
 import os
 import re
@@ -16,7 +17,7 @@ from psycopg.types.json import Jsonb
 from app.adapters import EmailTransportAdapter, get_connection_raw, record_integration_event
 from app.crypto_vault import decrypt_credentials
 from app.db import db_cursor, query_all, query_one
-from app.safe_input import clean_email, sql_identifier, strip_control
+from app.safe_input import clean_email, safe_http_url, sql_identifier, strip_control
 from app.site_urls import app_base_url
 from app.utils import utc_now
 
@@ -210,8 +211,17 @@ def _no_urls(text: str) -> str:
     return _URL_IN_TEXT_RE.sub("", text).strip()
 
 
-def render_personalized_copy(template_text: str, lead: dict[str, Any], owner_name: str, token: str, footer: bool = True) -> str:
+def render_personalized_copy(
+    template_text: str,
+    lead: dict[str, Any],
+    owner_name: str,
+    token: str,
+    footer: bool = True,
+    target_url: str = "",
+) -> str:
+    base_url = app_base_url()
     unsub_url = unsubscribe_url(token)
+    click_url = f"{base_url}/crm/email/track/click/{token}" if target_url else ""
     out = str(template_text or "")
     replacements = {
         "{{lead_name}}": _no_urls(strip_control(lead.get("lead_name"), 120)) or "there",
@@ -219,9 +229,12 @@ def render_personalized_copy(template_text: str, lead: dict[str, Any], owner_nam
         "{{service_interest}}": strip_control(lead.get("service_interest"), 160) or "post-production retainer",
         "{{owner_name}}": strip_control(owner_name, 120) or "StoryZenic Growth Team",
         "{{unsubscribe_url}}": unsub_url,
+        "{{cta_url}}": click_url or base_url,
     }
     for k, v in replacements.items():
         out = out.replace(k, str(v))
+    if target_url and click_url not in out:
+        out += f"\n\nView Details: {click_url}"
     if footer and unsub_url not in out:
         out += f"\n\n---\nUnsubscribe: {unsub_url}"
     if footer:
@@ -229,6 +242,52 @@ def render_personalized_copy(template_text: str, lead: dict[str, Any], owner_nam
         if postal:
             out += f"\n{postal}"
     return out
+
+
+def render_personalized_html(
+    template_text: str,
+    lead: dict[str, Any],
+    owner_name: str,
+    token: str,
+    target_url: str = "",
+) -> str:
+    base_url = app_base_url()
+    unsub_url = unsubscribe_url(token)
+    click_url = f"{base_url}/crm/email/track/click/{token}" if target_url else ""
+    out = str(template_text or "")
+    replacements = {
+        "{{lead_name}}": _no_urls(strip_control(lead.get("lead_name"), 120)) or "there",
+        "{{brand_name}}": _no_urls(strip_control(lead.get("brand_name") or lead.get("lead_name"), 120)) or "your channel",
+        "{{service_interest}}": strip_control(lead.get("service_interest"), 160) or "post-production retainer",
+        "{{owner_name}}": strip_control(owner_name, 120) or "StoryZenic Growth Team",
+        "{{unsubscribe_url}}": unsub_url,
+        "{{cta_url}}": click_url or base_url,
+    }
+    for k, v in replacements.items():
+        out = out.replace(k, str(v))
+    safe_body = _html.escape(out).replace("\n", "<br>")
+    cta_html = ""
+    if target_url and click_url:
+        cta_href = _html.escape(click_url, quote=True)
+        cta_html = (
+            f'<p style="margin:16px 0;"><a href="{cta_href}" '
+            'style="display:inline-block;padding:10px 16px;background:#11161f;color:#fff33e;'
+            'text-decoration:none;border-radius:8px;font-weight:700;">View Details</a></p>'
+        )
+    unsub_href = _html.escape(unsub_url, quote=True)
+    open_src = _html.escape(f"{base_url}/crm/email/track/open/{token}?pixel=1", quote=True)
+    postal = strip_control(os.environ.get("EMAIL_POSTAL_ADDRESS", ""), 300)
+    postal_html = f'<p style="font-size:11px;color:#64748b;">{_html.escape(postal)}</p>' if postal else ""
+    return (
+        '<div style="font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#11161f;">'
+        f"<div>{safe_body}</div>"
+        f"{cta_html}"
+        '<hr style="border:none;border-top:1px solid #e2e8f0;margin:20px 0;">'
+        f'<p style="font-size:12px;color:#64748b;">Unsubscribe anytime: <a href="{unsub_href}">{unsub_href}</a></p>'
+        f"{postal_html}"
+        f'<img src="{open_src}" width="1" height="1" alt="" style="display:none;" />'
+        "</div>"
+    )
 
 
 def _personalized_subject(template_text: str, lead: dict[str, Any], owner_name: str, token: str) -> str:
@@ -242,6 +301,7 @@ def _dispatch_single_email(
     body_text: str,
     dry_run_override: bool | None = None,
     token: str = "",
+    html_body: str = "",
 ) -> dict[str, Any]:
     addr = clean_email(to_email)
     if not addr:
@@ -276,6 +336,7 @@ def _dispatch_single_email(
             secrets_dict=sec,
             dry_run=is_sandbox,
             extra_headers=headers,
+            html_body=html_body,
         )
     except Exception as exc:  # noqa: BLE001 - one bad recipient/provider error must not abort a campaign
         logger.warning("Email dispatch to a single recipient failed: %s", exc.__class__.__name__)
@@ -335,7 +396,7 @@ def _recipient_base_query(segment: str, campaign_id: int | None, creator: dict[s
                    'StoryZenic Producer' AS owner_name,
                    c.id AS sort_id
             FROM clients c
-            WHERE c.status = 'active' AND position('@' in c.primary_email) > 1
+            WHERE c.status = 'active' AND c.email_opt_out = FALSE AND position('@' in c.primary_email) > 1
               AND {not_suppressed.format(col='c.primary_email')}
               {already.format(col='c.primary_email')}
             """,  # nosec B608  # fragments are module literals or identifier-validated aliases; values bound, see docs/security/SQL_REVIEW.md
@@ -486,23 +547,25 @@ def dispatch_email_campaign(
     processed = 0
     throttled = False
 
+    target_url = safe_http_url(camp.get("target_url") or "")
     for r in recipients:
         if processed >= batch:
             break
         tok = "szm_" + secrets.token_urlsafe(18)
         subj = _personalized_subject(camp["subject"], r, r.get("owner_name") or "", tok)
-        body = render_personalized_copy(camp["body_text"], r, r.get("owner_name") or "", tok)
+        body = render_personalized_copy(camp["body_text"], r, r.get("owner_name") or "", tok, target_url=target_url)
+        html_body = render_personalized_html(camp["body_text"], r, r.get("owner_name") or "", tok, target_url=target_url)
         deliv_id = None
         try:
             with db_cursor(commit=True) as cur:
                 cur.execute(
                     """
                     INSERT INTO email_deliveries
-                        (campaign_id, lead_id, client_id, recipient_email, subject, provider, status, tracking_token)
-                    VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s)
+                        (campaign_id, lead_id, client_id, recipient_email, subject, provider, status, tracking_token, target_url)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, %s)
                     RETURNING id
                     """,
-                    (campaign_id, r.get("lead_id"), r.get("client_id"), r["contact_email"], subj[:240], camp["email_provider"], tok),
+                    (campaign_id, r.get("lead_id"), r.get("client_id"), r["contact_email"], subj[:240], camp["email_provider"], tok, target_url),
                 )
                 deliv_id = cur.fetchone()["id"]
                 register_unsubscribe_token(cur, tok, r["contact_email"])
@@ -510,7 +573,7 @@ def dispatch_email_campaign(
             continue
         processed += 1
 
-        res = _dispatch_single_email(camp["email_provider"], r["contact_email"], subj, body, dry_run_override=dry_run, token=tok)
+        res = _dispatch_single_email(camp["email_provider"], r["contact_email"], subj, body, dry_run_override=dry_run, token=tok, html_body=html_body)
         ok = bool(res.get("ok"))
         sim = bool(res.get("simulated"))
         deliv_status = ("simulated" if sim else "sent") if ok else "failed"
@@ -682,10 +745,12 @@ def process_due_email_sequences(actor_id: int | None = None, scope_user: dict[st
                 cur.execute("UPDATE email_sequence_enrollments SET claimed_at = NULL WHERE id = %s", (row["id"],))
             continue
 
+        step_target = safe_http_url(step.get("target_url") or "")
         tok = "szs_" + secrets.token_urlsafe(18)
         subj = _personalized_subject(step["subject"], row, row.get("owner_name") or "", tok)
-        body = render_personalized_copy(step["body_text"], row, row.get("owner_name") or "", tok)
-        res = _dispatch_single_email(row["email_provider"], addr, subj, body, token=tok)
+        body = render_personalized_copy(step["body_text"], row, row.get("owner_name") or "", tok, target_url=step_target)
+        html_body = render_personalized_html(step["body_text"], row, row.get("owner_name") or "", tok, target_url=step_target)
+        res = _dispatch_single_email(row["email_provider"], addr, subj, body, token=tok, html_body=html_body)
         ok = bool(res.get("ok"))
         deliv_status = ("simulated" if res.get("simulated") else "sent") if ok else "failed"
         err_msg = "" if ok else str(res.get("error") or "Send failed")[:240]
@@ -697,10 +762,10 @@ def process_due_email_sequences(actor_id: int | None = None, scope_user: dict[st
                 cur.execute(
                     """
                     INSERT INTO email_deliveries
-                        (sequence_id, step_order, lead_id, client_id, recipient_email, subject, provider, status, tracking_token, sent_at, error_message)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'failed', %s, NOW(), %s)
+                        (sequence_id, step_order, lead_id, client_id, recipient_email, subject, provider, status, tracking_token, target_url, sent_at, error_message)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'failed', %s, %s, NOW(), %s)
                     """,
-                    (row["sequence_id"], next_order, row["lead_id"], row.get("client_id"), addr, subj[:240], row["email_provider"], tok, err_msg),
+                    (row["sequence_id"], next_order, row["lead_id"], row.get("client_id"), addr, subj[:240], row["email_provider"], tok, step_target, err_msg),
                 )
                 register_unsubscribe_token(cur, tok, addr)
                 cur.execute(
@@ -728,10 +793,10 @@ def process_due_email_sequences(actor_id: int | None = None, scope_user: dict[st
             cur.execute(
                 """
                 INSERT INTO email_deliveries
-                    (sequence_id, step_order, lead_id, client_id, recipient_email, subject, provider, status, tracking_token, sent_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                    (sequence_id, step_order, lead_id, client_id, recipient_email, subject, provider, status, tracking_token, target_url, sent_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                 """,
-                (row["sequence_id"], next_order, row["lead_id"], row.get("client_id"), addr, subj[:240], row["email_provider"], deliv_status, tok),
+                (row["sequence_id"], next_order, row["lead_id"], row.get("client_id"), addr, subj[:240], row["email_provider"], deliv_status, tok, step_target),
             )
             register_unsubscribe_token(cur, tok, addr)
             cur.execute(

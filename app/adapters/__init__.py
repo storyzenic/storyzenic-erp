@@ -1064,6 +1064,8 @@ class AIGatewayAdapter:
 EMAIL_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "gmail": {"mode": "smtp", "smtp_host": "smtp.gmail.com", "smtp_port": 587, "use_tls": True, "label": "Gmail (App Password / OAuth2)"},
     "zoho": {"mode": "smtp", "smtp_host": "smtp.zoho.com", "smtp_port": 587, "use_tls": True, "label": "Zoho Mail (Free Forever Domain)"},
+    "zoho_mail": {"mode": "smtp", "smtp_host": "smtp.zoho.com", "smtp_port": 587, "use_tls": True, "label": "Zoho Mail (OAuth2 / SMTP)"},
+    "custom_email": {"mode": "smtp", "smtp_host": "", "smtp_port": 587, "use_tls": True, "label": "Custom Domain SMTP"},
     "resend": {"mode": "rest", "api_url": "https://api.resend.com/emails", "label": "Resend (3,000/mo free)"},
     "brevo": {"mode": "rest", "api_url": "https://api.brevo.com/v3/smtp/email", "label": "Brevo (300/day free)"},
     "mailjet": {"mode": "rest", "api_url": "https://api.mailjet.com/v3.1/send", "label": "Mailjet (200/day free)"},
@@ -1425,6 +1427,7 @@ class EmailTransportAdapter:
         secrets_dict: dict[str, str] | None = None,
         dry_run: bool = False,
         extra_headers: dict[str, str] | None = None,
+        html_body: str = "",
     ) -> dict[str, Any]:
         prov = (provider or "gmail").lower().strip()
         preset = EMAIL_PROVIDER_PRESETS.get(prov, EMAIL_PROVIDER_PRESETS["gmail"])
@@ -1468,6 +1471,8 @@ class EmailTransportAdapter:
             for hk, hv in hdrs.items():
                 msg[hk] = hv
             msg.set_content(body_text)
+            if html_body:
+                msg.add_alternative(html_body, subtype="html")
             try:
                 _smtp_send_pinned(smtp_ip=smtp_ip, host=host, port=port, user=user, pw=pw, msg=msg, implicit_tls=port == 465)
             except (ValueError, OSError, smtplib.SMTPException) as exc:
@@ -1482,11 +1487,15 @@ class EmailTransportAdapter:
         if prov == "resend":
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
             payload = {"from": sender, "to": [to_addr], "subject": subject, "text": body_text}
+            if html_body:
+                payload["html"] = html_body
             if hdrs:
                 payload["headers"] = hdrs
         elif prov == "brevo":
             headers = {"api-key": api_key, "Content-Type": "application/json"}
             payload = {"sender": {"email": sender}, "to": [{"email": to_addr}], "subject": subject, "textContent": body_text}
+            if html_body:
+                payload["htmlContent"] = html_body
             if hdrs:
                 payload["headers"] = hdrs
         elif prov == "mailjet":
@@ -1494,6 +1503,8 @@ class EmailTransportAdapter:
             tok = _b64.b64encode(f"{api_key}:{api_secret}".encode("utf-8")).decode("ascii")
             headers = {"Authorization": f"Basic {tok}", "Content-Type": "application/json"}
             msg_obj: dict[str, Any] = {"From": {"Email": sender}, "To": [{"Email": to_addr}], "Subject": subject, "TextPart": body_text}
+            if html_body:
+                msg_obj["HTMLPart"] = html_body
             if hdrs:
                 msg_obj["Headers"] = hdrs
             payload = {"Messages": [msg_obj]}
