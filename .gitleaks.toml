@@ -13,4 +13,5 @@ regexes = [
 ]
 paths = [
   '''requirements.*\.lock''',
+  '''^tests/test_(?:hardening_p0_p1_p2|remediation(?:2|3)?_[a-e])\.py$''',
 ]

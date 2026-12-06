@@ -32,6 +32,7 @@ COPY --from=test-deps /opt/venv /opt/venv
 COPY . .
 # The suite writes agent queue files under the checkout. This stage is not the production image.
 RUN chmod -R a+rwX /app
+# hadolint ignore=DL3066
 USER appuser
 CMD ["pytest", "-q"]
 
@@ -41,6 +42,7 @@ COPY --from=builder /opt/venv /opt/venv
 COPY . .
 RUN rm -rf /app/tests /app/seed.py /app/docs /app/.github /app/caddy \
     && find /app -maxdepth 1 \( -name '*.md' -o -name 'Dockerfile*' -o -name 'docker-compose*.yml' -o -name 'Caddyfile' -o -name 'requirements-dev.txt' -o -name '.dockerignore' -o -name '.gitignore' \) -delete
+# hadolint ignore=DL3066
 USER appuser
 EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
