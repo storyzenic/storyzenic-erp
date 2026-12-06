@@ -427,9 +427,11 @@
       var sLink = document.getElementById('sz-user-settings-link');
       if (sLink && d.can_settings) sLink.style.display = 'flex';
       var dot = document.getElementById('br-notif-dot');
+      var nBtn = document.getElementById('br-notif-btn');
       if (dot && d.unread_notifications > 0) {
         dot.textContent = d.unread_notifications;
         dot.classList.add('show');
+        if (nBtn) nBtn.setAttribute('aria-label', d.unread_notifications + ' unread notifications');
       }
 
       NAV_CACHE = d.items || [];
