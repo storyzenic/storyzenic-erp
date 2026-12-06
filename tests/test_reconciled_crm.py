@@ -7,6 +7,9 @@ from tests.conftest import login_as
 
 def test_reconciled_lead_detail_edit_and_proposal_decline(app, client):
     csrf_bd = login_as(client, "bd@storyzenic.com", "BD!2026")
+    r_bd_crm = client.get("/crm")
+    assert r_bd_crm.status_code == 200
+    assert "BD Commissions" in r_bd_crm.get_data(as_text=True)
     r_lead = client.post(
         "/crm/api/leads",
         headers={"X-CSRF-Token": csrf_bd},

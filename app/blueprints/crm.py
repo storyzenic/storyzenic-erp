@@ -234,7 +234,7 @@ def crm_home():
         can_edit=has_permission(user, "crm", "edit"),
         can_approve=has_permission(user, "crm", "approve"),
         can_toggle_onboarding=has_permission(user, "crm", "edit") or has_permission(user, "clients", "edit"),
-        show_commissions=_is_pipeline_admin(user),
+        show_commissions=_is_pipeline_admin(user) or user.get("designation_code") == "bd",
     )
 
 
