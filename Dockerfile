@@ -20,7 +20,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH=/opt/venv/bin:$PATH
 WORKDIR /app
 # dnsutils provides nslookup for the adapter DNS checks; no curl or libpq (psycopg[binary] is self-contained).
-RUN apt-get update && apt-get install -y --no-install-recommends dnsutils \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends dnsutils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system appuser \
     && useradd --system --gid appuser --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin appuser
