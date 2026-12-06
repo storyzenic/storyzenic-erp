@@ -350,9 +350,10 @@ def llms_txt():
     body = (
         f"# {raw.get('seo_title') or 'StoryZenic Digital'}\n\n"
         f"> {raw.get('seo_description') or 'High-retention video post-production studio for creators and brands.'}\n\n"
-        f"- Website: {pub}/site\n"
-        f"- Contact: {raw.get('contact_email') or ''}\n"
-        f"- Sitemap: {pub}/sitemap.xml\n"
+        "## Studio Links\n\n"
+        f"- [Website]({pub}/site): StoryZenic Digital creator and brand post-production studio\n"
+        f"- [Sitemap]({pub}/sitemap.xml): Public XML sitemap\n"
+        + (f"- Contact: {raw.get('contact_email')}\n" if raw.get("contact_email") else "")
     )
     return make_response(body, 200, {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600"})
 

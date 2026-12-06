@@ -38,11 +38,14 @@
 
 <div class="sz-panel active" id="tab-leads" role="tabpanel" aria-labelledby="tab-btn-leads">
   <div class="br-card sz-crm-toolbar" style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+    <label class="sz-sr-only" for="crm-search">Filter leads</label>
     <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:220px;" data-input="filterLeadsTable()">
+    <label class="sz-sr-only" for="crm-stage-filter">Filter by stage</label>
     <select class="br-select" id="crm-stage-filter" aria-label="Filter by stage" style="width:auto;" data-change="filterLeadsTable()">
       <option value="">All Stages</option>
       {% for s in stages %}<option value="{{ s }}">{{ s.replace('_', ' ').title() }}</option>{% endfor %}
     </select>
+    <label class="sz-sr-only" for="crm-temp-filter">Filter by temperature</label>
     <select class="br-select" id="crm-temp-filter" aria-label="Filter by temperature" style="width:auto;" data-change="filterLeadsTable()">
       <option value="">All Temps</option>
       <option value="hot">Hot (&ge;70)</option>
@@ -51,11 +54,13 @@
     </select>
     {% if can_edit %}
     <div class="sz-crm-bulk" style="margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <label class="sz-sr-only" for="crm-bulk-seq">Enroll sequence</label>
       <select class="br-select" id="crm-bulk-seq" aria-label="Enroll sequence" style="width:auto;">
         <option value="">Enroll Sequence...</option>
         {% for seq in sequences if seq.is_active %}<option value="{{ seq.id }}">{{ seq.name }}</option>{% endfor %}
       </select>
       <button class="br-btn" type="button" data-click="bulkEnrollSequence()">Enroll Selected</button>
+      <label class="sz-sr-only" for="crm-bulk-owner">Bulk assign owner</label>
       <select class="br-select" id="crm-bulk-owner" aria-label="Bulk assign owner" style="width:auto;">
         {% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}
       </select>
@@ -65,11 +70,11 @@
   </div>
   <div class="br-table-wrap">
     <table class="br-table" id="crm-leads-tbl">
-      <thead><tr><th><input type="checkbox" id="crm-sel-all" aria-label="Select all visible leads" data-click="toggleAllLeads(this.checked)"></th><th>Lead / Brand</th><th>Score</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Actions</th></tr></thead>
+      <thead><tr><th><label class="sz-sr-only" for="crm-sel-all">Select all visible leads</label><input type="checkbox" id="crm-sel-all" aria-label="Select all visible leads" data-click="toggleAllLeads(this.checked)"></th><th>Lead / Brand</th><th>Score</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Actions</th></tr></thead>
       <tbody>
         {% for l in leads %}
         <tr data-stage="{{ l.stage }}" data-temp="{{ l.temperature or 'warm' }}" data-q="{{ (l.lead_name ~ ' ' ~ (l.brand_name or '') ~ ' ' ~ (l.contact_email or '') ~ ' ' ~ (l.source or '')) | lower }}">
-          <td><input type="checkbox" class="crm-sel" value="{{ l.id }}" aria-label="Select lead {{ l.lead_name }}"></td>
+          <td><label class="sz-sr-only" for="crm-sel-{{ l.id }}">Select lead {{ l.lead_name }}</label><input type="checkbox" id="crm-sel-{{ l.id }}" class="crm-sel" value="{{ l.id }}" aria-label="Select lead {{ l.lead_name }}"></td>
           <td>
             <strong>{{ l.lead_name }}</strong>
             {% if l.email_opt_out %}<span class="br-badge bad" style="font-size:9px;">OPT-OUT</span>{% endif %}
@@ -96,7 +101,8 @@
           <td class="sz-num"><strong>{{ l.currency }} {{ l.estimated_budget }}</strong></td>
           <td>
             {% if can_edit %}
-            <select class="br-select" style="min-width:130px;" aria-label="Stage for {{ l.lead_name }}" data-prev="{{ l.stage }}" data-change="changeLeadStage({{ l.id }}, this)">
+            <label class="sz-sr-only" for="crm-lead-stage-{{ l.id }}">Stage for {{ l.lead_name }}</label>
+            <select class="br-select" id="crm-lead-stage-{{ l.id }}" style="min-width:130px;" aria-label="Stage for {{ l.lead_name }}" data-prev="{{ l.stage }}" data-change="changeLeadStage({{ l.id }}, this)">
               {% for s in stages %}
               <option value="{{ s }}" {% if l.stage == s %}selected{% endif %}>{{ s.replace('_', ' ').title() }}</option>
               {% endfor %}
@@ -144,7 +150,8 @@
         <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">{{ l.lead_name }} · {{ l.currency }} {{ l.estimated_budget }}</div>
         {% if can_edit %}
         <div style="margin-top:8px;">
-          <select class="br-select" style="min-height:30px;padding:4px 8px;font-size:11.5px;" aria-label="Move stage for {{ l.brand_name or l.lead_name }}" data-prev="{{ l.stage }}" data-change="changeLeadStage({{ l.id }}, this)">
+          <label class="sz-sr-only" for="crm-board-stage-{{ l.id }}">Move stage for {{ l.brand_name or l.lead_name }}</label>
+          <select class="br-select" id="crm-board-stage-{{ l.id }}" style="min-height:30px;padding:4px 8px;font-size:11.5px;" aria-label="Move stage for {{ l.brand_name or l.lead_name }}" data-prev="{{ l.stage }}" data-change="changeLeadStage({{ l.id }}, this)">
             {% for st_opt in stages %}
             <option value="{{ st_opt }}" {% if l.stage == st_opt %}selected{% endif %}>{{ st_opt.replace('_', ' ').title() }}</option>
             {% endfor %}
@@ -166,9 +173,9 @@
       <h3 style="margin:0 0 10px;font-size:15px;">Email Marketing Campaigns</h3>
       {% if can_create %}
       <form id="campaign-form" class="sz-form-grid" style="margin-bottom:14px;">
-        <div class="sz-field"><label>Campaign Name *</label><input class="br-input" name="name" required placeholder="Q1 Creator Channel Audit Offer"></div>
-        <div class="sz-field"><label>Target Segment</label>
-          <select class="br-select" name="target_segment">
+        <div class="sz-field"><label for="cmp-name">Campaign Name *</label><input class="br-input" id="cmp-name" name="name" required placeholder="Q1 Creator Channel Audit Offer"></div>
+        <div class="sz-field"><label for="cmp-seg">Target Segment</label>
+          <select class="br-select" id="cmp-seg" name="target_segment">
             <option value="all_leads">All Active Leads</option>
             <option value="new_cold">New / Cold Outreach</option>
             <option value="warm_hot">Warm &amp; Hot Leads</option>
@@ -176,9 +183,9 @@
             <option value="active_clients">Active Clients (Upsell)</option>
           </select>
         </div>
-        <div class="sz-field"><label>Email Subject *</label><input class="br-input" name="subject" required placeholder="Quick editing idea for {{ '{{brand_name}}' }}"></div>
-        <div class="sz-field"><label>Provider</label>
-          <select class="br-select" name="email_provider">
+        <div class="sz-field"><label for="cmp-subj">Email Subject *</label><input class="br-input" id="cmp-subj" name="subject" required placeholder="Quick editing idea for {{ '{{brand_name}}' }}"></div>
+        <div class="sz-field"><label for="cmp-prov">Provider</label>
+          <select class="br-select" id="cmp-prov" name="email_provider">
             <option value="resend">Resend API</option>
             <option value="gmail">Gmail SMTP / OAuth</option>
             <option value="brevo">Brevo</option>
@@ -186,9 +193,9 @@
             <option value="custom_email">Custom SMTP</option>
           </select>
         </div>
-        <div class="sz-field"><label>Preview Text</label><input class="br-input" name="preview_text" placeholder="48h retention sample available"></div>
-        <div class="sz-field"><label>CTA Target URL (Tracked Click Redirect)</label><input class="br-input" name="target_url" type="url" placeholder="https://storyzenic.com/portfolio"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Personalized Body ({{ '{{lead_name}}' }}, {{ '{{brand_name}}' }}, {{ '{{cta_url}}' }}) *</label><textarea class="br-textarea" name="body_text" rows="3" required>Hi {{ '{{lead_name}}' }}, noticed great momentum on {{ '{{brand_name}}' }}. Would love to share a 60s retention cut sample for your next upload.</textarea></div>
+        <div class="sz-field"><label for="cmp-prev">Preview Text</label><input class="br-input" id="cmp-prev" name="preview_text" placeholder="48h retention sample available"></div>
+        <div class="sz-field"><label for="cmp-url">CTA Target URL (Tracked Click Redirect)</label><input class="br-input" id="cmp-url" name="target_url" type="url" placeholder="https://storyzenic.com/portfolio"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="cmp-body">Personalized Body ({{ '{{lead_name}}' }}, {{ '{{brand_name}}' }}, {{ '{{cta_url}}' }}) *</label><textarea class="br-textarea" id="cmp-body" name="body_text" rows="3" required>Hi {{ '{{lead_name}}' }}, noticed great momentum on {{ '{{brand_name}}' }}. Would love to share a 60s retention cut sample for your next upload.</textarea></div>
         <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
           <button class="br-btn br-btn-primary" type="submit">Save Campaign Draft</button>
         </div>
@@ -234,29 +241,29 @@
       </div>
       {% if can_create %}
       <form id="sequence-form" class="sz-form-grid" style="margin-bottom:14px;">
-        <div class="sz-field"><label>Sequence Name *</label><input class="br-input" name="name" required placeholder="Creator Nurture 2-Step"></div>
-        <div class="sz-field"><label>Trigger</label>
-          <select class="br-select" name="trigger_type">
+        <div class="sz-field"><label for="seq-name">Sequence Name *</label><input class="br-input" id="seq-name" name="name" required placeholder="Creator Nurture 2-Step"></div>
+        <div class="sz-field"><label for="seq-trig">Trigger</label>
+          <select class="br-select" id="seq-trig" name="trigger_type">
             <option value="manual">Manual / Import</option>
             <option value="lead_created">New Lead Captured</option>
             <option value="proposal_sent">Proposal Follow-Up</option>
             <option value="client_onboarded">Client Onboarded</option>
           </select>
         </div>
-        <div class="sz-field"><label>Provider</label>
-          <select class="br-select" name="email_provider">
+        <div class="sz-field"><label for="seq-prov">Provider</label>
+          <select class="br-select" id="seq-prov" name="email_provider">
             <option value="resend">Resend API</option>
             <option value="gmail">Gmail SMTP / OAuth</option>
             <option value="brevo">Brevo</option>
             <option value="zoho">Zoho Mail</option>
           </select>
         </div>
-        <div class="sz-field"><label>Step 1 Delay (Days)</label><input class="br-input" name="step1_delay" type="number" min="0" value="0"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Step 1 Subject *</label><input class="br-input" name="step1_subject" required placeholder="Intro: StoryZenic x {{ '{{brand_name}}' }}"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Step 1 Body *</label><textarea class="br-textarea" name="step1_body" rows="2" required>Hi {{ '{{lead_name}}' }}, sharing our creator post-production reel for {{ '{{brand_name}}' }}.</textarea></div>
-        <div class="sz-field"><label>Step 2 Delay (Days)</label><input class="br-input" name="step2_delay" type="number" min="0" value="3"></div>
-        <div class="sz-field"><label>Step 2 Subject</label><input class="br-input" name="step2_subject" value="Quick follow-up on {{ '{{brand_name}}' }}"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Step 2 Body (Optional)</label><textarea class="br-textarea" name="step2_body" rows="2">Following up for {{ '{{brand_name}}' }} — happy to cut a free 60s retention sample.</textarea></div>
+        <div class="sz-field"><label for="seq-s1d">Step 1 Delay (Days)</label><input class="br-input" id="seq-s1d" name="step1_delay" type="number" min="0" value="0"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="seq-s1s">Step 1 Subject *</label><input class="br-input" id="seq-s1s" name="step1_subject" required placeholder="Intro: StoryZenic x {{ '{{brand_name}}' }}"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="seq-s1b">Step 1 Body *</label><textarea class="br-textarea" id="seq-s1b" name="step1_body" rows="2" required>Hi {{ '{{lead_name}}' }}, sharing our creator post-production reel for {{ '{{brand_name}}' }}.</textarea></div>
+        <div class="sz-field"><label for="seq-s2d">Step 2 Delay (Days)</label><input class="br-input" id="seq-s2d" name="step2_delay" type="number" min="0" value="3"></div>
+        <div class="sz-field"><label for="seq-s2s">Step 2 Subject</label><input class="br-input" id="seq-s2s" name="step2_subject" value="Quick follow-up on {{ '{{brand_name}}' }}"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="seq-s2b">Step 2 Body (Optional)</label><textarea class="br-textarea" id="seq-s2b" name="step2_body" rows="2">Following up for {{ '{{brand_name}}' }} — happy to cut a free 60s retention sample.</textarea></div>
         <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
           <button class="br-btn br-btn-primary" type="submit">Create Drip Sequence</button>
         </div>
@@ -421,7 +428,7 @@
     {% if can_create %}
     <form id="jr-touch-form" class="sz-form-grid" style="margin-bottom:14px;">
       <input type="hidden" id="jr-lead-id">
-      <div class="sz-field"><label>Touch Type</label>
+      <div class="sz-field"><label for="jr-ttype">Touch Type</label>
         <select class="br-select" id="jr-ttype">
           <option value="discovery_call">Discovery Call</option>
           <option value="email_replied">Email Reply Logged</option>
@@ -429,9 +436,9 @@
           <option value="note">Growth Note</option>
         </select>
       </div>
-      <div class="sz-field"><label>Summary Title *</label><input class="br-input" id="jr-ttitle" required placeholder="Discovery call completed"></div>
-      <div class="sz-field"><label>Details</label><input class="br-input" id="jr-tdetail" placeholder="Discussed 4x YouTube retainers"></div>
-      <div class="sz-field"><label>Add to Calendar (Asia/Dhaka)</label><input class="br-input" id="jr-cal-at" type="datetime-local"></div>
+      <div class="sz-field"><label for="jr-ttitle">Summary Title *</label><input class="br-input" id="jr-ttitle" required placeholder="Discovery call completed"></div>
+      <div class="sz-field"><label for="jr-tdetail">Details</label><input class="br-input" id="jr-tdetail" placeholder="Discussed 4x YouTube retainers"></div>
+      <div class="sz-field"><label for="jr-cal-at">Add to Calendar (Asia/Dhaka)</label><input class="br-input" id="jr-cal-at" type="datetime-local"></div>
       <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
         <button class="br-btn br-btn-primary" type="submit">Log Touchpoint</button>
       </div>
@@ -466,19 +473,19 @@
     <h3 id="edit-lead-title" style="margin-top:0;">Edit Lead</h3>
     <form id="edit-lead-form" class="sz-form-grid">
       <input type="hidden" id="el-id" name="id">
-      <div class="sz-field"><label>Lead Name *</label><input class="br-input" id="el-name" name="lead_name" required></div>
-      <div class="sz-field"><label>Brand / Channel Name</label><input class="br-input" id="el-brand" name="brand_name"></div>
-      <div class="sz-field"><label>Contact Email</label><input class="br-input" id="el-email" name="contact_email" type="email"></div>
-      <div class="sz-field"><label>Phone</label><input class="br-input" id="el-phone" name="contact_phone"></div>
-      <div class="sz-field"><label>Channel URL</label><input class="br-input" id="el-channel" name="creator_channel_url" placeholder="https://youtube.com/@..."></div>
-      <div class="sz-field"><label>Source</label><input class="br-input" id="el-source" name="source"></div>
-      <div class="sz-field"><label>Estimated Budget</label><input class="br-input" id="el-budget" name="estimated_budget" type="number" min="0" step="0.01"></div>
-      <div class="sz-field"><label>Currency</label><select class="br-select" id="el-currency" name="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
-      <div class="sz-field"><label>Owner</label><select class="br-select" id="el-owner" name="owner_id">{% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}</select></div>
-      <div class="sz-field"><label>Next Action</label><input class="br-input" id="el-next-action" name="next_action" placeholder="Send 60s sample cut"></div>
-      <div class="sz-field"><label>Next Action Due</label><input class="br-input" id="el-next-due" name="next_action_due" type="date"></div>
-      <div class="sz-field"><label>Service Interest</label><input class="br-input" id="el-service" name="service_interest"></div>
-      <div class="sz-field" style="grid-column:1/-1;"><label>Notes</label><textarea class="br-textarea" id="el-notes" name="notes" rows="2"></textarea></div>
+      <div class="sz-field"><label for="el-name">Lead Name *</label><input class="br-input" id="el-name" name="lead_name" required></div>
+      <div class="sz-field"><label for="el-brand">Brand / Channel Name</label><input class="br-input" id="el-brand" name="brand_name"></div>
+      <div class="sz-field"><label for="el-email">Contact Email</label><input class="br-input" id="el-email" name="contact_email" type="email"></div>
+      <div class="sz-field"><label for="el-phone">Phone</label><input class="br-input" id="el-phone" name="contact_phone"></div>
+      <div class="sz-field"><label for="el-channel">Channel URL</label><input class="br-input" id="el-channel" name="creator_channel_url" placeholder="https://youtube.com/@..."></div>
+      <div class="sz-field"><label for="el-source">Source</label><input class="br-input" id="el-source" name="source"></div>
+      <div class="sz-field"><label for="el-budget">Estimated Budget</label><input class="br-input" id="el-budget" name="estimated_budget" type="number" min="0" step="0.01"></div>
+      <div class="sz-field"><label for="el-currency">Currency</label><select class="br-select" id="el-currency" name="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
+      <div class="sz-field"><label for="el-owner">Owner</label><select class="br-select" id="el-owner" name="owner_id">{% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}</select></div>
+      <div class="sz-field"><label for="el-next-action">Next Action</label><input class="br-input" id="el-next-action" name="next_action" placeholder="Send 60s sample cut"></div>
+      <div class="sz-field"><label for="el-next-due">Next Action Due</label><input class="br-input" id="el-next-due" name="next_action_due" type="date"></div>
+      <div class="sz-field"><label for="el-service">Service Interest</label><input class="br-input" id="el-service" name="service_interest"></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="el-notes">Notes</label><textarea class="br-textarea" id="el-notes" name="notes" rows="2"></textarea></div>
       <label style="grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:12.5px;"><input type="checkbox" id="el-optout" name="email_opt_out"> Email Opt-Out (Do Not Email)</label>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
         <button type="button" class="br-btn" data-click="closeModal('edit-lead-modal')">Cancel</button>
@@ -494,7 +501,7 @@
     <h3 id="lost-reason-title" style="margin-top:0;">Mark Lead as Lost</h3>
     <form id="lost-reason-form" class="sz-form-grid">
       <div class="sz-field" style="grid-column:1/-1;">
-        <label>Reason Lost *</label>
+        <label for="lr-input">Reason Lost *</label>
         <input class="br-input" id="lr-input" required placeholder="e.g., Budget mismatch, went with in-house editor">
       </div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
@@ -522,12 +529,12 @@
   <div class="sz-modal">
     <h3 id="import-leads-title" style="margin-top:0;">Bulk Import Leads (CSV)</h3>
     <form id="import-leads-form" class="sz-form-grid">
-      <div class="sz-field" style="grid-column:1/-1;"><label>CSV Rows (headers: lead_name,brand_name,contact_email,source,estimated_budget)</label>
-        <textarea class="br-textarea" name="csv_text" rows="5" required>lead_name,brand_name,contact_email,source,estimated_budget
+      <div class="sz-field" style="grid-column:1/-1;"><label for="imp-csv-text">CSV Rows (headers: lead_name,brand_name,contact_email,source,estimated_budget)</label>
+        <textarea class="br-textarea" id="imp-csv-text" name="csv_text" rows="5" required>lead_name,brand_name,contact_email,source,estimated_budget
 Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea>
       </div>
-      <div class="sz-field" style="grid-column:1/-1;"><label>Auto-Enroll in Drip Sequence (Optional)</label>
-        <select class="br-select" name="sequence_id">
+      <div class="sz-field" style="grid-column:1/-1;"><label for="imp-seq-id">Auto-Enroll in Drip Sequence (Optional)</label>
+        <select class="br-select" id="imp-seq-id" name="sequence_id">
           <option value="">None</option>
           {% for seq in sequences if seq.is_active %}<option value="{{ seq.id }}">{{ seq.name }}</option>{% endfor %}
         </select>
@@ -545,17 +552,17 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
   <div class="sz-modal">
     <h3 id="lead-modal-title" style="margin-top:0;">Create Lead</h3>
     <form id="lead-form" class="sz-form-grid">
-      <div class="sz-field"><label>Lead Name *</label><input class="br-input" name="lead_name" required></div>
-      <div class="sz-field"><label>Brand / Channel Name</label><input class="br-input" name="brand_name"></div>
-      <div class="sz-field"><label>Contact Email</label><input class="br-input" name="contact_email" type="email"></div>
-      <div class="sz-field"><label>Channel URL</label><input class="br-input" name="creator_channel_url" placeholder="https://youtube.com/@..." aria-label="Channel URL"></div>
-      <div class="sz-field"><label>Source</label><input class="br-input" name="source" value="Outbound"></div>
-      <div class="sz-field"><label>Estimated Budget</label><input class="br-input" name="estimated_budget" type="number" min="0" step="0.01" value="2500"></div>
-      <div class="sz-field"><label>Currency</label><select class="br-select" name="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
-      <div class="sz-field"><label>Owner</label><select class="br-select" name="owner_id">{% for u in bd_users %}<option value="{{ u.id }}" {% if current_user and u.id == current_user.id %}selected{% endif %}>{{ u.full_name }}</option>{% endfor %}</select></div>
-      <div class="sz-field"><label>Next Action</label><input class="br-input" name="next_action" placeholder="Schedule discovery call"></div>
-      <div class="sz-field"><label>Next Action Due</label><input class="br-input" name="next_action_due" type="date"></div>
-      <div class="sz-field" style="grid-column:1/-1;"><label>Service Interest</label><input class="br-input" name="service_interest" placeholder="4x Long-Form YouTube Edits/mo" aria-label="Service Interest"></div>
+      <div class="sz-field"><label for="cl-lead-name">Lead Name *</label><input class="br-input" id="cl-lead-name" name="lead_name" required></div>
+      <div class="sz-field"><label for="cl-brand-name">Brand / Channel Name</label><input class="br-input" id="cl-brand-name" name="brand_name"></div>
+      <div class="sz-field"><label for="cl-contact-email">Contact Email</label><input class="br-input" id="cl-contact-email" name="contact_email" type="email"></div>
+      <div class="sz-field"><label for="cl-channel-url">Channel URL</label><input class="br-input" id="cl-channel-url" name="creator_channel_url" placeholder="https://youtube.com/@..." aria-label="Channel URL"></div>
+      <div class="sz-field"><label for="cl-source">Source</label><input class="br-input" id="cl-source" name="source" value="Outbound"></div>
+      <div class="sz-field"><label for="cl-budget">Estimated Budget</label><input class="br-input" id="cl-budget" name="estimated_budget" type="number" min="0" step="0.01" value="2500"></div>
+      <div class="sz-field"><label for="cl-currency">Currency</label><select class="br-select" id="cl-currency" name="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
+      <div class="sz-field"><label for="cl-owner">Owner</label><select class="br-select" id="cl-owner" name="owner_id">{% for u in bd_users %}<option value="{{ u.id }}" {% if current_user and u.id == current_user.id %}selected{% endif %}>{{ u.full_name }}</option>{% endfor %}</select></div>
+      <div class="sz-field"><label for="cl-next-action">Next Action</label><input class="br-input" id="cl-next-action" name="next_action" placeholder="Schedule discovery call"></div>
+      <div class="sz-field"><label for="cl-next-due">Next Action Due</label><input class="br-input" id="cl-next-due" name="next_action_due" type="date"></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="cl-service">Service Interest</label><input class="br-input" id="cl-service" name="service_interest" placeholder="4x Long-Form YouTube Edits/mo" aria-label="Service Interest"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
         <button type="button" class="br-btn" data-click="closeModal('lead-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Save Lead</button>
@@ -570,21 +577,21 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
     <h3 id="proposal-modal-title" style="margin-top:0;">Build Proposal</h3>
     <form id="proposal-form" class="sz-form-grid">
       <input type="hidden" name="lead_id" id="prop-lead-id">
-      <div class="sz-field" style="grid-column:1/-1;"><label>Proposal Title</label><input class="br-input" name="title" id="prop-title" required></div>
-      <div class="sz-field"><label>Package Preset</label>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="prop-title">Proposal Title</label><input class="br-input" name="title" id="prop-title" required></div>
+      <div class="sz-field"><label for="prop-package">Package Preset</label>
         <select class="br-select" name="package_id" id="prop-package" data-change="applyProposalPackagePreset(this)">
           <option value="">Custom</option>
           {% for pk in packages %}<option value="{{ pk.id }}" data-price="{{ pk.default_price }}" data-currency="{{ pk.currency }}" data-name="{{ pk.name }}">{{ pk.name }} ({{ pk.currency }} {{ pk.default_price }})</option>{% endfor %}
         </select>
       </div>
-      <div class="sz-field"><label>Total Amount</label><input class="br-input" name="total_amount" id="prop-total" type="number" min="0" step="0.01"></div>
-      <div class="sz-field"><label>Currency</label><select class="br-select" name="currency" id="prop-currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
-      <div class="sz-field"><label>Billing Type</label><select class="br-select" name="billing_type"><option value="retainer">Retainer</option><option value="package">Package</option></select></div>
-      <div class="sz-field"><label>Monthly Deliverables</label><input class="br-input" name="monthly_deliverables" type="number" min="1" value="4"></div>
-      <div class="sz-field"><label>Included Revisions</label><input class="br-input" name="included_revisions" type="number" min="0" value="2"></div>
-      <div class="sz-field"><label>Extra Revision Fee</label><input class="br-input" name="extra_revision_fee" type="number" min="0" step="0.01" value="150"></div>
-      <div class="sz-field"><label>SLA Turnaround (Hours)</label><input class="br-input" name="sla_turnaround_hours" type="number" min="1" value="48"></div>
-      <div class="sz-field"><label>Deposit %</label><input class="br-input" name="deposit_percent" type="number" min="1" max="100" value="50"></div>
+      <div class="sz-field"><label for="prop-total">Total Amount</label><input class="br-input" name="total_amount" id="prop-total" type="number" min="0" step="0.01"></div>
+      <div class="sz-field"><label for="prop-currency">Currency</label><select class="br-select" name="currency" id="prop-currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
+      <div class="sz-field"><label for="prop-billing">Billing Type</label><select class="br-select" id="prop-billing" name="billing_type"><option value="retainer">Retainer</option><option value="package">Package</option></select></div>
+      <div class="sz-field"><label for="prop-deliverables">Monthly Deliverables</label><input class="br-input" id="prop-deliverables" name="monthly_deliverables" type="number" min="1" value="4"></div>
+      <div class="sz-field"><label for="prop-revisions">Included Revisions</label><input class="br-input" id="prop-revisions" name="included_revisions" type="number" min="0" value="2"></div>
+      <div class="sz-field"><label for="prop-extra-rev">Extra Revision Fee</label><input class="br-input" id="prop-extra-rev" name="extra_revision_fee" type="number" min="0" step="0.01" value="150"></div>
+      <div class="sz-field"><label for="prop-sla">SLA Turnaround (Hours)</label><input class="br-input" id="prop-sla" name="sla_turnaround_hours" type="number" min="1" value="48"></div>
+      <div class="sz-field"><label for="prop-deposit">Deposit %</label><input class="br-input" id="prop-deposit" name="deposit_percent" type="number" min="1" max="100" value="50"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
         <button type="button" class="br-btn" data-click="closeModal('proposal-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Create Proposal</button>

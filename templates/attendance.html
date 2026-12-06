@@ -19,8 +19,8 @@
 
 <div class="sz-panel active" id="tab-register">
   <form method="get" action="/attendance" style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:10px;">
-    <div class="sz-field"><label>From</label><input class="br-input" type="date" name="from" value="{{ range_from }}"></div>
-    <div class="sz-field"><label>To</label><input class="br-input" type="date" name="to" value="{{ range_to }}"></div>
+    <div class="sz-field"><label for="att-from">From</label><input class="br-input" id="att-from" type="date" name="from" value="{{ range_from }}"></div>
+    <div class="sz-field"><label for="att-to">To</label><input class="br-input" id="att-to" type="date" name="to" value="{{ range_to }}"></div>
     <button class="br-btn" type="submit">Filter</button>
     <span style="font-size:12px;color:var(--text-secondary);">{{ total_days }} day record(s) in range</span>
   </form>
@@ -95,14 +95,14 @@
       <h3 style="margin-top:0;" id="k40-modal-title">Register ZKTeco K40 Terminal</h3>
       <form id="k40-device-form" class="sz-form-grid">
         <input type="hidden" name="id" id="k40-id">
-        <div class="sz-field" style="grid-column:1/-1;"><label>Device Name *</label><input class="br-input" name="name" id="k40-name" required placeholder="K40 Studio Entrance"></div>
-        <div class="sz-field"><label>IP Address *</label><input class="br-input" name="ip_address" id="k40-ip" required placeholder="192.168.0.70"></div>
-        <div class="sz-field"><label>Port *</label><input class="br-input" name="port" id="k40-port" type="number" value="4370" required></div>
-        <div class="sz-field"><label>Comm Key</label><input class="br-input" name="comm_key" id="k40-key" type="number" min="0" max="999999" placeholder="Leave blank to keep existing"></div>
-        <div class="sz-field"><label>Transport</label><select class="br-select" name="transport" id="k40-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
-        <div class="sz-field"><label>Timezone</label><input class="br-input" name="timezone" id="k40-tz" value="Asia/Dhaka"></div>
-        <div class="sz-field"><label>ZKTeco-Pulse URL (Optional)</label><input class="br-input" name="pulse_bridge_url" id="k40-pulse" placeholder="http://127.0.0.1:8080"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Device Token (leave blank on edit to keep existing)</label><input class="br-input" name="device_token" id="k40-tok" placeholder="Auto-generated if empty"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="k40-name">Device Name *</label><input class="br-input" name="name" id="k40-name" required placeholder="K40 Studio Entrance"></div>
+        <div class="sz-field"><label for="k40-ip">IP Address *</label><input class="br-input" name="ip_address" id="k40-ip" required placeholder="192.168.0.70"></div>
+        <div class="sz-field"><label for="k40-port">Port *</label><input class="br-input" name="port" id="k40-port" type="number" value="4370" required></div>
+        <div class="sz-field"><label for="k40-key">Comm Key</label><input class="br-input" name="comm_key" id="k40-key" type="number" min="0" max="999999" placeholder="Leave blank to keep existing"></div>
+        <div class="sz-field"><label for="k40-transport">Transport</label><select class="br-select" name="transport" id="k40-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
+        <div class="sz-field"><label for="k40-tz">Timezone</label><input class="br-input" name="timezone" id="k40-tz" value="Asia/Dhaka"></div>
+        <div class="sz-field"><label for="k40-pulse">ZKTeco-Pulse URL (Optional)</label><input class="br-input" name="pulse_bridge_url" id="k40-pulse" placeholder="http://127.0.0.1:8080"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="k40-tok">Device Token (leave blank on edit to keep existing)</label><input class="br-input" name="device_token" id="k40-tok" placeholder="Auto-generated if empty"></div>
         <label style="grid-column:1/-1;font-size:12.5px;display:flex;gap:6px;align-items:center;"><input type="checkbox" name="rotate_token" id="k40-rotate" value="1"> Generate a new token on save (edit only; the old token stops working)</label>
         <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
           <button type="button" class="br-btn" data-modal-close="k40-device-modal">Cancel</button>
@@ -115,6 +115,7 @@
     <div class="sz-modal">
       <h3 style="margin-top:0;">Device token (shown once)</h3>
       <p style="font-size:12.5px;color:var(--text-secondary);">Copy this token into the sync agent now. Only a hash is stored, so it cannot be shown again.</p>
+      <label class="sz-sr-only" for="k40-token-value">One-time device token</label>
       <input class="br-input" id="k40-token-value" readonly style="font-family:monospace;width:100%;">
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
         <button type="button" class="br-btn" id="k40-token-copy">Copy</button>
@@ -128,6 +129,7 @@
     {% for u in unmapped %}
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
       <span>{{ u.device_name }} · Device User ID: <strong>{{ u.device_user_id }}</strong> ({{ u.punch_count }} punches)</span>
+      <label class="sz-sr-only" for="map-emp-{{ u.device_id }}-{{ u.device_user_id }}">Select employee for device user {{ u.device_user_id }}</label>
       <select class="br-select" id="map-emp-{{ u.device_id }}-{{ u.device_user_id }}" style="max-width:240px;">
         {% for e in employees %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}
       </select>
@@ -145,15 +147,20 @@
       <span class="sz-eyebrow" style="margin-bottom:8px;"><span class="sz-eyebrow-dot"></span>Submit Remote / Correction</span>
       <p style="font-size:12px;color:var(--text-secondary);margin:6px 0 10px;">Submits a Dual-Control manager-approved attendance request.</p>
       <form id="corr-form" style="display:flex;flex-direction:column;gap:8px;">
-        <select class="br-select" name="correction_type">
+        <label class="sz-sr-only" for="corr-type">Correction Type</label>
+        <select class="br-select" id="corr-type" name="correction_type">
           <option value="remote_checkin">Remote Work Check-In</option>
           <option value="missing_punch">Missing K40 Punch</option>
           <option value="time_fix">Time Correction</option>
         </select>
-        <input class="br-input" type="date" name="work_date" aria-label="Work date (Dhaka)">
-        <input class="br-input" type="datetime-local" name="requested_in_utc" aria-label="Requested in time (Dhaka)">
-        <input class="br-input" type="datetime-local" name="requested_out_utc" aria-label="Requested out time (Dhaka)">
-        <input class="br-input" name="reason" required placeholder="Reason / work summary" aria-label="Reason / work summary">
+        <label class="sz-sr-only" for="corr-work-date">Work date (Dhaka)</label>
+        <input class="br-input" id="corr-work-date" type="date" name="work_date" aria-label="Work date (Dhaka)">
+        <label class="sz-sr-only" for="corr-in-utc">Requested in time (Dhaka)</label>
+        <input class="br-input" id="corr-in-utc" type="datetime-local" name="requested_in_utc" aria-label="Requested in time (Dhaka)">
+        <label class="sz-sr-only" for="corr-out-utc">Requested out time (Dhaka)</label>
+        <input class="br-input" id="corr-out-utc" type="datetime-local" name="requested_out_utc" aria-label="Requested out time (Dhaka)">
+        <label class="sz-sr-only" for="corr-reason">Reason / work summary</label>
+        <input class="br-input" id="corr-reason" name="reason" required placeholder="Reason / work summary" aria-label="Reason / work summary">
         <button class="br-btn br-btn-primary" type="submit">Submit Request</button>
       </form>
     </div>

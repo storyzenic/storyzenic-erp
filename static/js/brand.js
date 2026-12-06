@@ -196,7 +196,7 @@
         '<span class="sz-clock-pill" id="sz-dhaka-clock" title="Studio Time (Asia/Dhaka)">--:-- BST</span>' +
         '<button type="button" class="sz-cmd-pill" id="sz-cmd-open" title="Search or jump (Ctrl+K)">' + svg('search', 14) + '<span>Search or jump…</span><kbd>Ctrl K</kbd></button>' +
         '<div class="br-menu" id="sz-create-wrap">' +
-          '<button class="br-pill" type="button" id="sz-create-btn" aria-label="Quick create">' + svg('plus', 14) + '<span>New</span>' + svg('chevDown', 12) + '</button>' +
+          '<button class="br-pill" type="button" id="sz-create-btn" aria-label="New quick create" title="Quick create">' + svg('plus', 14) + '<span>New</span>' + svg('chevDown', 12) + '</button>' +
           '<div class="br-menu-pop" id="sz-create-pop" style="width:230px;"><div class="sz-drop-hdr">Quick Create</div><div id="sz-create-list"></div></div>' +
         '</div>' +
         '<div class="br-menu" id="br-notif-wrap">' +
@@ -307,6 +307,7 @@
     backdrop.className = 'sz-modal-backdrop';
     backdrop.innerHTML =
       '<div class="sz-modal" style="width:min(480px,100%);padding:16px;">' +
+        '<label class="sz-sr-only" for="sz-cmd-input">Search or jump to module</label>' +
         '<input class="br-input" id="sz-cmd-input" aria-label="Command palette filter" placeholder="Jump to any module or action… (Esc to close)" autocomplete="off">' +
         '<div id="sz-cmd-results" style="margin-top:10px;max-height:52vh;overflow:auto;"></div>' +
       '</div>';
