@@ -200,7 +200,7 @@
           '<div class="br-menu-pop" id="sz-create-pop" style="width:230px;"><div class="sz-drop-hdr">Quick Create</div><div id="sz-create-list"></div></div>' +
         '</div>' +
         '<div class="br-menu" id="br-notif-wrap">' +
-          '<button class="br-iconbtn" type="button" id="br-notif-btn" aria-label="Notifications" title="Notifications">' + svg('bell') + '<span class="br-notif-dot" id="br-notif-dot">0</span></button>' +
+          '<button class="br-iconbtn" type="button" id="br-notif-btn" aria-label="Notifications" title="Notifications">' + svg('bell') + '<span class="br-notif-dot" id="br-notif-dot" aria-hidden="true">0</span></button>' +
           '<div class="br-menu-pop" id="br-notif-pop" style="width:320px;max-height:70vh;overflow-y:auto;"><div style="font-size:12px;color:var(--text-muted);padding:6px;">Loading alerts…</div></div>' +
         '</div>' +
         '<div class="br-menu" id="sz-user-wrap">' +
