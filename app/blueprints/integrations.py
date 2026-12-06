@@ -4,7 +4,9 @@ from __future__ import annotations
 from datetime import timedelta
 import base64
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -14,29 +16,50 @@ from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_te
 from psycopg.types.json import Jsonb
 
 from app.adapters import (
+    oauth_scope_param,
     EmailDNSVerifier,
     FramerWebhookAdapter,
     GoogleDriveAdapter,
-    HubSpotAdapter,
     NotificationAdapter,
     PROVIDER_CATALOG,
     PROVIDER_META,
     WebsiteBridgeAdapter,
     exchange_oauth_code,
-    get_connection_public,
     get_connection_raw,
+    hmac_hex_equal,
     record_integration_event,
     run_connection_health_check,
+    sanitize_connection_payload,
     upsert_connection,
+    webhook_secret_for,
 )
 from app.audit import log_audit
+from app.auth import verify_reauth_password
+from app.crypto_vault import CredentialDecryptionError, decrypt_credentials_strict
 from app.db import db_cursor, query_all, query_one
-from app.mcp_server import MCP_TOOLS, generate_mcp_token
+from app.mcp_server import MCP_READ_ONLY_TOOLS, MCP_TOOLS, generate_mcp_token
 from app.plugin_registry import ALLOWLISTED_HANDLERS, execute_plugin
+from app.rate_limit import hit as rate_hit
 from app.rbac import ROLE_OWNER, require_module
-from app.utils import utc_now
+from app.safe_input import (
+    as_dict,
+    bounded_int,
+    clean_text,
+    ip_limits_disabled,
+    json_body,
+    register_input_error_handlers,
+)
+from app.site_urls import is_production, public_site_host, public_site_url
+from app.utils import today_dhaka, utc_now
+
+logger = logging.getLogger("storyzenic.integrations")
 
 integrations_bp = Blueprint("integrations", __name__)
+register_input_error_handlers(integrations_bp)
+
+PRIVILEGED_MCP_ROLES = ("owner", "accounts")
+MCP_DEFAULT_EXPIRY_DAYS = 90
+MCP_MAX_EXPIRY_DAYS = 365
 
 
 @integrations_bp.route("/integrations")
@@ -70,7 +93,8 @@ def integrations_home():
     events = query_all("SELECT * FROM integration_events ORDER BY id DESC LIMIT 60")
     telegram_links = query_all(
         """
-        SELECT tl.*, u.full_name, u.email, d.code AS role_code
+        SELECT tl.id, tl.user_id, tl.telegram_user_id, tl.telegram_username, tl.is_active, tl.verified_at, tl.created_at,
+               u.full_name, u.email, d.code AS role_code
         FROM telegram_user_links tl
         JOIN users u ON u.id = tl.user_id
         JOIN designations d ON d.id = u.designation_id
@@ -90,7 +114,7 @@ def integrations_home():
     mcp_tokens = query_all(
         """
         SELECT t.id, t.label, t.user_id, t.token_prefix, t.allowed_tools, t.is_active, t.last_used_at, t.created_at,
-               u.full_name AS user_name, d.code AS role_code
+               t.expires_at, t.allowed_cidrs, u.full_name AS user_name, d.code AS role_code
         FROM mcp_tokens t
         JOIN users u ON u.id = t.user_id
         JOIN designations d ON d.id = u.designation_id
@@ -108,6 +132,9 @@ def integrations_home():
         handlers=ALLOWLISTED_HANDLERS,
         mcp_tokens=mcp_tokens,
         mcp_tools=MCP_TOOLS,
+        mcp_read_only_tools=sorted(MCP_READ_ONLY_TOOLS),
+        mcp_tool_count=len(MCP_TOOLS),
+        default_dns_domain=public_site_host(),
     )
 
 
@@ -143,16 +170,18 @@ def oauth_start(provider: str):
 
     if client_id and request.args.get("mode") == "live" and meta.get("auth_url"):
         cb_url = url_for("integrations.oauth_callback", provider=provider, _external=True)
-        qs = urlencode({
+        params = {
             "response_type": "code",
             "client_id": client_id,
             "redirect_uri": cb_url,
-            "scope": meta.get("scopes", ""),
+            "scope": oauth_scope_param(meta),
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-        })
-        return redirect(f"{meta['auth_url']}?{qs}")
+        }
+        if "accounts.google.com" in meta["auth_url"]:
+            params.update({"access_type": "offline", "prompt": "consent", "include_granted_scopes": "true"})
+        return redirect(f"{meta['auth_url']}?{urlencode(params)}")
 
     if not _allow_mock_oauth():
         return jsonify({"error": f"Configure {meta['display_name']} client_id or enable ALLOW_MOCK_OAUTH=true for local gateway test."}), 400
@@ -175,14 +204,12 @@ def oauth_gateway_simulator(provider: str):
         code = "szcode_" + secrets.token_urlsafe(16)
         account_label = (request.form.get("account_label") or f"{g.current_user['email']} ({meta['display_name']})").strip()
         return redirect(url_for("integrations.oauth_callback", provider=provider, code=code, state=state, account_label=account_label))
-    return render_template("oauth_consent.html", provider_meta=meta, state=state, scopes=(meta.get("scopes") or "read,write").split(","))
+    return render_template("oauth_consent.html", provider_meta=meta, state=state, scopes=[x for x in re.split(r"[,\s]+", meta.get("scopes") or "read,write") if x])
 
 
 @integrations_bp.route("/integrations/oauth/<provider>/callback", methods=["GET"])
 @require_module("integrations", "edit")
 def oauth_callback(provider: str):
-    from app.crypto_vault import decrypt_credentials
-
     meta = PROVIDER_META.get(provider)
     state = (request.args.get("state") or "").strip()
     code = (request.args.get("code") or "").strip()
@@ -200,8 +227,11 @@ def oauth_callback(provider: str):
 
     existing = get_connection_raw(provider)
     cfg = (existing.get("config_json") or {}) if existing else {}
-    sec = decrypt_credentials(existing["credentials_encrypted"]) if existing else {}
-    account_label = (request.args.get("account_label") or g.current_user["email"]).strip()
+    try:
+        sec = decrypt_credentials_strict(existing["credentials_encrypted"]) if existing else {}
+    except CredentialDecryptionError:
+        return jsonify({"error": "Stored credentials cannot be decrypted; restore INTEGRATION_ENCRYPTION_KEY before reconnecting."}), 409
+    account_label = clean_text(request.args.get("account_label") or g.current_user["email"], 200, keep_newlines=False)
     scope_val = meta.get("scopes", "")
 
     if code.startswith("szcode_") and _allow_mock_oauth():
@@ -234,10 +264,13 @@ def oauth_callback(provider: str):
         if not access_token:
             return jsonify({"error": "OAuth2 provider response missing access_token"}), 502
         refresh_token = (tok.get("refresh_token") or "").strip()
-        expires_in = int(tok.get("expires_in") or 3600)
+        try:
+            expires_in = int(tok["expires_in"]) if tok.get("expires_in") not in (None, "") else None
+        except (TypeError, ValueError):
+            expires_in = None
         scope_val = str(tok.get("scope") or scope_val)
         is_sandbox = False
-        expires_at = utc_now() + timedelta(seconds=max(60, expires_in))
+        expires_at = utc_now() + timedelta(seconds=max(60, expires_in)) if expires_in is not None else None
         health_msg = f"OAuth2 connected as {account_label}"
 
     new_sec = {"access_token": access_token}
@@ -255,6 +288,7 @@ def oauth_callback(provider: str):
         token_expires_at=expires_at,
         oauth_scope=scope_val,
         connected_account_label=account_label,
+        clear_token_expiry=expires_at is None,
     )
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -271,13 +305,31 @@ def oauth_callback(provider: str):
 def api_save_connection(provider: str):
     if provider not in PROVIDER_META:
         return jsonify({"error": "Unknown provider"}), 404
-    data = request.get_json(silent=True) or {}
+    data = json_body()
+    raw_cfg, raw_sec = data.get("config_json"), data.get("secrets")
+    config_json, new_secrets = sanitize_connection_payload(provider, raw_cfg, raw_sec, strict=True)
+    ignored_config = sorted(set(map(str, as_dict(raw_cfg))) - set(config_json))
+    ignored_secrets = sorted(set(map(str, as_dict(raw_sec))) - set(new_secrets))
+    want_sandbox = bool(data.get("sandbox_mode", True))
+    existing = get_connection_raw(provider)
+    going_live = (not want_sandbox) and (existing is None or bool(existing["sandbox_mode"]))
+    want_enabled = bool(data.get("is_enabled", False))
+    existing_live = existing is not None and not bool(existing["sandbox_mode"])
+    kill_switch = (not want_enabled) and not new_secrets and config_json == ((existing.get("config_json") or {}) if existing else {})
+    if going_live or (existing_live and not want_sandbox and not kill_switch):
+        if g.current_user["designation_code"] != ROLE_OWNER:
+            return jsonify({"error": "Only the owner can switch to or modify a live (non-sandbox) integration"}), 403
+        reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
+        if reauth == "limited":
+            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+        if reauth != "ok":
+            return jsonify({"error": "confirm_password is required to enable or modify live mode"}), 403
     saved = upsert_connection(
         provider=provider,
-        is_enabled=bool(data.get("is_enabled", False)),
-        sandbox_mode=bool(data.get("sandbox_mode", True)),
-        config_json=data.get("config_json") or {},
-        new_secrets=data.get("secrets") or {},
+        is_enabled=want_enabled,
+        sandbox_mode=want_sandbox,
+        config_json=config_json,
+        new_secrets=new_secrets,
         user_id=g.current_user["id"],
     )
     # Never log secret values in audit_log
@@ -285,86 +337,183 @@ def api_save_connection(provider: str):
         "integration_updated",
         "integration",
         provider,
-        new_data={"is_enabled": saved["is_enabled"], "sandbox_mode": saved["sandbox_mode"], "secret_hint": saved["secret_hint"]},
+        new_data={
+            "is_enabled": saved["is_enabled"],
+            "sandbox_mode": saved["sandbox_mode"],
+            "secret_hint": saved["secret_hint"],
+            "config_keys": sorted(config_json.keys()),
+            "secret_keys_changed": sorted(k for k, v in new_secrets.items() if v),
+            "went_live": going_live,
+        },
     )
-    return jsonify({"ok": True, "connection": saved})
+    return jsonify({"ok": True, "connection": saved, "ignored_config_keys": ignored_config, "ignored_secret_keys": ignored_secrets})
+
+
+def _test_preview(provider: str, cfg: dict) -> dict:
+    """What a live test would do, without performing any side effect."""
+    actor_email = g.current_user["email"]
+    previews = {
+        "slack": {"action": "post message", "channel": cfg.get("default_channel") or "#studio-ops"},
+        "discord": {"action": "post message", "channel": cfg.get("production_channel") or "production"},
+        "telegram": {"action": "send message", "chat_id": cfg.get("default_chat_id") or "ops"},
+        "gmail": {"action": "send test e-mail", "to": actor_email},
+        "custom_email": {"action": "send test e-mail", "to": actor_email},
+        "google_drive": {"action": "create sample folder", "name": "Sample Client - Pilot Edit"},
+        "hubspot": {"action": "dry-run lead sync (no external call)"},
+        "vercel": {"action": "trigger production deploy hook"},
+        "indexnow": {"action": "ping search engines", "site": public_site_url()},
+    }
+    return {"dry_run": True, "would": previews.get(provider, {"action": "none (no provider-specific action)"})}
 
 
 @integrations_bp.route("/integrations/api/connections/<provider>/test", methods=["POST"])
 @require_module("integrations", "edit")
 def api_test_connection(provider: str):
+    """Dry-run by default: reports a would-do preview. A live test is owner-only, password-confirmed and
+    can only target the configured default destination or the actor's own mailbox."""
     if provider not in PROVIDER_META:
         return jsonify({"error": "Unknown provider"}), 404
-    data = request.get_json(silent=True) or {}
-    health = run_connection_health_check(provider, dry_run=bool(data.get("dry_run", True)))
+    data = json_body()
+    dry_run = data.get("dry_run", True) is not False
+    conn = get_connection_raw(provider)
+    cfg = as_dict((conn or {}).get("config_json"))
+    if dry_run:
+        health = run_connection_health_check(provider, dry_run=True)
+        return jsonify({"ok": True, "health": health, "adapter_result": _test_preview(provider, cfg)})
 
-    # Provider-specific dry-run demonstration
+    if g.current_user["designation_code"] != ROLE_OWNER:
+        return jsonify({"error": "Only the owner can run a live integration test"}), 403
+    reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
+    if reauth == "limited":
+        return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+    if reauth != "ok":
+        return jsonify({"error": "confirm_password is required for a live test"}), 403
+    if not conn or not conn["is_enabled"] or conn["sandbox_mode"]:
+        return jsonify({"error": "Live tests require an enabled, non-sandbox connection"}), 409
+    health = run_connection_health_check(provider, dry_run=False)
     extra: dict = {}
     if provider == "slack":
-        extra = NotificationAdapter.send_slack(data.get("channel", "#studio-ops"), "StoryZenic Integration Test (Dry-Run)")
+        extra = NotificationAdapter.send_slack(cfg.get("default_channel") or "#studio-ops", "StoryZenic Integration Test")
     elif provider == "discord":
-        extra = NotificationAdapter.send_discord(data.get("channel", "production"), "StoryZenic Discord SLA Alert Test")
+        extra = NotificationAdapter.send_discord(cfg.get("production_channel") or "production", "StoryZenic Discord Test")
     elif provider == "telegram":
-        extra = NotificationAdapter.send_telegram(data.get("chat_id", "ops"), "StoryZenic Telegram Bot Test")
+        extra = NotificationAdapter.send_telegram(str(cfg.get("default_chat_id") or "ops"), "StoryZenic Telegram Bot Test")
     elif provider in ("gmail", "custom_email"):
-        extra = NotificationAdapter.send_email(data.get("to_email", "ops@storyzenic.com"), "StoryZenic Email Adapter Test", "Test message queued.")
+        extra = NotificationAdapter.send_email(g.current_user["email"], "StoryZenic Email Adapter Test", "Test message queued.")
     elif provider == "google_drive":
         extra = GoogleDriveAdapter.ensure_client_folder("Sample Client", "Pilot Edit")
-    elif provider == "hubspot":
-        extra = HubSpotAdapter.sync_leads(dry_run=True)
     elif provider == "vercel":
-        extra = WebsiteBridgeAdapter.trigger_vercel_deploy("Integration Hub Test")
-    elif provider == "indexnow":
-        extra = WebsiteBridgeAdapter.ping_indexnow(["https://storyzenic.com/"])
-
+        extra = WebsiteBridgeAdapter.trigger_vercel_deploy("Integration Hub live test")
+    else:
+        return jsonify({"error": f"Live test is not supported for {provider}"}), 400
+    log_audit("integration_live_test", "integration", provider, new_data={"result_status": extra.get("status"), "sandbox": False})
     return jsonify({"ok": True, "health": health, "adapter_result": extra})
 
 
 @integrations_bp.route("/integrations/api/email/dns-check", methods=["POST"])
-@require_module("integrations", "view")
+@require_module("integrations", "edit")
 def api_email_dns_check():
-    data = request.get_json(silent=True) or {}
-    domain = (data.get("domain") or "storyzenic.com").strip()
-    selector = (data.get("dkim_selector") or "default").strip()
+    data = json_body()
+    if not ip_limits_disabled() and not rate_hit(f"dnscheck:{g.current_user['id']}", 10, 60):
+        return jsonify({"error": "Too many DNS checks; try again shortly."}), 429
+    domain = clean_text(data.get("domain") or public_site_host(), 253, keep_newlines=False)
+    selector = clean_text(data.get("dkim_selector") or "default", 63, keep_newlines=False)
     res = EmailDNSVerifier.check_domain(domain, selector)
-    record_integration_event("custom_email", "dns_check", {"domain": domain, "spf": res["spf"], "dkim": res["dkim"], "dmarc": res["dmarc"]}, status="sent")
     return jsonify({"ok": True, "dns": res})
 
 
 @integrations_bp.route("/integrations/api/framer/replay", methods=["POST"])
 @require_module("integrations", "edit")
 def api_framer_replay():
-    data = request.get_json(silent=True) or {}
-    payload = data.get("payload") or {"name": "Framer Replay Lead", "email": "replay@creator.example", "budget": 2400}
+    data = json_body()
+    payload = data.get("payload") if isinstance(data.get("payload"), dict) else {"name": "Framer Replay Lead", "email": "replay@creator.example", "budget": 2400}
     raw = json.dumps(payload).encode("utf-8")
-    sig_valid = FramerWebhookAdapter.verify_signature(raw, data.get("signature"))
-    record_integration_event("framer", "payload_replay", {"signature_checked": True, "valid": sig_valid, "lead_email": payload.get("email", "")}, status="sent")
+    sig_valid = FramerWebhookAdapter.verify_signature(raw, data.get("signature") if isinstance(data.get("signature"), str) else None)
+    record_integration_event("framer", "payload_replay", {"signature_checked": True, "valid": sig_valid, "lead_email": str(payload.get("email", ""))[:200]}, status="sent")
     return jsonify({"ok": True, "signature_valid": sig_valid, "replayed_payload": payload})
+
+
+TELEGRAM_VERIFY_TTL_MIN = 15
+
+
+def _hash_link_code(code: str) -> str:
+    return hashlib.sha256(f"sz-tg-link:{code}".encode()).hexdigest()
 
 
 @integrations_bp.route("/integrations/api/telegram-links", methods=["POST"])
 @require_module("integrations", "edit")
 def api_link_telegram_user():
-    data = request.get_json(silent=True) or {}
-    uid = data.get("user_id") or g.current_user["id"]
+    """Create a PENDING Telegram link; it becomes active only after a one-time code is redeemed (D-28)."""
+    data = json_body()
+    uid = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
     if g.current_user["designation_code"] != ROLE_OWNER:
         uid = g.current_user["id"]  # non-owners may only bind their own Telegram identity
-    tg_id = (data.get("telegram_user_id") or "").strip()
-    if not uid or not tg_id:
-        return jsonify({"error": "user_id and telegram_user_id required"}), 400
+    tg_id = clean_text(data.get("telegram_user_id"), 32, keep_newlines=False)
+    if not tg_id or not re.fullmatch(r"-?[0-9]{3,20}|[A-Za-z0-9_-]{3,32}", tg_id):
+        return jsonify({"error": "user_id and a valid telegram_user_id are required"}), 400
+    if not query_one("SELECT id FROM users WHERE id = %s AND status = 'active'", (uid,)):
+        return jsonify({"error": "user_id must be an active user"}), 400
+    code = secrets.token_hex(4).upper()
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            INSERT INTO telegram_user_links (user_id, telegram_user_id, telegram_username)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (user_id) DO UPDATE SET telegram_user_id = EXCLUDED.telegram_user_id, telegram_username = EXCLUDED.telegram_username, is_active = TRUE
-            RETURNING *
+            INSERT INTO telegram_user_links (user_id, telegram_user_id, telegram_username, is_active, verified_at, verification_hash, verification_expires_at)
+            VALUES (%s, %s, %s, FALSE, NULL, %s, (NOW() AT TIME ZONE 'UTC') + make_interval(mins => %s))
+            ON CONFLICT (user_id) DO UPDATE SET
+                telegram_user_id = EXCLUDED.telegram_user_id,
+                telegram_username = EXCLUDED.telegram_username,
+                is_active = FALSE, verified_at = NULL,
+                verification_hash = EXCLUDED.verification_hash,
+                verification_expires_at = EXCLUDED.verification_expires_at
+            RETURNING id, user_id, telegram_user_id, telegram_username, is_active, verified_at, created_at
             """,
-            (uid, tg_id, (data.get("telegram_username") or "").strip()),
+            (uid, tg_id, clean_text(data.get("telegram_username"), 64, keep_newlines=False), _hash_link_code(code), TELEGRAM_VERIFY_TTL_MIN),
         )
         link = cur.fetchone()
-    log_audit("telegram_user_linked", "telegram_user_link", link["id"], new_data={"user_id": uid, "telegram_user_id": tg_id})
-    return jsonify({"ok": True, "link": link}), 201
+        log_audit("telegram_user_link_requested", "telegram_user_link", link["id"], new_data={"user_id": uid, "telegram_user_id": tg_id}, cur=cur)
+    delivery = NotificationAdapter.send_telegram(
+        tg_id,
+        f"StoryZenic ERP link code: {code} (expires in {TELEGRAM_VERIFY_TTL_MIN} min). Ignore if you did not request it.",
+        idempotency_key=f"tglink:{link['id']}:{_hash_link_code(code)[:12]}",
+        redact_body=True,
+    )
+    payload = {"ok": True, "link": link, "expires_in_minutes": TELEGRAM_VERIFY_TTL_MIN}
+    status = delivery.get("status")
+    if delivery.get("sent"):
+        payload["code_delivery"] = "telegram_bot"
+    elif status == "sandbox":
+        payload["code_delivery"] = "not_sent_sandbox"
+        payload["verification_code"] = code
+    elif status == "disabled":
+        payload["code_delivery"] = "returned_to_creator"
+        payload["verification_code"] = code
+    else:
+        return jsonify({"error": "Telegram did not accept the link code. It was not returned because the bot is enabled."}), 502
+    return jsonify(payload), 201
+
+
+@integrations_bp.route("/integrations/api/telegram-links/<int:link_id>/verify", methods=["POST"])
+@require_module("integrations", "edit")
+def api_verify_telegram_link(link_id: int):
+    data = json_body()
+    code = clean_text(data.get("code"), 32, keep_newlines=False).upper()
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE telegram_user_links
+            SET is_active = TRUE, verified_at = (NOW() AT TIME ZONE 'UTC'), verification_hash = '', verification_expires_at = NULL
+            WHERE id = %s AND verification_hash <> '' AND verification_hash = %s
+              AND verification_expires_at > (NOW() AT TIME ZONE 'UTC')
+            RETURNING id, user_id, telegram_user_id, is_active, verified_at
+            """,
+            (link_id, _hash_link_code(code)),
+        )
+        link = cur.fetchone()
+        if link:
+            log_audit("telegram_user_link_verified", "telegram_user_link", link_id, new_data={"user_id": link["user_id"]}, cur=cur)
+    if not link:
+        return jsonify({"error": "Invalid or expired verification code"}), 400
+    return jsonify({"ok": True, "link": link})
 
 
 # ---------------------------------------------------------------------------
@@ -379,14 +528,17 @@ def plugins_page():
 @integrations_bp.route("/integrations/api/plugins", methods=["POST"])
 @require_module("integrations", "edit")
 def api_register_plugin():
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
-    handler = (data.get("handler_name") or "").strip()
+    data = json_body()
+    name = clean_text(data.get("name"), 120, keep_newlines=False)
+    handler = clean_text(data.get("handler_name"), 80, keep_newlines=False)
     if handler not in ALLOWLISTED_HANDLERS:
         return jsonify({"error": "Handler rejected: only allowlisted handlers can be registered (no arbitrary code execution)"}), 400
     if not name:
         return jsonify({"error": "Plugin name is required"}), 400
-    pkey = re.sub(r"[^a-z0-9_-]", "-", (data.get("plugin_key") or name).lower()).strip("-")
+    pkey = re.sub(r"[^a-z0-9_-]", "-", clean_text(data.get("plugin_key") or name, 80, keep_newlines=False).lower()).strip("-")
+    plugin_cfg = data.get("config_json")
+    if plugin_cfg is not None and not isinstance(plugin_cfg, dict):
+        return jsonify({"error": "config_json must be an object"}), 400
     perms = ALLOWLISTED_HANDLERS[handler]["required_permissions"]
 
     with db_cursor(commit=True) as cur:
@@ -401,7 +553,7 @@ def api_register_plugin():
                 config_json = EXCLUDED.config_json
             RETURNING *
             """,
-            (pkey, name, handler, (data.get("description") or "").strip(), perms, Jsonb(data.get("config_json") or {}), bool(data.get("is_enabled", True)), g.current_user["id"]),
+            (pkey, name, handler, clean_text(data.get("description"), 500, keep_newlines=False), perms, Jsonb(plugin_cfg or {}), bool(data.get("is_enabled", True)), g.current_user["id"]),
         )
         plugin = cur.fetchone()
     log_audit("plugin_registered", "custom_plugin", plugin["id"], new_data={"plugin_key": pkey, "handler": handler})
@@ -425,7 +577,7 @@ def api_toggle_plugin(plugin_id: int):
 @integrations_bp.route("/integrations/api/plugins/<int:plugin_id>/run", methods=["POST"])
 @require_module("integrations", "edit")
 def api_run_plugin(plugin_id: int):
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     try:
         res = execute_plugin(plugin_id, g.current_user["id"], data)
     except ValueError as exc:
@@ -440,26 +592,67 @@ def api_run_plugin(plugin_id: int):
 @integrations_bp.route("/integrations/api/mcp-tokens", methods=["POST"])
 @require_module("integrations", "edit")
 def api_create_mcp_token():
-    data = request.get_json(silent=True) or {}
-    label = (data.get("label") or "").strip()
-    user_id = data.get("user_id") or g.current_user["id"]
-    if g.current_user["designation_code"] != ROLE_OWNER:
-        user_id = g.current_user["id"]  # non-owners may only mint tokens for themselves
-    allowed = [t for t in (data.get("allowed_tools") or list(MCP_TOOLS.keys())) if t in MCP_TOOLS]
+    data = json_body()
+    label = clean_text(data.get("label"), 120, keep_newlines=False)
     if not label:
         return jsonify({"error": "Token label is required"}), 400
+    user_id = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
+    if g.current_user["designation_code"] != ROLE_OWNER:
+        user_id = g.current_user["id"]  # non-owners may only mint tokens for themselves
+    target = query_one(
+        "SELECT u.id, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active'",
+        (user_id,),
+    )
+    if not target or target["designation_code"] == "client":
+        return jsonify({"error": "user_id must be an active staff user"}), 400
+
+    raw_tools = data.get("allowed_tools")
+    if raw_tools is None:
+        allowed = sorted(MCP_READ_ONLY_TOOLS)
+    else:
+        if not isinstance(raw_tools, list) or not raw_tools or not all(isinstance(t, str) for t in raw_tools):
+            return jsonify({"error": "allowed_tools must be a non-empty list of tool names"}), 400
+        unknown = sorted({t for t in raw_tools if t not in MCP_TOOLS})
+        if unknown:
+            return jsonify({"error": f"Unknown MCP tools: {', '.join(unknown)}"}), 400
+        allowed = sorted(set(raw_tools))
+
+    expires_days = bounded_int(data.get("expires_in_days"), 1, MCP_MAX_EXPIRY_DAYS, default=MCP_DEFAULT_EXPIRY_DAYS)
+    cidrs: list[str] = []
+    raw_cidrs = data.get("allowed_cidrs")
+    if raw_cidrs not in (None, ""):
+        if not isinstance(raw_cidrs, list) or len(raw_cidrs) > 10:
+            return jsonify({"error": "allowed_cidrs must be a list of at most 10 CIDR ranges"}), 400
+        for c in raw_cidrs:
+            try:
+                cidrs.append(str(ipaddress.ip_network(str(c).strip(), strict=False)))
+            except ValueError:
+                return jsonify({"error": f"Invalid CIDR range: {clean_text(c, 64, keep_newlines=False)}"}), 400
+
+    if target["designation_code"] in PRIVILEGED_MCP_ROLES:
+        reauth = verify_reauth_password(g.current_user, data.get("current_password") or "")
+        if reauth == "limited":
+            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+        if reauth != "ok":
+            return jsonify({"error": "current_password is required to mint a token bound to an owner/accounts user"}), 403
+
     raw, prefix, hashed = generate_mcp_token()
+    expires_at = utc_now() + timedelta(days=expires_days)
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            INSERT INTO mcp_tokens (label, user_id, token_prefix, token_hash, allowed_tools, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            RETURNING id, label, user_id, token_prefix, allowed_tools, is_active, created_at
+            INSERT INTO mcp_tokens (label, user_id, token_prefix, token_hash, allowed_tools, allowed_cidrs, expires_at, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, label, user_id, token_prefix, allowed_tools, allowed_cidrs, expires_at, is_active, created_at
             """,
-            (label, user_id, prefix, hashed, allowed, g.current_user["id"]),
+            (label, user_id, prefix, hashed, allowed, cidrs, expires_at, g.current_user["id"]),
         )
         tok = cur.fetchone()
-    log_audit("mcp_token_created", "mcp_token", tok["id"], new_data={"label": label, "prefix": prefix, "user_id": user_id})
+        log_audit(
+            "mcp_token_created", "mcp_token", tok["id"],
+            new_data={"label": label, "prefix": prefix, "user_id": user_id, "tools": allowed, "expires_at": expires_at.isoformat(), "cidrs": cidrs},
+            cur=cur,
+        )
     return jsonify({"ok": True, "token": raw, "record": tok}), 201
 
 
@@ -482,14 +675,14 @@ WEBHOOK_REPLAY_WINDOW_SEC = 300
 
 
 def _verify_hmac(secret: str, raw_body: bytes, sig_header: str) -> bool:
-    """Constant-time HMAC-SHA256 check. Fails closed when secret or signature is missing."""
+    """Constant-time HMAC-SHA256 check on bytes. Fails closed when secret or signature is missing."""
     import hmac as _hmac
 
     if not secret or not sig_header:
         return False
     clean_sig = sig_header.replace("sha256=", "").strip()
     expected = _hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return _hmac.compare_digest(expected, clean_sig)
+    return hmac_hex_equal(expected, clean_sig)
 
 
 def _timestamp_fresh(ts_raw: str) -> bool:
@@ -507,15 +700,10 @@ def _timestamp_fresh(ts_raw: str) -> bool:
 def webhook_review_event():
     """Frame.io / Framer Video Review Webhook: logs timecoded review_comments, optional style memory, & revision rounds."""
     from app.blueprints.production import execute_stage_transition, parse_timecode_sec
-    from app.crypto_vault import decrypt_credentials
 
     raw = request.get_data()
     sig = request.headers.get("X-Frameio-Signature") or request.headers.get("X-Review-Signature") or ""
-    conn = get_connection_raw("frameio")
-    secret = os.environ.get("FRAMEIO_WEBHOOK_SECRET", "").strip()
-    if not secret and conn and conn.get("credentials_encrypted"):
-        sec = decrypt_credentials(conn["credentials_encrypted"])
-        secret = (sec.get("webhook_secret") or sec.get("client_secret") or "").strip()
+    secret = webhook_secret_for("frameio", "FRAMEIO_WEBHOOK_SECRET", ("webhook_secret",))
     if not secret:
         return jsonify({"error": "Review webhook signing secret is not configured"}), 503
     ts_hdr = request.headers.get("X-Review-Timestamp") or request.headers.get("X-Frameio-Timestamp") or ""
@@ -525,90 +713,91 @@ def webhook_review_event():
     if not _verify_hmac(secret, signed, sig):
         return jsonify({"error": "Invalid review webhook signature"}), 401
 
-    data = request.get_json(silent=True) or {}
-    event_id = (data.get("event_id") or data.get("idempotency_key") or "").strip()
+    data = json_body()
+    event_id = clean_text(data.get("event_id") or data.get("idempotency_key"), 200, keep_newlines=False)
     if not event_id:
         return jsonify({"error": "event_id or idempotency_key is required"}), 400
-    event_type = (data.get("event_type") or "comment_created").strip()
-    deliv_id = int(data.get("deliverable_id") or 0)
+    event_type = clean_text(data.get("event_type") or "comment_created", 60, keep_newlines=False)
+    deliv_id = bounded_int(data.get("deliverable_id"), 1, 2**31 - 1, default=0)
     if not deliv_id:
         return jsonify({"error": "deliverable_id is required"}), 400
     deliv = query_one("SELECT id, client_id, stage FROM deliverables WHERE id = %s", (deliv_id,))
     if not deliv:
         return jsonify({"error": "Deliverable not found"}), 404
 
-    if event_id:
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
-                VALUES ('frameio_review', %s, %s, %s)
-                ON CONFLICT (provider, idempotency_key) DO NOTHING
-                RETURNING id
-                """,
-                (event_id, event_type, Jsonb(data)),
-            )
-            if not cur.fetchone():
-                return jsonify({"ok": True, "deduplicated": True})
-
-    body = (data.get("comment") or data.get("body") or "External review note").strip()
-    tc_sec, tc_lbl = parse_timecode_sec(data.get("timecode") or data.get("timestamp") or "00:00")
-    cat = (data.get("category") or "cut").strip().lower()
+    body = clean_text(data.get("comment") or data.get("body") or "External review note", 2000)
+    tc_sec, tc_lbl = parse_timecode_sec(clean_text(data.get("timecode") or data.get("timestamp") or "00:00", 20, keep_newlines=False))
+    cat = clean_text(data.get("category") or "cut", 20, keep_newlines=False).lower()
     if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
         cat = "general"
 
+    transition_res = None
     with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
+            VALUES ('frameio_review', %s, %s, %s)
+            ON CONFLICT (provider, idempotency_key) DO NOTHING
+            RETURNING id
+            """,
+            (event_id, event_type, Jsonb({k: data[k] for k in ("event_id", "event_type", "deliverable_id", "timecode", "category") if k in data})),
+        )
+        if not cur.fetchone():
+            return jsonify({"ok": True, "deduplicated": True})
         cur.execute(
             """
             INSERT INTO review_comments (deliverable_id, timecode_sec, timecode_label, author_type, author_name, body, category, external_id)
             VALUES (%s, %s, %s, 'frameio', %s, %s, %s, %s)
             RETURNING *
             """,
-            (deliv_id, tc_sec, tc_lbl, (data.get("author_name") or "Frame.io Reviewer").strip(), body, cat, event_id),
+            (deliv_id, tc_sec, tc_lbl, clean_text(data.get("author_name") or "Frame.io Reviewer", 120, keep_newlines=False), body, cat, event_id),
         )
         comment = cur.fetchone()
         if data.get("remember_style") and data.get("style_title"):
             cur.execute(
-                "INSERT INTO client_style_memory (client_id, category, rule_title, content, source) VALUES (%s, %s, %s, %s, 'frameio_webhook')",
-                (deliv["client_id"], "editing", str(data.get("style_title"))[:120], body),
+                "INSERT INTO client_style_memory (client_id, category, rule_title, content, source, review_status) VALUES (%s, %s, %s, %s, 'frameio_webhook', 'pending')",
+                (deliv["client_id"], "editing", clean_text(data.get("style_title"), 120, keep_newlines=False), body),
             )
-
-    transition_res = None
-    if event_type == "revision_requested" and deliv["stage"] == "client_review":
-        owner_row = query_one("SELECT u.id FROM users u JOIN designations d ON d.id = u.designation_id WHERE d.code IN ('pm', 'owner') ORDER BY u.id LIMIT 1")
-        if owner_row:
-            transition_res, _ = execute_stage_transition(deliv_id, "revisions", owner_row["id"], note=f"Frame.io revision [{tc_lbl}]: {body}")
-
-    record_integration_event("frameio", f"webhook.{event_type}", {"deliverable_id": deliv_id, "timecode": tc_lbl}, status="sent")
+        if event_type == "revision_requested" and deliv["stage"] == "client_review":
+            transition_res, _ = execute_stage_transition(
+                deliv_id, "revisions", None, note=f"Frame.io revision [{tc_lbl}]: {body}", integration_actor="frameio"
+            )
+        record_integration_event("frameio", f"webhook.{event_type}", {"deliverable_id": deliv_id, "timecode": tc_lbl}, status="sent")
     return jsonify({"ok": True, "comment": comment, "transition": transition_res}), 201
+
+
+SLACK_BUTTON_VALUE_KEYS = ("deliverable_id", "to_stage", "note")
+
+
+def _slack_signature_valid(secret: str, ts: str, raw: bytes, sig: str) -> bool:
+    import hmac as _hmac
+
+    basestring = b"v0:" + ts.strip().encode("utf-8") + b":" + raw
+    expected = "v0=" + _hmac.new(secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
+    return bool(sig) and hmac_hex_equal(expected, sig)
 
 
 @integrations_bp.route("/api/v1/webhooks/slack/actions", methods=["POST"])
 def webhook_slack_interactive():
     """Slack Interactive Slash / Action Endpoint (stage advance, SLA query, remote clock-in)."""
-    import hmac as _hmac
-    from app.blueprints.production import execute_stage_transition
-    from app.crypto_vault import decrypt_credentials
+    from urllib.parse import parse_qs
+
+    from app.blueprints.production import can_access_deliverable, execute_stage_transition
+    from app.rbac import has_permission
 
     raw = request.get_data()
     ts = request.headers.get("X-Slack-Request-Timestamp", "")
     sig = request.headers.get("X-Slack-Signature", "")
-    conn = get_connection_raw("slack")
-    signing_secret = os.environ.get("SLACK_SIGNING_SECRET", "").strip()
-    if not signing_secret and conn and conn.get("credentials_encrypted"):
-        sec = decrypt_credentials(conn["credentials_encrypted"])
-        signing_secret = (sec.get("client_secret") or sec.get("signing_secret") or "").strip()
+    signing_secret = webhook_secret_for("slack", "SLACK_SIGNING_SECRET", ("signing_secret",))
 
     if not signing_secret:
         return jsonify({"error": "Slack signing secret is not configured"}), 503  # fail closed, never bypass via sandbox_mode
     if not _timestamp_fresh(ts):
         return jsonify({"error": "Missing or stale Slack timestamp"}), 401
-    basestring = f"v0:{ts}:{raw.decode('utf-8', errors='ignore')}".encode("utf-8")
-    expected = "v0=" + _hmac.new(signing_secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
-    if not sig or not _hmac.compare_digest(expected, sig):
+    if not _slack_signature_valid(signing_secret, ts, raw, sig):
         return jsonify({"error": "Invalid Slack signature"}), 401
 
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     if not data and request.form:
         if request.form.get("payload"):
             try:
@@ -620,38 +809,44 @@ def webhook_slack_interactive():
         if not data:
             data = request.form.to_dict(flat=True)
     if not data and "application/x-www-form-urlencoded" in (request.content_type or ""):
-        from urllib.parse import parse_qs
-        qs = parse_qs(raw.decode("utf-8", errors="ignore"), keep_blank_values=True)
+        qs = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
         if qs.get("payload"):
             try:
-                data = json.loads(qs["payload"][0])
+                loaded = json.loads(qs["payload"][0])
+                data = loaded if isinstance(loaded, dict) else {}
             except ValueError:
                 data = {}
         else:
             data = {k: v[0] for k, v in qs.items() if v}
 
-    action = (data.get("action") or data.get("command") or "").strip().lower()
-    if not action and isinstance(data.get("actions"), list) and data["actions"]:
-        first_act = data["actions"][0] or {}
-        action = (first_act.get("action_id") or "").strip().lower()
+    action = clean_text(data.get("action") or data.get("command"), 60, keep_newlines=False).lower()
+    if not action and isinstance(data.get("actions"), list) and data["actions"] and isinstance(data["actions"][0], dict):
+        first_act = data["actions"][0]
+        action = clean_text(first_act.get("action_id"), 60, keep_newlines=False).lower()
         if not data.get("deliverable_id") and first_act.get("value"):
             try:
                 val_obj = json.loads(first_act["value"])
                 if isinstance(val_obj, dict):
-                    data.update(val_obj)
+                    data.update({k: val_obj[k] for k in SLACK_BUTTON_VALUE_KEYS if k in val_obj})
             except ValueError:
                 pass
     # Bind the action to a verified Slack identity link; never trust a self-declared actor_email.
     slack_user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
-    slack_uid = str(data.get("slack_user_id") or data.get("user_id") or slack_user_obj.get("id") or "").strip()
+    slack_uid = clean_text(data.get("slack_user_id") or data.get("user_id") or slack_user_obj.get("id"), 64, keep_newlines=False)
+    slack_team_obj = data.get("team") if isinstance(data.get("team"), dict) else {}
+    team_id = clean_text(data.get("team_id") or slack_team_obj.get("id"), 64, keep_newlines=False)
+    conn = get_connection_raw("slack")
+    expected_team = (os.environ.get("SLACK_TEAM_ID") or as_dict((conn or {}).get("config_json")).get("team_id") or "").strip()
+    if not expected_team and is_production():
+        return jsonify({"error": "Slack workspace binding is not configured (set SLACK_TEAM_ID)"}), 503
+    if expected_team and team_id != expected_team:
+        return jsonify({"error": "Slack workspace is not authorised for this ERP"}), 403
     actor = None
-    from app.blueprints.production import can_access_deliverable, execute_stage_transition
-    from app.rbac import has_permission
 
     if slack_uid:
         actor = query_one(
             """
-            SELECT u.id, u.full_name, u.designation_id, u.client_id, d.code AS designation_code
+            SELECT u.id, u.full_name, u.designation_id, u.client_id, d.code AS designation_code, sl.team_id AS link_team_id
             FROM slack_user_links sl
             JOIN users u ON u.id = sl.user_id
             JOIN designations d ON d.id = u.designation_id
@@ -659,8 +854,35 @@ def webhook_slack_interactive():
             """,
             (slack_uid,),
         )
-    if not actor:
+    if not actor or (actor.get("link_team_id") and team_id != actor["link_team_id"]):
         return jsonify({"error": "Slack user is not linked to an active ERP account"}), 403
+
+    class _SlackRejected(Exception):
+        def __init__(self, payload: dict, code: int):
+            self.payload = payload
+            self.code = code
+
+    def _with_slack_idempotency(mutate):
+        body_hash = hashlib.sha256(raw).hexdigest()
+        try:
+            with db_cursor(commit=True) as cur:
+                cur.execute(
+                    """
+                    INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
+                    VALUES ('slack_actions', %s, %s, %s)
+                    ON CONFLICT (provider, idempotency_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (sig, action[:60], Jsonb({"body_sha256": body_hash})),
+                )
+                if cur.fetchone() is None:
+                    return {"ok": True, "deduplicated": True}, 200
+                payload, code = mutate(cur)
+                if int(code) >= 400:
+                    raise _SlackRejected(payload, int(code))
+                return payload, int(code)
+        except _SlackRejected as exc:
+            return exc.payload, exc.code
 
     if action in ("sla_status", "/sz-sla"):
         if not has_permission(actor, "production", "view"):
@@ -679,15 +901,20 @@ def webhook_slack_interactive():
     if action in ("advance_stage", "/sz-stage"):
         if not has_permission(actor, "production", "edit"):
             return jsonify({"error": "Forbidden: missing production.edit permission"}), 403
-        did = int(data.get("deliverable_id") or 0)
+        did = bounded_int(data.get("deliverable_id"), 1, 2**31 - 1, default=0)
         deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
         if not deliv:
             return jsonify({"error": "Deliverable not found"}), 404
         if not can_access_deliverable(actor, deliv):
             return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
-        to_stage = (data.get("to_stage") or "").strip()
-        payload, code = execute_stage_transition(did, to_stage, actor["id"], note=(data.get("note") or "Moved via Slack Action").strip())
-        record_integration_event("slack", "interactive.advance_stage", {"deliverable_id": did, "to_stage": to_stage, "code": code}, status="sent")
+        to_stage = clean_text(data.get("to_stage"), 40, keep_newlines=False)
+        note = clean_text(data.get("note") or "Moved via Slack Action", 500, keep_newlines=False)
+
+        def _advance(_cur):
+            return execute_stage_transition(did, to_stage, actor["id"], note=note)
+
+        payload, code = _with_slack_idempotency(_advance)
+        record_integration_event("slack", "interactive.advance_stage", {"deliverable_id": did, "to_stage": to_stage, "code": code}, status="sent" if code < 400 else "failed")
         return jsonify(payload), code
 
     if action in ("remote_checkin", "/sz-checkin"):
@@ -696,25 +923,58 @@ def webhook_slack_interactive():
         emp = query_one("SELECT id, full_name FROM employees WHERE user_id = %s", (actor["id"],))
         if not emp:
             return jsonify({"error": "No employee profile for Slack user"}), 404
-        with db_cursor(commit=True) as cur:
+        work_day = today_dhaka()
+
+        def _checkin(cur):
             cur.execute(
-                "INSERT INTO attendance_days (employee_id, work_date, status, source) VALUES (%s, CURRENT_DATE, 'remote_pending', 'slack') ON CONFLICT (employee_id, work_date) DO UPDATE SET status = 'remote_pending', source = 'slack' WHERE attendance_days.status IN ('absent', 'remote_pending') AND attendance_days.locked_by_payroll = FALSE RETURNING *",
-                (emp["id"],),
+                "INSERT INTO attendance_days (employee_id, work_date, status, source) VALUES (%s, %s, 'remote_pending', 'slack') ON CONFLICT (employee_id, work_date) DO UPDATE SET status = 'remote_pending', source = 'slack' WHERE attendance_days.status IN ('absent', 'remote_pending') AND attendance_days.locked_by_payroll = FALSE RETURNING *",
+                (emp["id"], work_day),
             )
             att = cur.fetchone()
-        record_integration_event("slack", "interactive.remote_checkin", {"employee_id": emp["id"]}, status="sent")
-        return jsonify({"ok": True, "attendance": att, "message": f"Remote check-in logged for {emp['full_name']}"})
+            return {"ok": True, "attendance": att, "message": f"Remote check-in logged for {emp['full_name']}"}, 200
+
+        payload, code = _with_slack_idempotency(_checkin)
+        record_integration_event("slack", "interactive.remote_checkin", {"employee_id": emp["id"], "code": code}, status="sent" if code < 400 else "failed")
+        return jsonify(payload), code
 
     return jsonify({"error": "Unsupported Slack action (supported: sla_status, advance_stage, remote_checkin)"}), 400
+
+
+BRIDGES = ("frameio", "slack", "mcp")
 
 
 @integrations_bp.route("/integrations/api/webhooks/dry-run", methods=["POST"])
 @require_module("integrations", "edit")
 def api_dry_run_workflow_bridge():
-    """Let Owner test Frame.io / Slack interactive bridge safely from Integrations Hub."""
-    data = request.get_json(silent=True) or {}
-    bridge = (data.get("bridge") or "slack").strip()
+    """Report the real readiness of a bridge (secret present, connection enabled, signature round-trip)."""
+    import hmac as _hmac
+    import time as _time
+
+    data = json_body()
+    bridge = clean_text(data.get("bridge") or "slack", 20, keep_newlines=False)
+    if bridge not in BRIDGES:
+        return jsonify({"error": f"bridge must be one of {', '.join(BRIDGES)}"}), 400
+    checks: dict[str, bool] = {}
+    if bridge == "mcp":
+        active_tokens = query_one("SELECT COUNT(*) AS c FROM mcp_tokens WHERE is_active = TRUE AND expires_at > NOW()")
+        checks = {"active_token_exists": bool(active_tokens and active_tokens["c"]), "tools_registered": len(MCP_TOOLS) > 0}
+    else:
+        provider, env_name, key = ("frameio", "FRAMEIO_WEBHOOK_SECRET", "webhook_secret") if bridge == "frameio" else ("slack", "SLACK_SIGNING_SECRET", "signing_secret")
+        secret = webhook_secret_for(provider, env_name, (key,))
+        conn = get_connection_raw(provider)
+        checks["secret_configured"] = bool(secret)
+        checks["connection_enabled"] = bool(os.environ.get(env_name, "").strip()) or bool(conn and conn["is_enabled"])
+        if secret:
+            probe = b"dry-run"
+            ts = str(int(_time.time()))
+            if bridge == "slack":
+                probe_sig = "v0=" + _hmac.new(secret.encode(), b"v0:" + ts.encode() + b":" + probe, hashlib.sha256).hexdigest()
+                checks["signature_round_trip"] = _slack_signature_valid(secret, ts, probe, probe_sig) and not _slack_signature_valid(secret, ts, probe, "v0=" + "0" * 64)
+            else:
+                sigv = _hmac.new(secret.encode(), ts.encode() + b"." + probe, hashlib.sha256).hexdigest()
+                checks["signature_round_trip"] = _verify_hmac(secret, ts.encode() + b"." + probe, sigv)
+    verified = bool(checks) and all(checks.values())
     deliv = query_one("SELECT id, title FROM deliverables ORDER BY id LIMIT 1")
-    record_integration_event(bridge, "workflow_bridge.dry_run", {"sample_deliverable": deliv["title"] if deliv else "none"}, status="sent")
-    log_audit("workflow_bridge_dry_run", "integration", 0, new_data={"bridge": bridge})
-    return jsonify({"ok": True, "bridge": bridge, "status": "verified", "sample_deliverable": deliv["title"] if deliv else None})
+    record_integration_event(bridge, "workflow_bridge.dry_run", {"sample_deliverable": deliv["title"] if deliv else "none", "checks": checks}, status="sent" if verified else "failed")
+    log_audit("workflow_bridge_dry_run", "integration", 0, new_data={"bridge": bridge, "checks": checks})
+    return jsonify({"ok": True, "bridge": bridge, "status": "verified" if verified else "not_ready", "checks": checks, "sample_deliverable": deliv["title"] if deliv else None})

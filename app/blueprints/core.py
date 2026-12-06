@@ -1,14 +1,33 @@
 """Core blueprint: Dashboard, Admin Panel, Access Rules, Approvals, Audit Log, Settings."""
 from __future__ import annotations
 
-from flask import Blueprint, g, jsonify, render_template, request
+import re
+from datetime import timedelta
+
+from flask import Blueprint, current_app, g, jsonify, render_template, request
 from psycopg.types.json import Jsonb
 
-from app.approvals import DualControlViolation, create_approval_request, decide_approval, list_pending_approvals
+from app.approvals import (
+    APPROVAL_ENTITY_MODULE,
+    DualControlViolation,
+    create_approval_request,
+    cancel_approval,
+    decide_approval,
+    list_pending_approvals,
+)
 from app.audit import log_audit
+from app.auth import issue_enrolment_code, clear_login_throttle, recent_auth_ok, require_recent_auth, step_up_required_response
 from app.db import db_cursor, query_all, query_one
-from app.rbac import ROLE_OWNER, get_user_nav_items, has_permission, require_login, require_module, require_roles
-from app.utils import d2, today_dhaka, utc_now
+from app.entity_access import can_access_entity
+from app.safe_input import ValidationError, clean_text
+from app.rbac import ROLE_OWNER, editor_scope_employee_id, get_user_nav_items, has_permission, require_login, require_module, require_roles
+from app.password_policy import validate_password
+from app.settings_engine import (
+    is_financial_system_setting,
+    validate_system_setting,
+    apply_system_setting,
+)
+from app.utils import get_json_object, today_dhaka, utc_now
 
 core_bp = Blueprint("core", __name__)
 
@@ -21,24 +40,65 @@ DEFAULT_WIDGETS = [
 ]
 
 
+_DASHBOARD_WIDGET_IDS = {w["id"] for w in DEFAULT_WIDGETS}
+
+
+def _sanitize_widgets(raw) -> list[dict] | None:
+    """Return a clean widget list, or None when `raw` is not a usable layout."""
+    if not isinstance(raw, list) or len(raw) > 20:
+        return None
+    out: list[dict] = []
+    seen: set[str] = set()
+    for w in raw:
+        if not isinstance(w, dict):
+            return None
+        wid = w.get("id")
+        if not isinstance(wid, str) or wid not in _DASHBOARD_WIDGET_IDS or wid in seen:
+            return None
+        label = w.get("label")
+        default_label = next(d["label"] for d in DEFAULT_WIDGETS if d["id"] == wid)
+        out.append({
+            "id": wid,
+            "label": label.strip()[:80] if isinstance(label, str) and label.strip() else default_label,
+            "enabled": bool(w.get("enabled", True)),
+        })
+        seen.add(wid)
+    return out
+
+
+def _sanitize_pinned(raw, nav_items: list[dict] | None = None) -> list[str] | None:
+    if not isinstance(raw, list) or len(raw) > 40:
+        return None
+    if not all(isinstance(r, str) and r.startswith("/") and len(r) <= 120 for r in raw):
+        return None
+    if nav_items is not None:
+        allowed = {n["route_path"] for n in nav_items}
+        return [r for r in raw if r in allowed]
+    return list(raw)
+
+
 def _get_user_layout(user_id: int, nav_items: list[dict]) -> dict:
     try:
         row = query_one("SELECT widgets_json, pinned_routes_json FROM user_dashboard_layouts WHERE user_id = %s", (user_id,))
     except Exception:
         row = None
-    widgets = (row.get("widgets_json") if row else None) or DEFAULT_WIDGETS
+    widgets = _sanitize_widgets(row.get("widgets_json")) if row and row.get("widgets_json") else None
+    if widgets is None:
+        widgets = [dict(w) for w in DEFAULT_WIDGETS]
     known_ids = {w["id"] for w in widgets}
     for dw in DEFAULT_WIDGETS:
         if dw["id"] not in known_ids:
-            widgets.append(dw)
-    pinned = (row.get("pinned_routes_json") if row else None) or [n["route_path"] for n in nav_items[:6]]
+            widgets.append(dict(dw))
+    pinned = _sanitize_pinned(row.get("pinned_routes_json")) if row and row.get("pinned_routes_json") else None
+    if pinned is None:
+        pinned = [n["route_path"] for n in nav_items[:6]]
     return {"widgets": widgets, "pinned_routes": pinned}
 
 
 @core_bp.route("/")
 def dashboard():
-    req_host = (request.host or "").split(":")[0].lower()
-    if req_host in ("storyzenic.com", "www.storyzenic.com"):
+    req_host = (request.host or "").split(":")[0].lower().rstrip(".")
+    if req_host in current_app.config.get("PUBLIC_SITE_HOSTS", ()):
         from app.blueprints.website import public_site
         return public_site()
     if not getattr(g, "current_user", None):
@@ -54,7 +114,7 @@ def dashboard():
     pending_approvals = []
     pending_count = 0
     if user["designation_code"] in (ROLE_OWNER, "accounts", "pm"):
-        pending_approvals = list_pending_approvals()[:6]
+        pending_approvals = list_pending_approvals(user)[:6]
         row = query_one("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'")
         pending_count = row["c"] if row else 0
 
@@ -96,25 +156,28 @@ def dashboard():
                        0
                    )), 0) AS amt
             FROM invoices
-            WHERE status IN ('sent', 'partial') AND due_date < CURRENT_DATE
+            WHERE status IN ('sent', 'partial') AND due_date < (NOW() AT TIME ZONE 'Asia/Dhaka')::date
             """
         )
         overdue_inv_count = int(ar_row["c"] or 0) if ar_row else 0
         overdue_ar_bdt = float(ar_row["amt"] or 0) if ar_row else 0.0
 
-    # Production pipeline counts & editor utilization
-    stage_rows = query_all("SELECT stage, COUNT(*) AS c FROM deliverables GROUP BY stage")
-    stage_map = {r["stage"]: r["c"] for r in stage_rows}
-    cap_row = query_one(
-        """
-        SELECT COALESCE(SUM(e.weekly_capacity_hours), 0) AS cap_hrs,
-               COALESCE((SELECT SUM(d.estimated_hours) FROM deliverables d WHERE d.stage <> 'final_delivery'), 0) AS alloc_hrs
-        FROM employees e WHERE e.status = 'active' AND e.department = 'Production'
-        """
-    )
-    cap_hrs = float(cap_row["cap_hrs"] or 0) if cap_row else 0.0
-    alloc_hrs = float(cap_row["alloc_hrs"] or 0) if cap_row else 0.0
-    utilization_pct = round(min(100.0, (alloc_hrs / cap_hrs * 100.0)) if cap_hrs > 0 else 0.0, 1)
+    # Production pipeline counts and studio utilization are production.view only (not sent to other roles).
+    stage_map: dict = {}
+    utilization_pct = 0.0
+    if show_prod:
+        stage_rows = query_all("SELECT stage, COUNT(*) AS c FROM deliverables GROUP BY stage")
+        stage_map = {r["stage"]: r["c"] for r in stage_rows}
+        cap_row = query_one(
+            """
+            SELECT COALESCE(SUM(e.weekly_capacity_hours), 0) AS cap_hrs,
+                   COALESCE((SELECT SUM(d.estimated_hours) FROM deliverables d WHERE d.stage <> 'final_delivery'), 0) AS alloc_hrs
+            FROM employees e WHERE e.status = 'active' AND e.department = 'Production'
+            """
+        )
+        cap_hrs = float(cap_row["cap_hrs"] or 0) if cap_row else 0.0
+        alloc_hrs = float(cap_row["alloc_hrs"] or 0) if cap_row else 0.0
+        utilization_pct = round(min(100.0, (alloc_hrs / cap_hrs * 100.0)) if cap_hrs > 0 else 0.0, 1)
 
     # Today's attendance telemetry
     att_today = {"present": 0, "late": 0, "remote": 0, "absent": 0}
@@ -139,11 +202,11 @@ def dashboard():
 
     # My Scheduled Activities & Live Cross-Module Chatter Feed
     try:
-        my_activities = query_all(
+        raw_activities = query_all(
             """
             SELECT sa.* FROM scheduled_activities sa
             WHERE sa.status = 'open' AND (sa.assigned_to = %s OR sa.assigned_to IS NULL)
-            ORDER BY sa.due_date ASC, sa.id DESC LIMIT 8
+            ORDER BY sa.due_date ASC, sa.id DESC LIMIT 60
             """,
             (user["id"],),
         )
@@ -155,16 +218,19 @@ def dashboard():
             ORDER BY cm.created_at DESC LIMIT 40
             """
         )
-        # SZ-025: Filter dashboard chatter by module RBAC so editors never see finance/invoice notes
+        # SZ-025 / R-A-19: dashboard chatter and activities obey module RBAC and row-level scope
         from app.blueprints.enterprise import _CHATTER_ENTITY_MODULE
 
-        chatter_feed = []
-        for cm in raw_chatter:
-            mod = _CHATTER_ENTITY_MODULE.get(cm.get("entity_type") or "")
-            if mod is None or has_permission(user, mod, "view"):
-                chatter_feed.append(cm)
-                if len(chatter_feed) >= 8:
-                    break
+        def _visible(row: dict) -> bool:
+            mod = _CHATTER_ENTITY_MODULE.get(row.get("entity_type") or "")
+            if mod is not None and not has_permission(user, mod, "view"):
+                return False
+            if row.get("entity_id") is None:
+                return True
+            return can_access_entity(user, row.get("entity_type") or "", row["entity_id"])
+
+        my_activities = [a for a in raw_activities if _visible(a)][:8]
+        chatter_feed = [cm for cm in raw_chatter if _visible(cm)][:8]
     except Exception:
         my_activities, chatter_feed = [], []
 
@@ -179,10 +245,22 @@ def dashboard():
         """
     ) if show_finance else []
 
+    editor_scope = editor_scope_employee_id(user)
+    if show_prod:
+        if editor_scope is None:
+            at_risk = (query_one("SELECT COUNT(*) AS c FROM deliverables WHERE sla_status IN ('at_risk','overdue') AND stage <> 'final_delivery'") or {}).get("c", 0)
+        else:
+            at_risk = (query_one("SELECT COUNT(*) AS c FROM deliverables WHERE sla_status IN ('at_risk','overdue') AND stage <> 'final_delivery' AND assigned_editor_id = %s", (editor_scope,)) or {}).get("c", 0)
+        active_deliverables = (query_one("SELECT COUNT(*) AS c FROM deliverables WHERE stage <> 'final_delivery'") or {}).get("c", 0) if editor_scope is None else (
+            query_one("SELECT COUNT(*) AS c FROM deliverables WHERE stage <> 'final_delivery' AND assigned_editor_id = %s", (editor_scope,)) or {}
+        ).get("c", 0)
+    else:
+        at_risk = 0
+        active_deliverables = 0
     kpis = {
-        "active_leads": (query_one("SELECT COUNT(*) AS c FROM leads WHERE stage NOT IN ('won','lost')") or {}).get("c", 0),
-        "active_deliverables": (query_one("SELECT COUNT(*) AS c FROM deliverables WHERE stage <> 'final_delivery'") or {}).get("c", 0),
-        "at_risk_deliverables": (query_one("SELECT COUNT(*) AS c FROM deliverables WHERE sla_status IN ('at_risk','overdue') AND stage <> 'final_delivery'") or {}).get("c", 0),
+        "active_leads": (query_one("SELECT COUNT(*) AS c FROM leads WHERE stage NOT IN ('won','lost')") or {}).get("c", 0) if show_crm else 0,
+        "active_deliverables": active_deliverables,
+        "at_risk_deliverables": at_risk,
         "pending_approvals": pending_count,
         "mrr_bdt": mrr_bdt,
         "mrr_usd": mrr_usd,
@@ -190,22 +268,36 @@ def dashboard():
         "overdue_inv_count": overdue_inv_count,
         "utilization_pct": utilization_pct,
     }
+    def _count_if(module: str, sql: str) -> int:
+        if not has_permission(user, module, "view"):
+            return 0
+        return (query_one(sql) or {}).get("c", 0)
+
     module_counts = {
         "crm": kpis["active_leads"],
         "production": kpis["active_deliverables"],
-        "clients": (query_one("SELECT COUNT(*) AS c FROM contracts WHERE status = 'active'") or {}).get("c", 0),
-        "accounting": (query_one("SELECT COUNT(*) AS c FROM invoices WHERE status IN ('sent','partial')") or {}).get("c", 0),
-        "admin": pending_count,
-        "wiki": (query_one("SELECT COUNT(*) AS c FROM wiki_pages") or {}).get("c", 0),
-        "helpdesk": (query_one("SELECT COUNT(*) AS c FROM support_tickets WHERE status <> 'closed'") or {}).get("c", 0),
-        "assets": (query_one("SELECT COUNT(*) AS c FROM hardware_assets") or {}).get("c", 0),
+        "clients": _count_if("clients", "SELECT COUNT(*) AS c FROM contracts WHERE status = 'active'"),
+        "accounting": _count_if("accounting", "SELECT COUNT(*) AS c FROM invoices WHERE status IN ('sent','partial')"),
+        "admin": pending_count if has_permission(user, "admin", "view") else 0,
+        "wiki": _count_if("wiki", "SELECT COUNT(*) AS c FROM wiki_pages"),
+        "helpdesk": _count_if("helpdesk", "SELECT COUNT(*) AS c FROM support_tickets WHERE status <> 'closed'"),
+        "assets": _count_if("assets", "SELECT COUNT(*) AS c FROM hardware_assets"),
     }
-    try:
-        upcoming_events = query_all(
-            "SELECT id, title, category, start_at FROM calendar_events WHERE start_at >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '2 hours' ORDER BY start_at ASC LIMIT 4"
-        )
-    except Exception:
-        upcoming_events = []
+    upcoming_events = []
+    if has_permission(user, "calendar", "view"):
+        try:
+            upcoming_events = query_all(
+                """
+                SELECT id, title, category, start_at FROM calendar_events
+                WHERE start_at >= %s
+                  AND (category <> 'personal_reminder' OR created_by = %s)
+                  AND (%s <> 'editor' OR category <> 'payment_milestone')
+                ORDER BY start_at ASC LIMIT 4
+                """,
+                (utc_now() - timedelta(hours=2), user["id"], user["designation_code"]),
+            )
+        except Exception:
+            upcoming_events = []
     return render_template(
         "dashboard.html",
         nav_items=nav_items,
@@ -229,11 +321,19 @@ def dashboard():
 @core_bp.route("/api/dashboard/layout", methods=["POST"])
 @require_login
 def api_save_dashboard_layout():
-    data = request.get_json(silent=True) or {}
+    data = get_json_object()
     widgets = data.get("widgets")
     pinned = data.get("pinned_routes")
     if widgets is None and pinned is None:
         return jsonify({"error": "Provide widgets or pinned_routes"}), 400
+    if widgets is not None:
+        widgets = _sanitize_widgets(widgets)
+        if widgets is None:
+            return jsonify({"error": "widgets must be a list of {id, label, enabled} for known widget ids"}), 400
+    if pinned is not None:
+        pinned = _sanitize_pinned(pinned, get_user_nav_items(g.current_user))
+        if pinned is None:
+            return jsonify({"error": "pinned_routes must be a list of route path strings"}), 400
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT widgets_json, pinned_routes_json FROM user_dashboard_layouts WHERE user_id = %s", (g.current_user["id"],))
         existing = cur.fetchone()
@@ -252,7 +352,7 @@ def api_save_dashboard_layout():
             (g.current_user["id"], Jsonb(w_val), Jsonb(p_val), utc_now()),
         )
         saved = cur.fetchone()
-    log_audit("dashboard_layout_updated", "user_dashboard_layout", g.current_user["id"], new_data={"widgets": len(w_val)})
+        log_audit("dashboard_layout_updated", "user_dashboard_layout", g.current_user["id"], new_data={"widgets": len(w_val)}, cur=cur)
     return jsonify({"ok": True, "layout": {"widgets": saved["widgets_json"], "pinned_routes": saved["pinned_routes_json"]}})
 
 
@@ -265,10 +365,16 @@ def api_command_search():
     q = (request.args.get("q") or "").strip()
     if len(q) < 2:
         return jsonify({"results": []})
-    like = f"%{q}%"
+    like = "%" + re.sub(r"([%_\\])", r"\\\1", q) + "%"
     results = []
     if has_permission(user, "crm", "view"):
-        for r in query_all("SELECT id, lead_name, brand_name, stage FROM leads WHERE lead_name ILIKE %s OR brand_name ILIKE %s ORDER BY id DESC LIMIT 5", (like, like)):
+        sees_pipeline = user["designation_code"] in ("owner", "accounts")
+        for r in query_all(
+            "SELECT l.id, l.lead_name, l.brand_name, l.stage FROM leads l "
+            "WHERE (l.lead_name ILIKE %s OR l.brand_name ILIKE %s) AND (%s OR l.owner_id = %s OR l.owner_id IS NULL) "
+            "ORDER BY l.id DESC LIMIT 5",
+            (like, like, sees_pipeline, user["id"]),
+        ):
             results.append({"label": f"Lead: {r['brand_name'] or r['lead_name']}", "meta": r["stage"], "href": "/crm"})
     if has_permission(user, "clients", "view"):
         for r in query_all("SELECT id, company_name FROM clients WHERE company_name ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
@@ -292,10 +398,24 @@ def api_command_search():
     cf_mod_map = {"lead": ("crm", "/crm"), "client": ("clients", "/clients"), "contract": ("clients", "/clients"), "project": ("production", "/production"), "deliverable": ("production", "/production"), "asset": ("assets", "/assets"), "ticket": ("helpdesk", "/helpdesk")}
     allowed_types = [et for et, (m, _) in cf_mod_map.items() if has_permission(user, m, "view")]
     if allowed_types:
-        for cf in query_all(
-            "SELECT entity_type, entity_id, field_key, value_text FROM custom_field_values WHERE entity_type = ANY(%s) AND value_text ILIKE %s ORDER BY updated_at DESC LIMIT 5",
-            (allowed_types, like),
-        ):
+        cf_scope = editor_scope_employee_id(user)
+        cf_sql = (
+            "SELECT entity_type, entity_id, field_key, value_text FROM custom_field_values "
+            "WHERE entity_type = ANY(%s) AND value_text ILIKE %s"
+        )
+        cf_params: tuple = (allowed_types, like)
+        if cf_scope is not None:
+            cf_sql += (
+                " AND (entity_type NOT IN ('deliverable', 'project')"
+                " OR (entity_type = 'deliverable' AND entity_id IN (SELECT id FROM deliverables WHERE assigned_editor_id = %s))"
+                " OR (entity_type = 'project' AND entity_id IN (SELECT project_id FROM deliverables WHERE assigned_editor_id = %s)))"
+            )
+            cf_params = (allowed_types, like, cf_scope, cf_scope)
+        cf_sql += (
+            " AND (entity_type <> 'lead' OR %s OR entity_id IN (SELECT cfl.id FROM leads cfl WHERE cfl.owner_id = %s OR cfl.owner_id IS NULL))"
+        )
+        cf_params = (*cf_params, user["designation_code"] in ("owner", "accounts"), user["id"])
+        for cf in query_all(cf_sql + " ORDER BY updated_at DESC LIMIT 5", cf_params):
             _, href = cf_mod_map[cf["entity_type"]]
             results.append({"label": f"{cf['entity_type'].title()} #{cf['entity_id']} ({cf['field_key']}): {cf['value_text'][:40]}", "meta": "Custom Field", "href": href})
     return jsonify({"results": results[:15]})
@@ -318,7 +438,7 @@ def admin_panel():
             ORDER BY e.id
             """
         )
-        approvals = list_pending_approvals()
+        approvals = list_pending_approvals(user)
         from app.crypto_vault import decrypt_sensitive_field
         for e in employees:
             if e.get("bank_account_number"):
@@ -392,8 +512,9 @@ def api_access_matrix():
 
 @core_bp.route("/admin/api/access/<module_key>", methods=["POST"])
 @require_roles(ROLE_OWNER)
+@require_recent_auth
 def api_access_update(module_key: str):
-    data = request.get_json(silent=True) or {}
+    data = get_json_object()
     meta = query_one(
         "SELECT module_title, module_group, route_path, icon_key, sort_order FROM access_rules WHERE module_key = %s LIMIT 1",
         (module_key,),
@@ -402,10 +523,21 @@ def api_access_update(module_key: str):
         return jsonify({"error": "Unknown module_key"}), 404
 
     desig_updates = data.get("designations") or {}
+    if not isinstance(desig_updates, dict):
+        return jsonify({"error": "designations must be an object keyed by designation code"}), 400
+    flags = ("can_view", "can_create", "can_edit", "can_approve")
+    for desig_code, perms in desig_updates.items():
+        if not isinstance(perms, dict):
+            return jsonify({"error": f"Permissions for '{desig_code}' must be an object"}), 400
+        if (desig_code == "client") != (module_key == "portal") and any(perms.get(f) for f in flags):
+            return jsonify({"error": "Only the client designation may hold portal access, and it may hold nothing else"}), 400
+    applied = []
     with db_cursor(commit=True) as cur:
         for desig_code, perms in desig_updates.items():
             drow = query_one("SELECT id FROM designations WHERE code = %s", (desig_code,))
             if not drow or desig_code == ROLE_OWNER:
+                continue
+            if (desig_code == "client") != (module_key == "portal"):
                 continue
             cur.execute(
                 """
@@ -433,7 +565,8 @@ def api_access_update(module_key: str):
                     bool(perms.get("can_approve")),
                 ),
             )
-    log_audit("access_rules_updated", "access_rule", module_key, new_data=data)
+            applied.append(desig_code)
+        log_audit("access_rules_updated", "access_rule", module_key, new_data={"designations": {c: {f: bool(desig_updates[c].get(f)) for f in flags} for c in applied}}, cur=cur)
     return jsonify({"ok": True})
 
 
@@ -444,21 +577,43 @@ def api_request_bank_change():
     emp = query_one("SELECT * FROM employees WHERE user_id = %s", (user["id"],))
     if not emp:
         return jsonify({"error": "Employee record not found"}), 404
-    data = request.get_json(silent=True) or {}
-    payload = {
-        "bank_name": data.get("bank_name"),
-        "bank_account_name": data.get("bank_account_name"),
-        "bank_account_number": data.get("bank_account_number"),
-        "bank_routing_number": data.get("bank_routing_number"),
-        "wallet_provider": data.get("wallet_provider"),
-        "wallet_number": data.get("wallet_number"),
+    data = get_json_object()
+    limits = {
+        "bank_name": 100,
+        "bank_account_name": 100,
+        "bank_account_number": 64,
+        "bank_routing_number": 64,
+        "wallet_provider": 60,
+        "wallet_number": 64,
     }
+    payload: dict[str, str | None] = {}
+    try:
+        for field, max_len in limits.items():
+            raw = data.get(field)
+            if raw is not None and not isinstance(raw, str):
+                raise ValidationError(f"{field} must be a string")
+            text = clean_text(raw, max_len + 1, keep_newlines=False)
+            if len(text) > max_len:
+                raise ValidationError(f"{field} must be at most {max_len} characters")
+            if text.lower().startswith("enc:v1:"):
+                raise ValidationError(f"{field} must not start with the reserved prefix 'enc:v1:'")
+            payload[field] = text or None
+        raw_reason = data.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise ValidationError("reason must be a string")
+        reason = clean_text(raw_reason, 501, keep_newlines=False)
+        if len(reason) > 500:
+            raise ValidationError("reason must be at most 500 characters")
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if not any(payload.values()):
+        return jsonify({"error": "Provide at least one bank or wallet field"}), 400
     approval_id = create_approval_request(
         entity_type="employee_bank",
         entity_id=emp["id"],
         action_type="bank_detail_update",
         payload=payload,
-        reason=data.get("reason") or "Bank/wallet update requested",
+        reason=reason or "Bank/wallet update requested",
         creator_id=user["id"],
     )
     return jsonify({"ok": True, "approval_id": approval_id, "status": "pending"}), 201
@@ -467,29 +622,38 @@ def api_request_bank_change():
 @core_bp.route("/admin/api/approvals", methods=["GET"])
 @require_module("admin", "view")
 def api_approvals_list():
-    return jsonify({"approvals": list_pending_approvals()})
+    try:
+        limit = int(request.args.get("limit", 200))
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit and offset must be integers"}), 400
+    return jsonify({"approvals": list_pending_approvals(g.current_user, limit=limit, offset=offset)})
 
 
-_APPROVAL_ENTITY_MODULE = {
-    "invoice": "accounting",
-    "invoice_void": "accounting",
-    "payment": "accounting",
-    "pay_profile": "payroll",
-    "pay_item": "payroll",
-    "payroll_run": "payroll",
-    "contract": "clients",
-    "contract_version": "clients",
-    "credit_adjustment": "clients",
-    "attendance_day": "attendance",
-    "attendance_correction": "attendance",
-    "deliverable": "production",
-    "revision_overage": "production",
-    "employee": "admin",
-    "employee_bank": "admin",
-    "punch_correction": "attendance",
-    "retainer_adjustment": "clients",
-    "fx_settlement_override": "accounting",
-}
+@core_bp.route("/admin/api/approvals/<int:approval_id>/payload", methods=["GET"])
+@require_roles(ROLE_OWNER, "accounts")
+def api_approval_payload(approval_id: int):
+    """Full (decrypted) payload for owner/accounts review; every access is audited."""
+    from app.crypto_vault import decrypt_sensitive_field
+    from app.approvals import _SENSITIVE_AUDIT_KEYS
+
+    row = query_one("SELECT id, entity_type, payload_json FROM approvals WHERE id = %s AND status = 'pending'", (approval_id,))
+    if not row:
+        return jsonify({"error": "Pending approval not found"}), 404
+    mod = APPROVAL_ENTITY_MODULE.get(row["entity_type"], "admin")
+    if not (has_permission(g.current_user, mod, "view") or has_permission(g.current_user, mod, "approve")):
+        return jsonify({"error": "Forbidden"}), 403
+    payload = row["payload_json"] if isinstance(row["payload_json"], dict) else {}
+    clear = {k: (decrypt_sensitive_field(str(v)) if k in _SENSITIVE_AUDIT_KEYS and v else v) for k, v in payload.items()}
+    log_audit("approval_payload_viewed", row["entity_type"], approval_id)
+    return jsonify({"approval_id": approval_id, "payload": clear})
+
+
+_APPROVAL_ENTITY_MODULE = APPROVAL_ENTITY_MODULE
+
+STEP_UP_APPROVAL_ENTITIES = frozenset(
+    {"employee_bank", "employee", "pay_profile", "pay_item", "payroll_run", "payroll_run_void", "system_setting", "module_settings", "fx_rate_change"}
+)
 
 
 @core_bp.route("/admin/api/approvals/<int:approval_id>/decide", methods=["POST"])
@@ -498,15 +662,32 @@ def api_approvals_decide(approval_id: int):
     appr_row = query_one("SELECT entity_type, action_type FROM approvals WHERE id = %s", (approval_id,))
     if not appr_row:
         return jsonify({"error": "Approval request not found"}), 404
-    req_mod = _APPROVAL_ENTITY_MODULE.get(appr_row["entity_type"], "admin")
+    req_mod = APPROVAL_ENTITY_MODULE.get(appr_row["entity_type"], "admin")
     user = g.current_user
-    if user["designation_code"] != ROLE_OWNER and not has_permission(user, req_mod, "approve") and not has_permission(user, "admin", "approve"):
+    if user["designation_code"] != ROLE_OWNER and not has_permission(user, req_mod, "approve"):
         return jsonify({"error": f"Forbidden: {req_mod}.approve permission required"}), 403
-    data = request.get_json(silent=True) or {}
+    if appr_row["entity_type"] in STEP_UP_APPROVAL_ENTITIES and not recent_auth_ok():
+        return step_up_required_response()
+    data = get_json_object()
     decision = data.get("decision")
-    note = data.get("decision_note", "")
+    note = str(data.get("decision_note") or "")[:2000]
     try:
         updated = decide_approval(approval_id, g.current_user["id"], decision, note)
+    except DualControlViolation as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "approval": updated})
+
+
+@core_bp.route("/admin/api/approvals/<int:approval_id>/cancel", methods=["POST"])
+@require_login
+def api_approvals_cancel(approval_id: int):
+    """The creator withdraws their own pending request."""
+    data = get_json_object()
+    note = str(data.get("note") or "")[:2000]
+    try:
+        updated = cancel_approval(approval_id, g.current_user["id"], note)
     except DualControlViolation as exc:
         return jsonify({"error": str(exc)}), 403
     except ValueError as exc:
@@ -517,25 +698,26 @@ def api_approvals_decide(approval_id: int):
 @core_bp.route("/admin/api/settings", methods=["POST"])
 @require_roles(ROLE_OWNER, "accounts")
 def api_settings_update():
-    data = request.get_json(silent=True) or {}
-    key = (data.get("key") or "").strip()
-    value = data.get("value")
+    data = get_json_object()
+    key = str(data.get("key") or "").strip()
     if not key:
         return jsonify({"error": "Setting key is required"}), 400
-    old = query_one("SELECT value_json FROM system_settings WHERE key = %s", (key,))
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO system_settings (key, value_json, updated_by, updated_at)
-            VALUES (%s, %s, %s, (NOW() AT TIME ZONE 'UTC'))
-            ON CONFLICT (key) DO UPDATE SET
-                value_json = EXCLUDED.value_json,
-                updated_by = EXCLUDED.updated_by,
-                updated_at = EXCLUDED.updated_at
-            """,
-            (key, Jsonb(value), g.current_user["id"]),
+    try:
+        value = validate_system_setting(key, data.get("value"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if is_financial_system_setting(key):
+        approval_id = create_approval_request(
+            entity_type="system_setting",
+            entity_id=None,
+            action_type="setting_change",
+            payload={"key": key, "value": value},
+            reason=f"Financial setting change: {key}",
+            creator_id=g.current_user["id"],
         )
-    log_audit("setting_updated", "system_setting", key, old_data=old["value_json"] if old else None, new_data={"value": value})
+        return jsonify({"ok": True, "pending_approval_id": approval_id, "approval_id": approval_id, "approval_required": True, "status": "pending"}), 202
+    with db_cursor(commit=True) as cur:
+        apply_system_setting(cur, key, value, g.current_user["id"])
     return jsonify({"ok": True})
 
 
@@ -555,28 +737,86 @@ def audit_view():
 
 @core_bp.route("/admin/api/users/<int:uid>/reset-password", methods=["POST"])
 @require_roles(ROLE_OWNER)
+@require_recent_auth
 def api_admin_reset_password(uid: int):
-    from app.auth import hash_password
-    data = request.get_json(silent=True) or {}
+    from app.auth import hash_password, revoke_user_sessions
+    data = get_json_object()
     temp_pw = data.get("temp_password") or ""
-    if len(temp_pw) < 10:
-        return jsonify({"error": "temp_password must be at least 10 characters"}), 400
+    target = query_one("SELECT email, full_name FROM users WHERE id = %s", (uid,))
+    if not target:
+        return jsonify({"error": "User not found"}), 404
+    policy_error = validate_password(temp_pw, email=target["email"], full_name=target["full_name"])
+    if policy_error:
+        return jsonify({"error": f"temp_password rejected: {policy_error}"}), 400
     with db_cursor(commit=True) as cur:
         cur.execute(
             "UPDATE users SET password_hash = %s, force_pw_change = TRUE, session_version = session_version + 1 WHERE id = %s RETURNING id, email",
             (hash_password(temp_pw), uid),
         )
         row = cur.fetchone()
-    if not row:
-        return jsonify({"error": "User not found"}), 404
-    log_audit("admin_password_reset", "user", uid, new_data={"force_pw_change": True})
+        if not row:
+            return jsonify({"error": "User not found"}), 404
+        revoke_user_sessions(cur, uid)
+        cur.execute("UPDATE mcp_tokens SET is_active = FALSE WHERE user_id = %s AND is_active = TRUE", (uid,))
+        log_audit("admin_password_reset", "user", uid, new_data={"force_pw_change": True, "mcp_tokens_revoked": True}, cur=cur)
     return jsonify({"ok": True, "user_id": uid, "force_pw_change": True})
+
+
+@core_bp.route("/admin/api/users/<int:uid>/reset-mfa", methods=["POST"])
+@require_roles(ROLE_OWNER)
+@require_recent_auth
+def api_admin_reset_mfa(uid: int):
+    """Owner-only recovery path for lost authenticators: clears TOTP + recovery codes and revokes all sessions."""
+    from app.auth import revoke_user_sessions
+
+    if uid == g.current_user["id"]:
+        return jsonify({"error": "Use the MFA disable flow for your own account"}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE users
+            SET totp_enabled = FALSE, totp_secret_encrypted = '', totp_pending_secret_encrypted = '',
+                totp_last_used_step = 0, session_version = session_version + 1
+            WHERE id = %s RETURNING id
+            """,
+            (uid,),
+        )
+        if not cur.fetchone():
+            return jsonify({"error": "User not found"}), 404
+        cur.execute("DELETE FROM mfa_recovery_codes WHERE user_id = %s", (uid,))
+        revoke_user_sessions(cur, uid)
+        cur.execute("UPDATE mcp_tokens SET is_active = FALSE WHERE user_id = %s AND is_active = TRUE", (uid,))
+        enrolment_code = issue_enrolment_code(cur, uid)
+        log_audit(
+            "mfa_reset_by_admin", "user", uid,
+            new_data={"totp_enabled": False, "sessions_revoked": True, "mcp_tokens_revoked": True, "enrolment_code_issued": True},
+            cur=cur,
+        )
+    return jsonify({"ok": True, "user_id": uid, "totp_enabled": False, "enrolment_code": enrolment_code, "enrolment_code_valid_hours": 24})
+
+
+@core_bp.route("/admin/api/users/<int:uid>/clear-login-throttle", methods=["POST"])
+@require_roles(ROLE_OWNER)
+@require_recent_auth
+def api_admin_clear_login_throttle(uid: int):
+    """Owner action: lift login/MFA/re-auth throttling for one account (e.g. after a lockout attack)."""
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT email FROM users WHERE id = %s", (uid,))
+        row = cur.fetchone()
+        if not row:
+            return jsonify({"error": "User not found"}), 404
+        cleared = clear_login_throttle(cur, uid, row["email"])
+        log_audit("login_throttle_cleared", "user", uid, new_data={"rows_cleared": cleared}, cur=cur)
+    return jsonify({"ok": True, "user_id": uid, "rows_cleared": cleared})
 
 
 @core_bp.route("/admin/api/users/<int:uid>/deactivate", methods=["POST"])
 @require_roles(ROLE_OWNER)
+@require_recent_auth
 def api_admin_deactivate_user(uid: int):
     """Offboard user: mark inactive, invalidate sessions via session_version, and revoke all API/bot tokens atomically."""
+    from app.auth import revoke_user_sessions
+
     if uid == g.current_user["id"]:
         return jsonify({"error": "Cannot deactivate your own owner account"}), 400
     with db_cursor(commit=True) as cur:
@@ -591,5 +831,6 @@ def api_admin_deactivate_user(uid: int):
         cur.execute("UPDATE telegram_user_links SET is_active = FALSE WHERE user_id = %s", (uid,))
         cur.execute("UPDATE slack_user_links SET is_active = FALSE WHERE user_id = %s", (uid,))
         cur.execute("UPDATE calendar_feed_tokens SET is_active = FALSE WHERE user_id = %s", (uid,))
-    log_audit("user_deactivated", "user", uid, new_data={"status": "inactive", "tokens_revoked": True})
+        revoke_user_sessions(cur, uid)
+        log_audit("user_deactivated", "user", uid, new_data={"status": "inactive", "tokens_revoked": True}, cur=cur)
     return jsonify({"ok": True, "user_id": uid, "status": "inactive", "tokens_revoked": True})

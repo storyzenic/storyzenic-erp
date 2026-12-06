@@ -92,17 +92,65 @@
     setTimeout(function () { if (item.parentNode) item.remove(); }, 3400);
   };
 
+  var szInflight = {};
+  function szNewKey() {
+    if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    return Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  }
+
+  function szWithReauth(send) {
+    return send().then(function (resp) {
+      if (resp.status !== 403) return resp;
+      return resp.clone().json().then(function (j) {
+        if (!j || !j.reauth_required) return resp;
+        var pw = window.prompt('This action needs a recent sign-in check. Confirm your password:');
+        if (!pw) return resp;
+        var code = '';
+        if (j.totp_required) {
+          code = window.prompt('Enter your current 6-digit authenticator code:');
+          if (!code) return resp;
+        }
+        return fetch('/api/auth/reauth', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken() },
+          body: JSON.stringify({ current_password: pw, code: code })
+        }).then(function (r) {
+          if (r.ok) return send();
+          return r.json().then(function (e) {
+            if (window.szToast) window.szToast(e.error || 'Re-authentication failed', 'error');
+            return resp;
+          });
+        });
+      }).catch(function () { return resp; });
+    });
+  }
+
   window.szFetch = function (url, opts) {
     opts = opts || {};
     var headers = Object.assign({}, opts.headers || {});
     var method = (opts.method || 'GET').toUpperCase();
+    var money = false;
     if (method !== 'GET' && method !== 'HEAD') {
       headers['X-CSRF-Token'] = csrfToken();
       if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
       }
+      money = typeof opts.body === 'string' && /^\/(accounting|payroll|vendors)\/api\//.test(String(url));
     }
-    return fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+    if (!money) {
+      var send = function () { return fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers })); };
+      return method === 'GET' || method === 'HEAD' ? send() : szWithReauth(send);
+    }
+    var sig = method + ' ' + url + ' ' + opts.body;
+    if (!szInflight[sig]) {
+      if (!headers['Idempotency-Key']) headers['Idempotency-Key'] = szNewKey();
+      var base = fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+      szInflight[sig] = base;
+      var release = function () { delete szInflight[sig]; };
+      base.then(release, release);
+    }
+    return szInflight[sig].then(function (resp) { return resp.clone(); });
   };
 
   function store(k, v) {
@@ -162,7 +210,7 @@
             '<a class="sz-drop-item" href="/admin"><span>My Profile &amp; Security</span></a>' +
             '<a class="sz-drop-item" href="/calendar"><span>Master Calendar</span></a>' +
             '<a class="sz-drop-item" id="sz-user-settings-link" href="/settings" style="display:none;"><span>System Settings</span></a>' +
-            '<button class="sz-drop-item" type="button" onclick="if(window.openSzCommand)window.openSzCommand();"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
+            '<button class="sz-drop-item" type="button" data-click="openSzCommand()"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
             '<button class="sz-drop-item" type="button" id="br-theme"><span>Toggle Light / Dark</span></button>' +
             '<div class="sz-drop-div"></div>' +
             '<form method="POST" action="/logout" style="margin:0;"><input type="hidden" name="csrf_token" value="' + esc(csrfToken()) + '"><button class="sz-drop-item" type="submit" style="width:100%;color:var(--br-out);"><span>Sign Out</span>' + svg('logout', 14) + '</button></form>' +

@@ -22,16 +22,16 @@
 <div class="sz-panel active" id="tab-adapters">
   <div class="br-card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
     <div style="display:flex;gap:6px;flex-wrap:wrap;" id="cat-filters">
-      <button class="br-btn br-btn-primary" type="button" onclick="filterCat('all', this)">All ({{ connections | length }})</button>
-      <button class="br-btn" type="button" onclick="filterCat('messaging', this)">Messaging</button>
-      <button class="br-btn" type="button" onclick="filterCat('email', this)">Email &amp; Cal</button>
-      <button class="br-btn" type="button" onclick="filterCat('storage', this)">Storage &amp; Video</button>
-      <button class="br-btn" type="button" onclick="filterCat('crm', this)">CRM &amp; Forms</button>
-      <button class="br-btn" type="button" onclick="filterCat('website', this)">Website</button>
-      <button class="br-btn" type="button" onclick="filterCat('finance', this)">Finance</button>
-      <button class="br-btn" type="button" onclick="filterCat('ai', this)">AI &amp; Docs</button>
+      <button class="br-btn br-btn-primary" type="button" data-click="filterCat('all', this)">All ({{ connections | length }})</button>
+      <button class="br-btn" type="button" data-click="filterCat('messaging', this)">Messaging</button>
+      <button class="br-btn" type="button" data-click="filterCat('email', this)">Email &amp; Cal</button>
+      <button class="br-btn" type="button" data-click="filterCat('storage', this)">Storage &amp; Video</button>
+      <button class="br-btn" type="button" data-click="filterCat('crm', this)">CRM &amp; Forms</button>
+      <button class="br-btn" type="button" data-click="filterCat('website', this)">Website</button>
+      <button class="br-btn" type="button" data-click="filterCat('finance', this)">Finance</button>
+      <button class="br-btn" type="button" data-click="filterCat('ai', this)">AI &amp; Docs</button>
     </div>
-    <input class="br-input" id="prov-search" aria-label="Search integration providers" placeholder="Search 44 providers..." style="max-width:240px;" oninput="filterSearch(this.value)">
+    <input class="br-input" id="prov-search" aria-label="Search integration providers" placeholder="Search 44 providers..." style="max-width:240px;" data-input="filterSearch(this.value)">
   </div>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;" id="prov-grid">
@@ -91,7 +91,7 @@
     <div class="br-card">
       <h3 style="margin:0 0 10px;font-size:15px;">SPF / DKIM / DMARC DNS Checker</h3>
       <form id="dns-form" style="display:flex;gap:8px;margin-bottom:12px;">
-        <input class="br-input" name="domain" aria-label="Domain name" value="storyzenic.com" required>
+        <input class="br-input" name="domain" aria-label="Domain name" value="{{ default_dns_domain }}" required>
         <input class="br-input" name="dkim_selector" aria-label="DKIM selector" value="default" style="max-width:120px;">
         <button class="br-btn br-btn-primary" type="submit">Inspect DNS</button>
       </form>
@@ -105,7 +105,7 @@
         <div class="sz-field"><label>Telegram User ID</label><input class="br-input" name="telegram_user_id" required placeholder="123456789" aria-label="123456789"></div>
         <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Bind Telegram ID</button></div>
       </form>
-      <button class="br-btn" type="button" onclick="replayFramer()">Replay Sample Framer Webhook</button>
+      <button class="br-btn" type="button" data-click="replayFramer()">Replay Sample Framer Webhook</button>
     </div>
   </div>
 </div>
@@ -139,8 +139,8 @@
               <td><code>{{ p.handler_name }}</code></td>
               <td><span class="br-badge {{ 'ok' if p.is_enabled else '' }}">{{ 'Enabled' if p.is_enabled else 'Disabled' }}</span></td>
               <td style="display:flex;gap:6px;">
-                <button class="br-btn" style="padding:3px 8px;font-size:11px;" onclick="togglePlugin({{ p.id }})">Toggle</button>
-                <button class="br-btn br-btn-primary" style="padding:3px 8px;font-size:11px;" onclick="runPlugin({{ p.id }})">Run</button>
+                <button class="br-btn" style="padding:3px 8px;font-size:11px;" data-click="togglePlugin({{ p.id }})">Toggle</button>
+                <button class="br-btn br-btn-primary" style="padding:3px 8px;font-size:11px;" data-click="runPlugin({{ p.id }})">Run</button>
               </td>
             </tr>
             {% else %}
@@ -159,9 +159,9 @@
         <h3 style="margin:6px 0 0;font-size:15px;">Frame.io Review · Slack Actions · Drive / Grok / Cursor MCP Tools</h3>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="br-btn" type="button" onclick="dryRunBridge('frameio')">Test Frame.io Webhook</button>
-        <button class="br-btn" type="button" onclick="dryRunBridge('slack')">Test Slack Action</button>
-        <button class="br-btn br-btn-primary" type="button" onclick="dryRunBridge('mcp')">Verify 13 MCP Tools</button>
+        <button class="br-btn" type="button" data-click="dryRunBridge('frameio')">Test Frame.io Webhook</button>
+        <button class="br-btn" type="button" data-click="dryRunBridge('slack')">Test Slack Action</button>
+        <button class="br-btn br-btn-primary" type="button" data-click="dryRunBridge('mcp')">Verify {{ mcp_tool_count }} MCP Tools</button>
       </div>
     </div>
     <div style="font-size:12.5px;color:var(--text-secondary);">
@@ -177,6 +177,15 @@
       <form id="mcp-form" class="sz-form-grid">
         <div class="sz-field"><label>Token Label</label><input class="br-input" name="label" required placeholder="Antigravity Workspace Agent" aria-label="Antigravity Workspace Agent"></div>
         <div class="sz-field"><label>Bound User (RBAC)</label><select class="br-input" name="user_id">{% for u in users %}<option value="{{ u.id }}">{{ u.full_name }} ({{ u.role_code }})</option>{% endfor %}</select></div>
+        <div class="sz-field"><label>Expires In (days, max 365)</label><input class="br-input" name="expires_in_days" type="number" min="1" max="365" value="90" aria-label="Token expiry in days"></div>
+        <div class="sz-field"><label>Owner/Accounts-bound? Confirm your password</label><input class="br-input" name="current_password" type="password" autocomplete="current-password" aria-label="Confirm your password"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label>Allowed Tools (read-only tools are preselected)</label>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;">
+            {% for tname, tspec in mcp_tools.items() %}
+            <label><input type="checkbox" name="tool" value="{{ tname }}" {{ 'checked' if tname in mcp_read_only_tools }}> {{ tname }}{% if tspec.action != 'view' %} <span class="br-badge warn">write</span>{% endif %}</label>
+            {% endfor %}
+          </div>
+        </div>
         <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Generate MCP Token</button></div>
       </form>
       <div id="mcp-secret-box" style="margin-top:10px;font-size:12px;color:var(--brand-yellow);"></div>
@@ -186,18 +195,20 @@
       <h3 style="margin:0 0 10px;font-size:15px;">Active MCP Tokens</h3>
       <div class="br-table-wrap">
         <table class="br-table">
-          <thead><tr><th>Label</th><th>User</th><th>Prefix</th><th>Status</th><th></th></tr></thead>
+          <thead><tr><th>Label</th><th>User</th><th>Prefix</th><th>Expires</th><th>Last Used</th><th>Status</th><th></th></tr></thead>
           <tbody>
             {% for t in mcp_tokens %}
             <tr>
               <td>{{ t.label }}</td>
               <td>{{ t.user_name }} ({{ t.role_code }})</td>
-              <td><code>{{ t.token_prefix }}...</code></td>
+              <td><code>{{ t.token_prefix }}</code></td>
+              <td>{{ t.expires_at | dhaka }}</td>
+              <td>{{ t.last_used_at | dhaka }}</td>
               <td><span class="br-badge {{ 'ok' if t.is_active else 'danger' }}">{{ 'Active' if t.is_active else 'Revoked' }}</span></td>
-              <td>{% if t.is_active %}<button class="br-btn br-btn-danger" style="padding:3px 8px;font-size:11px;" onclick="revokeMcp({{ t.id }})">Revoke</button>{% endif %}</td>
+              <td>{% if t.is_active %}<button class="br-btn br-btn-danger" style="padding:3px 8px;font-size:11px;" data-click="revokeMcp({{ t.id }})">Revoke</button>{% endif %}</td>
             </tr>
             {% else %}
-            <tr><td colspan="5" class="sz-empty">No MCP tokens issued yet.</td></tr>
+            <tr><td colspan="7" class="sz-empty">No MCP tokens issued yet.</td></tr>
             {% endfor %}
           </tbody>
         </table>
@@ -212,9 +223,9 @@
         <h3 style="margin:6px 0 0;font-size:15px;">Frame.io Review · Slack Actions · Drive / Grok / Cursor MCP Tools</h3>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="br-btn" type="button" onclick="dryRunBridge('frameio')">Test Frame.io Webhook</button>
-        <button class="br-btn" type="button" onclick="dryRunBridge('slack')">Test Slack Action</button>
-        <button class="br-btn br-btn-primary" type="button" onclick="dryRunBridge('mcp')">Verify 13 MCP Tools</button>
+        <button class="br-btn" type="button" data-click="dryRunBridge('frameio')">Test Frame.io Webhook</button>
+        <button class="br-btn" type="button" data-click="dryRunBridge('slack')">Test Slack Action</button>
+        <button class="br-btn br-btn-primary" type="button" data-click="dryRunBridge('mcp')">Verify {{ mcp_tool_count }} MCP Tools</button>
       </div>
     </div>
     <div style="font-size:12.5px;color:var(--text-secondary);">
@@ -247,7 +258,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 var activeCat = 'all', searchQ = '';
 function applyFilter() {
   document.querySelectorAll('#prov-grid .prov-card').forEach(function (el) {
@@ -282,9 +293,15 @@ function saveConn(e, provider) {
     if (el.name.indexOf('cfg_') === 0) cfg[el.name.slice(4)] = el.value;
     else if (el.name.indexOf('sec_') === 0 && el.value.trim()) sec[el.name.slice(4)] = el.value.trim();
   });
+  var payload = { is_enabled: f.is_enabled.checked, sandbox_mode: f.sandbox_mode.checked, config_json: cfg, secrets: sec };
+  if (!f.sandbox_mode.checked) {
+    var pw = window.prompt('Live (non-sandbox) mode: confirm your password');
+    if (!pw) return false;
+    payload.confirm_password = pw;
+  }
   window.szFetch('/integrations/api/connections/' + provider, {
     method: 'POST',
-    body: JSON.stringify({ is_enabled: f.is_enabled.checked, sandbox_mode: f.sandbox_mode.checked, config_json: cfg, secrets: sec })
+    body: JSON.stringify(payload)
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (d.ok) { window.szToast('Saved encrypted credentials for ' + provider); location.reload(); }
     else window.szToast(d.error || 'Error', 'error');
@@ -345,9 +362,17 @@ document.getElementById('mcp-form').onsubmit = function (e) {
   var f = this;
   window.szFetch('/integrations/api/mcp-tokens', {
     method: 'POST',
-    body: JSON.stringify({ label: f.label.value, user_id: Number(f.user_id.value) })
+    body: JSON.stringify({
+      label: f.label.value,
+      user_id: Number(f.user_id.value),
+      expires_in_days: Number(f.expires_in_days.value || 90),
+      current_password: f.current_password.value,
+      allowed_tools: Array.from(f.querySelectorAll('input[name="tool"]:checked')).map(function (c) { return c.value; })
+    })
   }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d.ok) document.getElementById('mcp-secret-box').innerHTML = 'Copy token once: <code>' + window.szEsc(d.token) + '</code>';
+    f.current_password.value = '';
+    if (d.ok) { document.getElementById('mcp-secret-box').innerHTML = 'Copy token once: <code>' + window.szEsc(d.token) + '</code> (expires ' + window.szEsc(d.record.expires_at) + ')'; }
+    else { window.szToast(d.error || 'Failed to mint token', 'error'); }
   });
 };
 
@@ -357,7 +382,7 @@ function revokeMcp(id) {
 function dryRunBridge(bridge) {
   window.szFetch('/integrations/api/webhooks/dry-run', { method: 'POST', body: JSON.stringify({ bridge: bridge }) })
     .then(function (r) { return r.json(); })
-    .then(function (d) { window.szToast(d.ok ? ('Verified ' + bridge.toUpperCase() + ' bridge') : 'Failed', !d.ok); });
+    .then(function (d) { window.szToast(d.status === 'verified' ? ('Verified ' + bridge.toUpperCase() + ' bridge') : ('Not ready: ' + JSON.stringify(d.checks || d.error || {})), d.status !== 'verified'); });
 }
 
 document.addEventListener('click', function (ev) {

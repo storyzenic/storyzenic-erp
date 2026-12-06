@@ -30,7 +30,7 @@
     {% elif doc_type == 'Payslip' %}
     <a class="btn" href="/pdf/payslip/{{ payslip.id }}.pdf">Download PDF</a>
     {% endif %}
-    <button class="btn btn-primary" onclick="window.print()">Print Document</button>
+    <button class="btn btn-primary" data-click="window.print()">Print Document</button>
   </div>
   <div class="sheet">
     <div class="hdr">
@@ -59,7 +59,24 @@
         {% endfor %}
       </tbody>
     </table>
-    <p class="num tot" style="margin-top:16px;">Total: {{ invoice.currency }} {{ invoice.total_amount }} ({{ invoice.total_bdt_invoice_date }} BDT)</p>
+    <p class="num" style="margin-top:16px;">Subtotal: {{ invoice.currency }} {{ invoice.subtotal }}</p>
+    {% if invoice.vat_mode == 'local_vat' %}
+    <p class="num">VAT {{ invoice.vat_percent }}%: {{ invoice.currency }} {{ invoice.total_amount - invoice.subtotal }} ({{ invoice.vat_bdt }} BDT)</p>
+    {% else %}
+    <p class="num">VAT: 0% export zero-rated</p>
+    {% endif %}
+    <p class="num tot">Total: {{ invoice.currency }} {{ invoice.total_amount }} ({{ invoice.total_bdt_invoice_date }} BDT)</p>
+    {% if credit_notes %}
+    <h4 style="margin:14px 0 4px;">Credit Notes</h4>
+    <table>
+      <thead><tr><th>No.</th><th>Reason</th><th class="num">Amount ({{ invoice.currency }})</th><th class="num">VAT ({{ invoice.currency }})</th></tr></thead>
+      <tbody>
+        {% for cn in credit_notes %}
+        <tr><td>{{ cn.credit_note_number }}</td><td>{{ cn.reason }}</td><td class="num">{{ cn.amount_fx }}</td><td class="num">{{ cn.vat_fx }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
 
     {% elif doc_type == 'Proposal' %}
     <div style="display:flex;justify-content:space-between;font-size:13px;line-height:1.7;">
@@ -92,5 +109,6 @@
     <p class="num tot" style="margin-top:16px;">Gross: {{ payslip.gross_bdt }} · Deductions: {{ payslip.deductions_bdt }} · Net: {{ payslip.net_bdt }} BDT</p>
     {% endif %}
   </div>
+  <script src="{{ url_for('static', filename='js/csp-actions.js') }}"></script>
 </body>
 </html>

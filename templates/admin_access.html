@@ -20,7 +20,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.addEventListener('DOMContentLoaded', function () {
   var e = window.szEsc || function (s) { return String(s == null ? '' : s); };
   window.szFetch('/admin/api/access').then(function (r) { return r.json(); }).then(function (data) {

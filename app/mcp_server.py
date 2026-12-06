@@ -1,18 +1,20 @@
-"""Native StoryZenic ERP MCP Server (JSON-RPC 2.0 over /api/v1/mcp) with Token + RBAC + Audit."""
+"""Native StoryZenic ERP MCP Server (JSON-RPC 2.0 over /api/v1/mcp) with Token + RBAC + Rate Limit + Audit."""
 from __future__ import annotations
 
 import hashlib
+import json as _json
+import os
 import secrets
-from typing import Any
+from typing import Any, Callable
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from psycopg.types.json import Jsonb
 
-from app.audit import log_audit
 from app.analytics_service import compute_bi_analytics
-from app.blueprints.accounting import compute_trial_balance
+from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
 from app.rbac import has_permission
+from app.services.ledger import compute_trial_balance
 from app.utils import d2, is_valid_external_link, today_dhaka, utc_now
 
 mcp_bp = Blueprint("mcp_api", __name__)
@@ -70,7 +72,7 @@ MCP_TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "update_website_content": {
-        "description": "Update public Website Studio hero headline, subheadline, announcement banner, or project status.",
+        "description": "Stage Website Studio draft updates (hero headline, subheadline, announcement banner) for human publish review.",
         "module": "website",
         "action": "edit",
         "inputSchema": {
@@ -79,6 +81,7 @@ MCP_TOOLS: dict[str, dict[str, Any]] = {
                 "hero_headline": {"type": "string"},
                 "hero_subheadline": {"type": "string"},
                 "announcement_banner": {"type": "string"},
+                "note": {"type": "string"},
             },
         },
     },
@@ -225,231 +228,305 @@ def _authenticate_mcp_token() -> tuple[dict[str, Any] | None, dict[str, Any] | N
     return tok, user
 
 
-def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
-    if tool_name == "list_leads":
-        limit = min(100, max(1, int(args.get("limit", 25))))
-        rows = query_all(
-            "SELECT id, lead_name, brand_name, contact_email, estimated_budget, currency, stage FROM leads ORDER BY id DESC LIMIT %s",
-            (limit,),
+def _check_and_record_mcp_rate_limit(token_id: int) -> bool:
+    """Enforce per-token sliding 60-second rate limit; returns True if allowed, False if exceeded."""
+    limit = int(current_app.config.get("MCP_RATE_LIMIT_PER_MIN") or os.environ.get("MCP_RATE_LIMIT_PER_MIN", "60") or 60)
+    if limit <= 0:
+        return True
+    rl_key = f"mcp|{token_id}"
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - INTERVAL '60 seconds'",
+            (rl_key,),
         )
-        return {"leads": [dict(r) for r in rows]}
+        cnt = int(cur.fetchone()["c"] or 0)
+        if cnt >= limit:
+            return False
+        cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (rl_key,))
+    return True
 
-    if tool_name == "get_production_board":
-        stage = (args.get("stage") or "").strip()
-        editor_clause = ""
-        params: list[Any] = []
-        if user.get("designation_code") == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
-            editor_clause = "d.assigned_editor_id = %s"
-            params.append(emp["id"] if emp else -1)
-        if stage:
-            cond = f"d.stage = %s AND {editor_clause}" if editor_clause else "d.stage = %s"
-            rows = query_all(
-                f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE {cond} ORDER BY d.due_at ASC",
-                tuple([stage] + params),
-            )
-        else:
-            cond = f"WHERE {editor_clause}" if editor_clause else ""
-            rows = query_all(
-                f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id {cond} ORDER BY d.due_at ASC LIMIT 50",
-                tuple(params),
-            )
-        return {"deliverables": [dict(r) for r in rows]}
 
-    if tool_name == "get_sla_risks":
-        if user.get("designation_code") == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
-            rows = query_all(
-                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' AND d.assigned_editor_id = %s ORDER BY d.due_at ASC",
-                (emp["id"] if emp else -1,),
-            )
-        else:
-            rows = query_all(
-                "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' ORDER BY d.due_at ASC"
-            )
-        return {"at_risk_count": len(rows), "items": [dict(r) for r in rows]}
+def _tool_list_leads(args: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    limit = min(100, max(1, int(args.get("limit", 25))))
+    rows = query_all(
+        "SELECT id, lead_name, brand_name, contact_email, estimated_budget, currency, stage FROM leads ORDER BY id DESC LIMIT %s",
+        (limit,),
+    )
+    return {"leads": [dict(r) for r in rows]}
 
-    if tool_name == "get_trial_balance":
-        tb = compute_trial_balance()
-        return {
-            "total_debit": tb["total_debit"],
-            "total_credit": tb["total_credit"],
-            "difference": tb["difference"],
-            "account_count": len(tb["accounts"]),
-        }
 
-    if tool_name == "create_lead_draft":
-        lead_name = (args.get("lead_name") or "").strip()
-        if not lead_name:
-            raise ValueError("lead_name is required")
-        idem = (args.get("idempotency_key") or "").strip() or None
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO leads (lead_name, brand_name, contact_email, source, estimated_budget, currency, stage, owner_id, idempotency_key)
-                VALUES (%s, %s, %s, 'mcp_agent', %s, %s, 'new', %s, %s)
-                ON CONFLICT (idempotency_key) DO NOTHING
-                RETURNING id, lead_name, brand_name, stage
-                """,
-                (
-                    lead_name,
-                    (args.get("brand_name") or "").strip(),
-                    (args.get("contact_email") or "").strip(),
-                    d2(args.get("estimated_budget", 0)),
-                    args.get("currency", "USD"),
-                    user["id"],
-                    idem,
-                ),
-            )
-            created = cur.fetchone()
-        if created:
-            return {"created": True, "lead": dict(created)}
-        existing = query_one("SELECT id, lead_name, brand_name, stage FROM leads WHERE idempotency_key = %s", (idem,))
-        return {"created": False, "deduplicated": True, "lead": dict(existing) if existing else None}
-
-    if tool_name == "update_website_content":
-        updates = {}
-        for col in ("hero_headline", "hero_subheadline", "announcement_banner"):
-            if col in args and args[col] is not None:
-                updates[col] = str(args[col]).strip()
-        if not updates:
-            raise ValueError("Provide hero_headline, hero_subheadline, or announcement_banner")
-        sets = ", ".join(f"{k} = %s" for k in updates) + ", updated_by = %s, updated_at = %s"
-        params = list(updates.values()) + [user["id"], utc_now()]
-        with db_cursor(commit=True) as cur:
-            cur.execute(f"UPDATE website_settings SET {sets} WHERE id = 1 RETURNING hero_headline, hero_subheadline, announcement_banner", tuple(params))
-            row = cur.fetchone()
-        return {"updated": True, "settings": dict(row) if row else {}}
-
-    if tool_name == "attach_deliverable_link":
-        from app.blueprints.production import can_access_deliverable
-        did = int(args.get("deliverable_id") or 0)
-        kind = (args.get("link_kind") or "review_v").strip()
-        url = (args.get("url") or "").strip()
-        if not did or not is_valid_external_link(url) or kind not in ("raw_footage", "working_project", "review_v", "final_delivery"):
-            raise ValueError("Valid deliverable_id, link_kind, and http/https url required")
-        deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
-        if not deliv:
-            raise ValueError("Deliverable not found")
-        if not can_access_deliverable(user, deliv):
-            raise PermissionError("Forbidden: deliverable is not assigned to you")
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-                (did, kind, (args.get("version_label") or "v1").strip(), url, (args.get("access_note") or "Added via MCP").strip(), user["id"]),
-            )
-            lk = cur.fetchone()
-        return {"attached": True, "link": dict(lk)}
-
-    if tool_name == "get_client_style_memory":
-        cid = int(args.get("client_id") or 0)
+def _tool_get_production_board(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    stage = (args.get("stage") or "").strip()
+    editor_clause = ""
+    params: list[Any] = []
+    if user.get("designation_code") == "editor":
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        editor_clause = "d.assigned_editor_id = %s"
+        params.append(emp["id"] if emp else -1)
+    if stage:
+        cond = f"d.stage = %s AND {editor_clause}" if editor_clause else "d.stage = %s"
         rows = query_all(
-            "SELECT id, category, rule_title, content, source, updated_at FROM client_style_memory WHERE client_id = %s AND is_active = TRUE ORDER BY id DESC",
-            (cid,),
+            f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE {cond} ORDER BY d.due_at ASC",
+            tuple([stage] + params),
         )
-        return {"client_id": cid, "rules": [dict(r) for r in rows]}
-
-    if tool_name == "append_client_style_memory":
-        cid = int(args.get("client_id") or 0)
-        title = (args.get("rule_title") or "").strip()
-        content = (args.get("content") or "").strip()
-        cat = (args.get("category") or "editing").strip().lower()
-        if cat not in ("hook", "pacing", "fonts", "color", "audio", "brand_do_dont", "editing"):
-            cat = "editing"
-        if not cid or not title or not content:
-            raise ValueError("client_id, rule_title, and content required")
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                "INSERT INTO client_style_memory (client_id, category, rule_title, content, source, created_by) VALUES (%s, %s, %s, %s, 'mcp', %s) RETURNING *",
-                (cid, cat, title, content, user["id"]),
-            )
-            rule = cur.fetchone()
-        return {"saved": True, "rule": dict(rule)}
-
-    if tool_name == "get_editor_availability":
+    else:
+        cond = f"WHERE {editor_clause}" if editor_clause else ""
         rows = query_all(
+            f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id {cond} ORDER BY d.due_at ASC LIMIT 50",
+            tuple(params),
+        )
+    return {"deliverables": [dict(r) for r in rows]}
+
+
+def _tool_get_sla_risks(_args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    if user.get("designation_code") == "editor":
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        rows = query_all(
+            "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' AND d.assigned_editor_id = %s ORDER BY d.due_at ASC",
+            (emp["id"] if emp else -1,),
+        )
+    else:
+        rows = query_all(
+            "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' ORDER BY d.due_at ASC"
+        )
+    return {"at_risk_count": len(rows), "items": [dict(r) for r in rows]}
+
+
+def _tool_get_trial_balance(_args: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    tb = compute_trial_balance()
+    return {
+        "total_debit": tb["total_debit"],
+        "total_credit": tb["total_credit"],
+        "difference": tb["difference"],
+        "account_count": len(tb["accounts"]),
+    }
+
+
+def _tool_create_lead_draft(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    lead_name = (args.get("lead_name") or "").strip()
+    if not lead_name:
+        raise ValueError("lead_name is required")
+    idem = (args.get("idempotency_key") or "").strip() or None
+    with db_cursor(commit=True) as cur:
+        cur.execute(
             """
-            SELECT e.id, e.full_name, e.weekly_capacity_hours, e.skill_tags,
-                   COALESCE((SELECT SUM(d.estimated_hours) FROM deliverables d WHERE d.assigned_editor_id = e.id AND d.stage <> 'final_delivery'), 0) AS allocated_hours,
-                   COALESCE((SELECT ad.status FROM attendance_days ad WHERE ad.employee_id = e.id AND ad.work_date = %s LIMIT 1), 'unmarked') AS today_attendance
-            FROM employees e
-            WHERE e.status = 'active' AND e.department = 'Production'
-            ORDER BY e.full_name
+            INSERT INTO leads (lead_name, brand_name, contact_email, source, estimated_budget, currency, stage, owner_id, idempotency_key)
+            VALUES (%s, %s, %s, 'mcp_agent', %s, %s, 'new', %s, %s)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id, lead_name, brand_name, stage
             """,
-            (today_dhaka(),),
+            (
+                lead_name,
+                (args.get("brand_name") or "").strip(),
+                (args.get("contact_email") or "").strip(),
+                d2(args.get("estimated_budget", 0)),
+                args.get("currency", "USD"),
+                user["id"],
+                idem,
+            ),
         )
-        return {"editors": [dict(r) for r in rows]}
+        created = cur.fetchone()
+    if created:
+        return {"created": True, "lead": dict(created)}
+    existing = query_one("SELECT id, lead_name, brand_name, stage FROM leads WHERE idempotency_key = %s", (idem,))
+    return {"created": False, "deduplicated": True, "lead": dict(existing) if existing else None}
 
-    if tool_name == "advance_deliverable_stage":
-        from app.blueprints.production import execute_stage_transition
-        did = int(args.get("deliverable_id") or 0)
-        to_stage = (args.get("to_stage") or "").strip()
-        payload, code = execute_stage_transition(did, to_stage, user["id"], note=(args.get("note") or "Advanced via MCP").strip())
-        if code == 403:
-            raise PermissionError(payload.get("error") or "Forbidden")
-        if code >= 400:
-            raise ValueError(payload.get("error") or "Stage transition blocked")
-        return payload
 
-    if tool_name == "log_review_comment":
-        from app.blueprints.production import can_access_deliverable, parse_timecode_sec
-        did = int(args.get("deliverable_id") or 0)
-        body = (args.get("body") or "").strip()
-        if not did or not body:
-            raise ValueError("deliverable_id and body required")
-        deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
-        if not deliv:
-            raise ValueError("Deliverable not found")
-        if not can_access_deliverable(user, deliv):
-            raise PermissionError("Forbidden: deliverable is not assigned to you")
-        tc_sec, tc_lbl = parse_timecode_sec(args.get("timecode") or "00:00")
-        cat = (args.get("category") or "cut").strip().lower()
-        if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
-            cat = "general"
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                "INSERT INTO review_comments (deliverable_id, timecode_sec, timecode_label, author_type, author_id, author_name, body, category) VALUES (%s, %s, %s, 'internal', %s, %s, %s, %s) RETURNING *",
-                (did, tc_sec, tc_lbl, user["id"], user["full_name"], body, cat),
-            )
-            c = cur.fetchone()
-        return {"logged": True, "comment": dict(c)}
+def _tool_update_website_content(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """Route MCP website edits into draft_state_json + draft revision instead of overwriting live site."""
+    updates: dict[str, str] = {}
+    for col in ("hero_headline", "hero_subheadline", "announcement_banner"):
+        if col in args and args[col] is not None:
+            updates[col] = str(args[col]).strip()
+    if not updates:
+        raise ValueError("Provide hero_headline, hero_subheadline, or announcement_banner")
 
-    if tool_name == "get_analytics_summary":
-        return compute_bi_analytics(date_range=str(args.get("date_range") or "90d"), currency=str(args.get("currency") or "BDT"))
+    now = utc_now()
+    note = (args.get("note") or "Staged via MCP Agent").strip()[:200]
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT draft_state_json FROM website_settings WHERE id = 1 FOR UPDATE")
+        row = cur.fetchone()
+        existing_draft = dict((row or {}).get("draft_state_json") or {})
+        merged_draft = {**existing_draft, **updates}
+        cur.execute(
+            "UPDATE website_settings SET draft_state_json = %s, updated_by = %s, updated_at = %s WHERE id = 1",
+            (Jsonb(merged_draft), user["id"], now),
+        )
+        cur.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM website_revisions")
+        next_ver = int(cur.fetchone()["m"]) + 1
+        cur.execute(
+            "INSERT INTO website_revisions (version_number, note, snapshot_json, status, created_by) VALUES (%s, %s, %s, 'draft', %s)",
+            (next_ver, note, Jsonb(merged_draft), user["id"]),
+        )
+    return {"draft_updated": True, "requires_publish": True, "version_number": next_ver, "draft": merged_draft}
 
-    if tool_name == "list_calendar_events":
-        from datetime import timedelta
-        from app.blueprints.calendar_mod import collect_unified_events
-        now = utc_now()
-        days = min(90, max(1, int(args.get("days_ahead") or 14)))
-        events = collect_unified_events(user, now - timedelta(days=1), now + timedelta(days=days))
-        return {"events": events, "count": len(events)}
 
-    if tool_name == "create_calendar_event":
-        from datetime import timedelta
-        from app.blueprints.calendar_mod import CATEGORIES, _parse_dt
-        title = (args.get("title") or "").strip()
-        if not title:
-            raise ValueError("title is required")
-        now = utc_now()
-        start_dt = _parse_dt(args.get("start_at"), now)
-        end_dt = _parse_dt(args.get("end_at"), start_dt + timedelta(hours=1))
-        cat = (args.get("category") or "studio_event").strip()
-        if cat not in {c[0] for c in CATEGORIES}:
-            cat = "studio_event"
-        with db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO calendar_events (title, category, start_at, end_at, location_or_link, notes, created_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                RETURNING *
-                """,
-                (title, cat, start_dt, end_dt, (args.get("location_or_link") or "").strip(), (args.get("notes") or "").strip(), user["id"]),
-            )
-            ev = cur.fetchone()
-        return {"created": True, "event": dict(ev)}
+def _tool_attach_deliverable_link(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    from app.blueprints.production import can_access_deliverable
 
-    raise KeyError(f"Unknown tool: {tool_name}")
+    did = int(args.get("deliverable_id") or 0)
+    kind = (args.get("link_kind") or "review_v").strip()
+    url = (args.get("url") or "").strip()
+    if not did or not is_valid_external_link(url) or kind not in ("raw_footage", "working_project", "review_v", "final_delivery"):
+        raise ValueError("Valid deliverable_id, link_kind, and http/https url required")
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
+    if not deliv:
+        raise ValueError("Deliverable not found")
+    if not can_access_deliverable(user, deliv):
+        raise PermissionError("Forbidden: deliverable is not assigned to you")
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+            (did, kind, (args.get("version_label") or "v1").strip(), url, (args.get("access_note") or "Added via MCP").strip(), user["id"]),
+        )
+        lk = cur.fetchone()
+    return {"attached": True, "link": dict(lk)}
+
+
+def _tool_get_client_style_memory(args: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    cid = int(args.get("client_id") or 0)
+    rows = query_all(
+        "SELECT id, category, rule_title, content, source, updated_at FROM client_style_memory WHERE client_id = %s AND is_active = TRUE ORDER BY id DESC",
+        (cid,),
+    )
+    return {"client_id": cid, "rules": [dict(r) for r in rows]}
+
+
+def _tool_append_client_style_memory(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    cid = int(args.get("client_id") or 0)
+    title = (args.get("rule_title") or "").strip()
+    content = (args.get("content") or "").strip()
+    cat = (args.get("category") or "editing").strip().lower()
+    if cat not in ("hook", "pacing", "fonts", "color", "audio", "brand_do_dont", "editing"):
+        cat = "editing"
+    if not cid or not title or not content:
+        raise ValueError("client_id, rule_title, and content required")
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "INSERT INTO client_style_memory (client_id, category, rule_title, content, source, created_by) VALUES (%s, %s, %s, %s, 'mcp', %s) RETURNING *",
+            (cid, cat, title, content, user["id"]),
+        )
+        rule = cur.fetchone()
+    return {"saved": True, "rule": dict(rule)}
+
+
+def _tool_get_editor_availability(_args: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    rows = query_all(
+        """
+        SELECT e.id, e.full_name, e.weekly_capacity_hours, e.skill_tags,
+               COALESCE((SELECT SUM(d.estimated_hours) FROM deliverables d WHERE d.assigned_editor_id = e.id AND d.stage <> 'final_delivery'), 0) AS allocated_hours,
+               COALESCE((SELECT ad.status FROM attendance_days ad WHERE ad.employee_id = e.id AND ad.work_date = %s LIMIT 1), 'unmarked') AS today_attendance
+        FROM employees e
+        WHERE e.status = 'active' AND e.department = 'Production'
+        ORDER BY e.full_name
+        """,
+        (today_dhaka(),),
+    )
+    return {"editors": [dict(r) for r in rows]}
+
+
+def _tool_advance_deliverable_stage(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    from app.blueprints.production import execute_stage_transition
+
+    did = int(args.get("deliverable_id") or 0)
+    to_stage = (args.get("to_stage") or "").strip()
+    payload, code = execute_stage_transition(did, to_stage, user["id"], note=(args.get("note") or "Advanced via MCP").strip())
+    if code == 403:
+        raise PermissionError(payload.get("error") or "Forbidden")
+    if code >= 400:
+        raise ValueError(payload.get("error") or "Stage transition blocked")
+    return payload
+
+
+def _tool_log_review_comment(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    from app.blueprints.production import can_access_deliverable, parse_timecode_sec
+
+    did = int(args.get("deliverable_id") or 0)
+    body = (args.get("body") or "").strip()
+    if not did or not body:
+        raise ValueError("deliverable_id and body required")
+    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (did,))
+    if not deliv:
+        raise ValueError("Deliverable not found")
+    if not can_access_deliverable(user, deliv):
+        raise PermissionError("Forbidden: deliverable is not assigned to you")
+    tc_sec, tc_lbl = parse_timecode_sec(args.get("timecode") or "00:00")
+    cat = (args.get("category") or "cut").strip().lower()
+    if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
+        cat = "general"
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "INSERT INTO review_comments (deliverable_id, timecode_sec, timecode_label, author_type, author_id, author_name, body, category) VALUES (%s, %s, %s, 'internal', %s, %s, %s, %s) RETURNING *",
+            (did, tc_sec, tc_lbl, user["id"], user["full_name"], body, cat),
+        )
+        c = cur.fetchone()
+    return {"logged": True, "comment": dict(c)}
+
+
+def _tool_get_analytics_summary(args: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    return compute_bi_analytics(date_range=str(args.get("date_range") or "90d"), currency=str(args.get("currency") or "BDT"))
+
+
+def _tool_list_calendar_events(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    from datetime import timedelta
+    from app.blueprints.calendar_mod import collect_unified_events
+
+    now = utc_now()
+    days = min(90, max(1, int(args.get("days_ahead") or 14)))
+    events = collect_unified_events(user, now - timedelta(days=1), now + timedelta(days=days))
+    return {"events": events, "count": len(events)}
+
+
+def _tool_create_calendar_event(args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    from datetime import timedelta
+    from app.blueprints.calendar_mod import CATEGORIES, _parse_dt
+
+    title = (args.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required")
+    now = utc_now()
+    start_dt = _parse_dt(args.get("start_at"), now)
+    end_dt = _parse_dt(args.get("end_at"), start_dt + timedelta(hours=1))
+    cat = (args.get("category") or "studio_event").strip()
+    if cat not in {c[0] for c in CATEGORIES}:
+        cat = "studio_event"
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO calendar_events (title, category, start_at, end_at, location_or_link, notes, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (title, cat, start_dt, end_dt, (args.get("location_or_link") or "").strip(), (args.get("notes") or "").strip(), user["id"]),
+        )
+        ev = cur.fetchone()
+    return {"created": True, "event": dict(ev)}
+
+
+_MCP_HANDLERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
+    "list_leads": _tool_list_leads,
+    "get_production_board": _tool_get_production_board,
+    "get_sla_risks": _tool_get_sla_risks,
+    "get_trial_balance": _tool_get_trial_balance,
+    "create_lead_draft": _tool_create_lead_draft,
+    "update_website_content": _tool_update_website_content,
+    "attach_deliverable_link": _tool_attach_deliverable_link,
+    "get_client_style_memory": _tool_get_client_style_memory,
+    "append_client_style_memory": _tool_append_client_style_memory,
+    "get_editor_availability": _tool_get_editor_availability,
+    "advance_deliverable_stage": _tool_advance_deliverable_stage,
+    "log_review_comment": _tool_log_review_comment,
+    "get_analytics_summary": _tool_get_analytics_summary,
+    "list_calendar_events": _tool_list_calendar_events,
+    "create_calendar_event": _tool_create_calendar_event,
+}
+
+
+def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    handler = _MCP_HANDLERS.get(tool_name)
+    if not handler:
+        raise KeyError(f"Unknown tool: {tool_name}")
+    return handler(args, user)
 
 
 @mcp_bp.route("/api/v1/mcp", methods=["POST"])
@@ -459,6 +536,12 @@ def mcp_endpoint():
     rpc_id = payload.get("id")
     if not tok or not user:
         return jsonify({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32001, "message": "Unauthorized or invalid MCP Bearer token"}}), 401
+
+    if not _check_and_record_mcp_rate_limit(tok["id"]):
+        resp = jsonify({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32029, "message": "MCP token rate limit exceeded"}})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = "60"
+        return resp
 
     method = payload.get("method", "")
     params = payload.get("params") or {}
@@ -513,7 +596,6 @@ def mcp_endpoint():
                 actor_id=user["id"],
                 source="mcp",
             )
-            import json as _json
             return jsonify({
                 "jsonrpc": "2.0",
                 "id": rpc_id,

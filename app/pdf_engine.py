@@ -1,10 +1,20 @@
 """Branded PDF Print Engine (Frappe-pattern server-side PDF generator via fpdf2)."""
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from pathlib import Path
 from fpdf import FPDF
+
+from app.utils import d2
+
+MAX_PDF_ROWS = 200
+
+
+def _clip(pdf: "FPDF", val: Any, limit: int) -> str:
+    text = pdf.t(val)
+    return text if len(text) <= limit else text[: max(0, limit - 1)] + "…" if pdf.unicode_ready else text[:limit]
 
 FONTS_DIR = Path(__file__).resolve().parent.parent / "static" / "fonts"
 
@@ -100,7 +110,7 @@ class _StoryZenicPDF(FPDF):
         self.cell(0, 8, self.t(f"StoryZenic Digital ERP | Generated Document | Page {self.page_no()}"), align="C")
 
 
-def build_invoice_pdf(invoice: dict[str, Any], client_rec: dict[str, Any], lines: list[dict[str, Any]], payments: list[dict[str, Any]]) -> bytes:
+def build_invoice_pdf(invoice: dict[str, Any], client_rec: dict[str, Any], lines: list[dict[str, Any]], payments: list[dict[str, Any]], credit_notes: list[dict[str, Any]] | None = None) -> bytes:
     pdf = _StoryZenicPDF(f"INVOICE {invoice.get('invoice_number', '')}")
     pdf.add_page()
 
@@ -108,9 +118,9 @@ def build_invoice_pdf(invoice: dict[str, Any], client_rec: dict[str, Any], lines
     pdf.set_base_font("B", 13)
     pdf.cell(0, 7, pdf.t(f"Invoice #{invoice['invoice_number']}"), new_x="LMARGIN", new_y="NEXT")
     pdf.set_base_font("", 9.5)
-    pdf.cell(95, 5, pdf.t(f"Bill To: {client_rec.get('company_name', '')}"))
+    pdf.cell(95, 5, _clip(pdf, f"Bill To: {client_rec.get('company_name', '')}", 48))
     pdf.cell(0, 5, pdf.t(f"Status: {str(invoice.get('status', '')).upper()}"), new_x="LMARGIN", new_y="NEXT", align="R")
-    pdf.cell(95, 5, pdf.t(f"Email: {client_rec.get('primary_email', '')}"))
+    pdf.cell(95, 5, _clip(pdf, f"Email: {client_rec.get('primary_email', '')}", 48))
     pdf.cell(0, 5, pdf.t(f"Issue: {invoice.get('issue_date')} | Due: {invoice.get('due_date')}"), new_x="LMARGIN", new_y="NEXT", align="R")
     pdf.cell(95, 5, pdf.t(f"Currency: {invoice.get('currency')} (FX: {invoice.get('fx_rate_to_bdt')})"))
     pdf.cell(0, 5, pdf.t(f"Milestone: {invoice.get('milestone_type')}"), new_x="LMARGIN", new_y="NEXT", align="R")
@@ -124,25 +134,53 @@ def build_invoice_pdf(invoice: dict[str, Any], client_rec: dict[str, Any], lines
     pdf.cell(35, 7, "Line Total", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_base_font("", 9)
-    for ln in lines or [{"description": f"{invoice.get('milestone_type', 'Studio').title()} Billing", "qty": 1, "unit_price": invoice.get("total_amount"), "line_total": invoice.get("total_amount")}]:
+    for ln in (lines or [])[:MAX_PDF_ROWS] or [{"description": f"{invoice.get('milestone_type', 'Studio').title()} Billing", "qty": 1, "unit_price": invoice.get("total_amount"), "line_total": invoice.get("total_amount")}]:
         pdf.cell(105, 6.5, pdf.t(ln.get("description", ""))[:58], border="B")
         pdf.cell(20, 6.5, pdf.t(ln.get("qty", 1)), border="B", align="R")
         pdf.cell(30, 6.5, pdf.t(ln.get("unit_price", 0)), border="B", align="R")
         pdf.cell(35, 6.5, pdf.t(ln.get("line_total", 0)), border="B", align="R", new_x="LMARGIN", new_y="NEXT")
 
     pdf.ln(4)
+    ccy = invoice.get("currency")
+    pdf.set_base_font("", 9.5)
+    pdf.cell(155, 6, pdf.t(f"Subtotal ({ccy}):"), align="R")
+    pdf.cell(35, 6, pdf.t(f"{invoice.get('subtotal')}"), align="R", new_x="LMARGIN", new_y="NEXT")
+    vat_mode = invoice.get("vat_mode") or "export_zero_rated"
+    if vat_mode == "local_vat":
+        vat_fx = d2(d2(invoice.get("total_amount")) - d2(invoice.get("subtotal")))
+        pdf.cell(155, 6, pdf.t(f"VAT {invoice.get('vat_percent')}% ({ccy}):"), align="R")
+        pdf.cell(35, 6, pdf.t(f"{vat_fx}"), align="R", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(155, 6, "VAT (BDT):", align="R")
+        pdf.cell(35, 6, pdf.t(f"{invoice.get('vat_bdt')} BDT"), align="R", new_x="LMARGIN", new_y="NEXT")
+    else:
+        pdf.cell(155, 6, "VAT:", align="R")
+        pdf.cell(35, 6, "0% export zero-rated", align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.set_base_font("B", 11)
-    pdf.cell(155, 7, pdf.t(f"Total ({invoice.get('currency')}):"), align="R")
+    pdf.cell(155, 7, pdf.t(f"Total ({ccy}):"), align="R")
     pdf.cell(35, 7, pdf.t(f"{invoice.get('total_amount')}"), align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.set_base_font("", 9.5)
     pdf.cell(155, 6, "Booked BDT Equivalent:", align="R")
     pdf.cell(35, 6, pdf.t(f"{invoice.get('total_bdt_invoice_date')} BDT"), align="R", new_x="LMARGIN", new_y="NEXT")
+    credited = sum((d2(c.get("amount_fx")) for c in (credit_notes or []) if c.get("refund_channel") == "ar_credit"), Decimal("0.00"))
+    paid = sum((d2(p.get("amount_received_fx")) for p in (payments or [])), Decimal("0.00"))
+    if credit_notes:
+        pdf.ln(3)
+        _section_heading(pdf, "Credit Notes")
+        pdf.set_base_font("", 9)
+        for cn in credit_notes[:MAX_PDF_ROWS]:
+            pdf.cell(0, 6, pdf.t(f"{cn.get('credit_note_number')} | {ccy} {cn.get('amount_fx')} (VAT {cn.get('vat_fx') or 0}) | {cn.get('refund_channel')} | {cn.get('reason', '')}")[:120], new_x="LMARGIN", new_y="NEXT")
+        pdf.set_base_font("", 9.5)
+    balance = max(Decimal("0.00"), d2(d2(invoice.get("total_amount")) - paid - credited))
+    if str(invoice.get("status")) != "voided":
+        pdf.set_base_font("B", 10)
+        pdf.cell(155, 7, pdf.t(f"Balance Due ({ccy}):"), align="R")
+        pdf.cell(35, 7, pdf.t(f"{balance}"), align="R", new_x="LMARGIN", new_y="NEXT")
 
     if payments:
         pdf.ln(5)
         _section_heading(pdf, "Recorded Settlements")
         pdf.set_base_font("", 9)
-        for p in payments:
+        for p in payments[:MAX_PDF_ROWS]:
             pdf.cell(0, 6, pdf.t(f"{p['payment_date']} | {p['channel']} | {p['currency_received']} {p['amount_received_fx']} -> {p['actual_bdt_received']} BDT (Ref: {p.get('reference_code') or '-'})"), new_x="LMARGIN", new_y="NEXT")
 
     return bytes(pdf.output())
@@ -154,11 +192,11 @@ def build_proposal_pdf(proposal: dict[str, Any], lead: dict[str, Any], items: li
 
     pdf.set_text_color(20, 24, 32)
     pdf.set_base_font("B", 13)
-    pdf.cell(0, 7, pdf.t(proposal.get("title", "Production Proposal")), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, _clip(pdf, proposal.get("title", "Production Proposal"), 90), new_x="LMARGIN", new_y="NEXT")
     pdf.set_base_font("", 9.5)
-    pdf.cell(95, 5, pdf.t(f"Prepared For: {lead.get('brand_name') or lead.get('lead_name', '')}"))
+    pdf.cell(95, 5, _clip(pdf, f"Prepared For: {lead.get('brand_name') or lead.get('lead_name', '')}", 48))
     pdf.cell(0, 5, pdf.t(f"Status: {str(proposal.get('status', '')).upper()}"), new_x="LMARGIN", new_y="NEXT", align="R")
-    pdf.cell(95, 5, pdf.t(f"Contact: {lead.get('lead_name', '')} ({lead.get('contact_email', '')})"))
+    pdf.cell(95, 5, _clip(pdf, f"Contact: {lead.get('lead_name', '')} ({lead.get('contact_email', '')})", 52))
     pdf.cell(0, 5, pdf.t(f"Billing Type: {proposal.get('billing_type')} | SLA: {proposal.get('sla_turnaround_hours')}h"), new_x="LMARGIN", new_y="NEXT", align="R")
     pdf.cell(95, 5, pdf.t(f"Deliverables / Mo: {proposal.get('monthly_deliverables')} | Revisions: {proposal.get('included_revisions')}"))
     pdf.cell(0, 5, pdf.t(f"Deposit: {proposal.get('deposit_percent')}%"), new_x="LMARGIN", new_y="NEXT", align="R")
@@ -172,10 +210,18 @@ def build_proposal_pdf(proposal: dict[str, Any], lead: dict[str, Any], items: li
     pdf.cell(30, 7, "Amount", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
 
     pdf.set_base_font("", 9)
-    for it in items:
-        qty = it.get("qty", 1)
-        unit = it.get("unit_price", 0)
-        amt = round(float(qty) * float(unit), 2)
+    for it in (items or [])[:MAX_PDF_ROWS]:
+        if not isinstance(it, dict):
+            continue
+        try:
+            qty_d = Decimal(str(it.get("qty", 1)))
+            unit_d = Decimal(str(it.get("unit_price", 0)))
+            if not (qty_d.is_finite() and unit_d.is_finite()):
+                raise InvalidOperation
+        except (InvalidOperation, ValueError, TypeError):
+            qty_d, unit_d = Decimal("0"), Decimal("0")
+        qty, unit = qty_d, unit_d
+        amt = (qty_d * unit_d).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         pdf.cell(110, 6.5, pdf.t(it.get("description", ""))[:60], border="B")
         pdf.cell(20, 6.5, pdf.t(qty), border="B", align="R")
         pdf.cell(30, 6.5, pdf.t(unit), border="B", align="R")

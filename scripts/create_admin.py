@@ -20,17 +20,26 @@ if str(ROOT) not in sys.path:
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from werkzeug.security import generate_password_hash
 
+from app.password_policy import BOOTSTRAP_MIN_LENGTH, validate_password
 from migrate import get_database_url
 
 
-def create_owner_account(email: str, full_name: str, password: str, database_url: str | None = None) -> int:
+def create_owner_account(
+    email: str,
+    full_name: str,
+    password: str,
+    database_url: str | None = None,
+    force_pw_change: bool = False,
+) -> int:
     email_clean = (email or "").strip().lower()
     if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
         raise ValueError("A valid email address is required.")
-    if len(password or "") < 12:
-        raise ValueError("Owner password must be at least 12 characters long.")
+    policy_error = validate_password(password, email=email_clean, full_name=full_name, min_length=BOOTSTRAP_MIN_LENGTH)
+    if policy_error:
+        raise ValueError(f"Owner password rejected: {policy_error}")
     if not (full_name or "").strip():
         raise ValueError("Full name is required.")
 
@@ -47,11 +56,11 @@ def create_owner_account(email: str, full_name: str, password: str, database_url
             pw_hash = generate_password_hash(password, method="scrypt")
             cur.execute(
                 """
-                INSERT INTO users (email, password_hash, full_name, designation_id, status)
-                VALUES (%s, %s, %s, %s, 'active')
+                INSERT INTO users (email, password_hash, full_name, designation_id, status, force_pw_change)
+                VALUES (%s, %s, %s, %s, 'active', %s)
                 RETURNING id
                 """,
-                (email_clean, pw_hash, full_name.strip(), desig["id"]),
+                (email_clean, pw_hash, full_name.strip(), desig["id"], bool(force_pw_change)),
             )
             uid = cur.fetchone()["id"]
             cur.execute(
@@ -59,8 +68,18 @@ def create_owner_account(email: str, full_name: str, password: str, database_url
                 INSERT INTO employees (user_id, employee_code, full_name, work_email, department, employment_type, attendance_mode)
                 VALUES (%s, %s, %s, %s, 'Executive', 'in_house', 'remote')
                 ON CONFLICT (employee_code) DO NOTHING
+                RETURNING id
                 """,
                 (uid, f"SZ-OWNER-{uid}", full_name.strip(), email_clean),
+            )
+            if cur.fetchone() is None:
+                raise RuntimeError(f"Employee code SZ-OWNER-{uid} already exists; refusing to create an owner without an employee record.")
+            cur.execute(
+                """
+                INSERT INTO audit_log (actor_id, actor_email, action, entity_type, entity_id, new_data, ip_address, source)
+                VALUES (NULL, 'cli', 'owner_account_created', 'user', %s, %s, '', 'cli')
+                """,
+                (str(uid), Jsonb({"email": email_clean, "force_pw_change": force_pw_change})),
             )
         conn.commit()
     return uid
@@ -72,6 +91,7 @@ def main() -> int:
     parser.add_argument("--email", required=True, help="Owner work email")
     parser.add_argument("--name", required=True, help="Owner full name")
     parser.add_argument("--from-env", action="store_true", help="Read password from ADMIN_INITIAL_PASSWORD env var")
+    parser.add_argument("--no-force", action="store_true", help="Do not require a password change at first sign-in")
     args = parser.parse_args()
 
     if args.from_env:
@@ -84,12 +104,15 @@ def main() -> int:
             return 1
 
     try:
-        uid = create_owner_account(args.email, args.name, pw)
-    except Exception as exc:
+        uid = create_owner_account(args.email, args.name, pw, force_pw_change=not args.no_force)
+    except (ValueError, RuntimeError, psycopg.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     print(f"Created Owner account id={uid} email={args.email.strip().lower()}")
+    if not args.no_force:
+        print("The Owner must choose a new password at first sign-in.")
+    print("Reminder: Owner/Accounts/PM sign-ins require two-factor authentication; enrol an authenticator app on first login.")
     return 0
 
 

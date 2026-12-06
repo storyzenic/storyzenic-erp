@@ -19,12 +19,23 @@ ALLOWED_TAGS = [
     "div", "span",
 ]
 
-ALLOWED_ATTRS = {
-    "*": ["class"],
-    "a": ["href", "title", "target", "rel"],
-    "th": ["align"],
-    "td": ["align"],
-}
+ALLOWED_CLASSES = {"sz-chk"}
+_LANG_CLASS_RE = re.compile(r"^language-[a-z0-9+#_-]{1,24}$")
+
+
+def _allow_attribute(tag: str, name: str, value: str) -> bool:
+    """Per-attribute allow-list: class values are restricted to a tiny wiki-safe set (no app UI classes)."""
+    if name == "class":
+        tokens = value.split()
+        return bool(tokens) and all(t in ALLOWED_CLASSES or _LANG_CLASS_RE.match(t) for t in tokens)
+    if name in ("href", "title"):
+        return tag == "a"
+    if name == "align":
+        return tag in ("th", "td")
+    return False
+
+
+ALLOWED_ATTRS = _allow_attribute
 
 ALLOWED_PROTOCOLS = ["http", "https", "mailto"]
 
@@ -63,6 +74,8 @@ def render_sop_markdown(raw_md: str) -> dict[str, Any]:
         strip=True,
     )
 
+    cleaned = re.sub(r"<a\b", '<a target="_blank" rel="noopener noreferrer"', cleaned)
+
     # Inject stable heading IDs for auto-TOC & build TOC list
     toc: list[dict[str, Any]] = []
     seen_ids: dict[str, int] = {}
@@ -74,7 +87,7 @@ def render_sop_markdown(raw_md: str) -> dict[str, Any]:
         base = _slugify(plain)
         count = seen_ids.get(base, 0) + 1
         seen_ids[base] = count
-        hid = base if count == 1 else f"{base}-{count}"
+        hid = "sop-" + (base if count == 1 else f"{base}-{count}")
         if level in (2, 3) and plain:
             toc.append({"level": level, "id": hid, "text": plain})
         return f"<h{level} id=\"{hid}\">{inner}</h{level}>"
@@ -109,7 +122,7 @@ def render_sop_markdown(raw_md: str) -> dict[str, Any]:
     cleaned = re.sub(r"<blockquote>(.*?)</blockquote>", _style_callout, cleaned, flags=re.DOTALL)
 
     return {
-        "html": Markup(cleaned),
+        "html": Markup(cleaned),  # noqa: S704 - output of bleach.clean with a strict allow-list  # nosec B704  # output of bleach.clean with a strict allow-list
         "toc": toc,
         "read_minutes": read_minutes,
         "word_count": words,

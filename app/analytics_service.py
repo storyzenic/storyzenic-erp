@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from app.db import query_all, query_one
+from app.safe_input import sql_identifier
 from app.settings_engine import get_setting
 
 
@@ -23,175 +24,66 @@ def _period_start(date_range: str) -> datetime | None:
     return None
 
 
-def _conv(amount_bdt: float, currency: str, usd_rate: float) -> float:
-    if (currency or "BDT").upper() == "USD":
-        return round(amount_bdt / max(1.0, usd_rate), 2)
-    return round(amount_bdt, 2)
-
-
-def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict[str, Any]:
-    """Compute executive, financial, burn-rate, production, CRM, and people telemetry."""
-    curr = "USD" if (currency or "BDT").upper() == "USD" else "BDT"
-    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = 'USD' ORDER BY effective_date DESC LIMIT 1")
-    usd_rate = float(fx_row["rate_to_bdt"]) if fx_row and fx_row["rate_to_bdt"] else 120.0
-    since_dt = _period_start(date_range)
-    since_date = since_dt.date() if since_dt else None
-    burn_threshold = float(get_setting("clients", "burn_over_servicing_percent", 85))
-
-    inv_date_filter = "AND i.issue_date >= %s" if since_date else ""
-    inv_params: tuple = (since_date,) if since_date else ()
-    pay_date_filter = "AND ip.payment_date >= %s" if since_date else ""
-    pay_params: tuple = (since_date,) if since_date else ()
-    pi_date_filter = "AND pi.created_at >= %s" if since_dt else ""
-    pi_params: tuple = (since_dt,) if since_dt else ()
-    deliv_filter = "AND d.created_at >= %s" if since_dt else ""
-    deliv_params: tuple = (since_dt,) if since_dt else ()
-
-    mrr_row = query_one(
-        """
-        SELECT COALESCE(SUM(
-            cv.monthly_fee * COALESCE((SELECT rate_to_bdt FROM fx_rates f WHERE f.currency = cv.currency ORDER BY f.effective_date DESC LIMIT 1), 1)
-        ), 0) AS mrr_bdt
-        FROM contracts c
-        JOIN contract_versions cv ON cv.contract_id = c.id AND cv.version_number = c.current_version
-        WHERE c.status = 'active' AND cv.billing_type = 'retainer'
-        """
+def cash_collected_bdt(since_date=None):
+    """Settled collections net of posted cash refunds. The figure is collections, not operating cash."""
+    pay_filter = "AND payment_date >= %s" if since_date else ""
+    cn_filter = "AND je.entry_date >= %s" if since_date else ""
+    params: tuple = (since_date,) if since_date else ()
+    pay = query_one(
+        f"SELECT COALESCE(SUM(actual_bdt_received), 0) AS bdt FROM payments WHERE status <> 'voided' {pay_filter}",  # nosec B608
+        params,
     )
-    mrr_bdt = float(mrr_row["mrr_bdt"] or 0) if mrr_row else 0.0
-
-    rev_row = query_one(
-        f"SELECT COALESCE(SUM(i.total_bdt_invoice_date), 0) AS total_rev_bdt FROM invoices i WHERE i.status NOT IN ('voided', 'draft') {inv_date_filter}",
-        inv_params,
+    refund = query_one(
+        f"""
+        SELECT COALESCE(SUM(cn.refund_actual_bdt), 0) AS bdt
+        FROM credit_notes cn
+        JOIN journal_entries je ON je.id = cn.journal_entry_id
+        WHERE cn.refund_channel <> 'ar_credit' AND je.status = 'posted' {cn_filter}
+        """,  # nosec B608
+        params,
     )
-    cn_date_filter = "AND cn.created_at >= %s" if since_dt else ""
-    cn_params: tuple = (since_dt,) if since_dt else ()
-    cn_row = query_one(
-        f"SELECT COALESCE(SUM(cn.amount_bdt), 0) AS total_cn_bdt FROM credit_notes cn WHERE 1=1 {cn_date_filter}",
-        cn_params,
-    )
-    rev_bdt = float(Decimal(str((rev_row or {}).get("total_rev_bdt") or 0)) - Decimal(str((cn_row or {}).get("total_cn_bdt") or 0)))
+    return Decimal(str((pay or {}).get("bdt") or 0)) - Decimal(str((refund or {}).get("bdt") or 0))
 
-    cash_row = query_one(
-        f"SELECT COALESCE(SUM(ip.actual_bdt_received), 0) AS cash_bdt FROM payments ip WHERE ip.status <> 'voided' {pay_date_filter}",
-        pay_params,
-    )
-    cash_bdt = float(cash_row["cash_bdt"] or 0) if cash_row else 0.0
 
-    bookings_row = query_one(
-        """
-        SELECT COALESCE(SUM(
-            pr.total_amount * COALESCE((SELECT rate_to_bdt FROM fx_rates f WHERE f.currency = pr.currency ORDER BY f.effective_date DESC LIMIT 1), 1)
-        ), 0) AS booked_bdt
-        FROM proposals pr
-        WHERE pr.status IN ('accepted', 'converted')
-        """
-    )
-    booked_bdt = float(bookings_row["booked_bdt"] or 0) if bookings_row else 0.0
-
-    ar_row = query_one(
-        """
-        SELECT COALESCE(SUM(GREATEST(
-            i.total_bdt_invoice_date
+def open_ar_bdt_sql(alias: str = "i") -> str:
+    """Open AR per invoice in BDT = invoice-date BDT minus the AR actually relieved in the GL minus AR credit notes."""
+    alias = sql_identifier(alias)
+    return f"""GREATEST(
+            0,
+            {alias}.total_bdt_invoice_date
             - COALESCE((
-                SELECT SUM(p.amount_received_fx * i.fx_rate_to_bdt)
-                FROM payments p WHERE p.invoice_id = i.id AND p.status = 'posted'
+                SELECT SUM(jl.credit_bdt)
+                FROM payments p
+                JOIN journal_lines jl ON jl.journal_entry_id = p.journal_entry_id
+                JOIN accounts ar ON ar.id = jl.account_id AND ar.code = '1100'
+                WHERE p.invoice_id = {alias}.id AND p.status = 'posted'
             ), 0)
             - COALESCE((
                 SELECT SUM(cn.amount_bdt)
-                FROM credit_notes cn WHERE cn.invoice_id = i.id AND cn.refund_channel = 'ar_credit'
-            ), 0),
-            0
-        )), 0) AS open_ar_bdt
-        FROM invoices i
-        WHERE i.status IN ('sent', 'partial')
-        """
-    )
-    open_ar_bdt = float(ar_row["open_ar_bdt"] or 0) if ar_row else 0.0
+                FROM credit_notes cn WHERE cn.invoice_id = {alias}.id AND cn.refund_channel = 'ar_credit'
+            ), 0)
+        )"""  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
 
-    pay_row = query_one(
-        f"SELECT COALESCE(SUM(pi.amount_bdt), 0) AS total_pay_bdt FROM pay_items pi WHERE pi.status <> 'voided' {pi_date_filter}",
-        pi_params,
-    )
-    pay_bdt = float(pay_row["total_pay_bdt"] or 0) if pay_row else 0.0
-    pay_pct_of_rev = round((pay_bdt / rev_bdt) * 100, 1) if rev_bdt > 0 else 0.0
 
-    prod_stats = query_one(
-        f"""
-        SELECT
-            COUNT(*) AS total_deliv,
-            COUNT(*) FILTER (WHERE d.stage = 'final_delivery') AS delivered,
-            COUNT(*) FILTER (WHERE d.stage = 'final_delivery' AND (d.delivered_at IS NULL OR d.delivered_at <= d.due_at)) AS on_time,
-            COALESCE(AVG(d.revision_count), 0) AS avg_revisions,
-            COALESCE(AVG(GREATEST(0, (EXTRACT(EPOCH FROM (d.delivered_at - d.footage_received_at)) - COALESCE(d.sla_paused_seconds, 0)) / 3600.0)) FILTER (WHERE d.delivered_at IS NOT NULL), 0) AS avg_internal_tat,
-            COALESCE(AVG(COALESCE(d.sla_paused_seconds, 0) / 3600.0), 0) AS avg_wait_hours
-        FROM deliverables d
-        WHERE 1=1 {deliv_filter}
-        """,
-        deliv_params,
-    )
-    on_time_rate = round((prod_stats["on_time"] / prod_stats["delivered"]) * 100, 1) if prod_stats and prod_stats["delivered"] else 100.0
+DHAKA_TODAY_SQL = "(NOW() AT TIME ZONE 'Asia/Dhaka')::date"
+PAY_COST_SOURCES_SQL = "pi.source_type IN ('project', 'bonus')"
+PAY_COST_DATE_SQL = "COALESCE(pi.approved_at, pi.created_at)"
 
-    att_filter = "WHERE work_date >= %s" if since_date else ""
-    att_params: tuple = (since_date,) if since_date else ()
-    att_stats = query_one(
-        f"""
-        SELECT
-            COUNT(*) AS total_days,
-            COUNT(*) FILTER (WHERE status IN ('present', 'late', 'half_day')) AS attended_days,
-            COUNT(*) FILTER (WHERE status = 'present') AS on_time_days,
-            COALESCE(SUM(ot_minutes), 0) / 60.0 AS total_ot
-        FROM attendance_days
-        {att_filter}
-        """,
-        att_params,
-    )
-    att_rate = round((att_stats["attended_days"] / att_stats["total_days"]) * 100, 1) if att_stats and att_stats["total_days"] else 100.0
-    punctuality_rate = round((att_stats["on_time_days"] / att_stats["attended_days"]) * 100, 1) if att_stats and att_stats["attended_days"] else 100.0
 
-    # 1. Client Profitability Matrix + Burn Rate (respects date_range across sub-tables)
-    d3_filter = "AND d3.created_at >= %s" if since_dt else ""
-    d4_filter = "AND d4.created_at >= %s" if since_dt else ""
-    profit_params = inv_params + pi_params + deliv_params + deliv_params
-    profit_rows = query_all(
-        f"""
-        SELECT c.id, c.company_name, c.billing_currency,
-               COALESCE((SELECT SUM(i.total_bdt_invoice_date) FROM invoices i WHERE i.client_id = c.id AND i.status <> 'voided' {inv_date_filter}), 0) AS rev_bdt,
-               COALESCE((SELECT SUM(pi.amount_bdt) FROM pay_items pi JOIN projects p2 ON p2.id = pi.project_id WHERE p2.client_id = c.id AND pi.status <> 'voided' {pi_date_filter}), 0) AS cost_bdt,
-               COALESCE((SELECT SUM(p3.sold_hours) FROM projects p3 WHERE p3.client_id = c.id AND p3.status = 'active'), 0) AS sold_hours,
-               COALESCE((SELECT SUM(GREATEST(d3.logged_hours, d3.estimated_hours * CASE WHEN d3.stage='final_delivery' THEN 1.0 ELSE 0.5 END)) FROM deliverables d3 WHERE d3.client_id = c.id {d3_filter}), 0) AS consumed_hours,
-               COALESCE((SELECT COUNT(*) FROM deliverables d4 WHERE d4.client_id = c.id {d4_filter}), 0) AS deliv_count
-        FROM clients c
-        ORDER BY rev_bdt DESC
-        """,
-        profit_params,
-    )
-    client_profitability = []
-    for r in profit_rows:
-        r_bdt = float(r["rev_bdt"] or 0)
-        c_bdt = float(r["cost_bdt"] or 0)
-        margin_bdt = r_bdt - c_bdt
-        margin_pct = round((margin_bdt / r_bdt) * 100, 1) if r_bdt > 0 else (100.0 if margin_bdt > 0 else 0.0)
-        sold = float(r["sold_hours"] or 0)
-        consumed = float(r["consumed_hours"] or 0)
-        burn_pct = round((consumed / sold) * 100, 1) if sold > 0 else 0.0
-        eff_rate = round(_conv(r_bdt, curr, usd_rate) / max(1.0, consumed), 2) if consumed > 0 else 0.0
-        client_profitability.append({
-            "client_id": r["id"],
-            "company_name": r["company_name"],
-            "revenue": _conv(r_bdt, curr, usd_rate),
-            "rev_bdt": round(r_bdt, 2),
-            "cost": _conv(c_bdt, curr, usd_rate),
-            "margin": _conv(margin_bdt, curr, usd_rate),
-            "margin_pct": margin_pct,
-            "sold_hours": round(sold, 1),
-            "consumed_hours": round(consumed, 1),
-            "burn_pct": burn_pct,
-            "over_servicing": burn_pct >= burn_threshold,
-            "effective_hourly_rate": eff_rate,
-            "deliverables": r["deliv_count"],
-        })
+def _conv(amount_bdt: Any, currency: str, usd_rate: Any) -> float:
+    """Convert a BDT amount for display with Decimal arithmetic; only the final rounded value becomes a float."""
+    amount = Decimal(str(amount_bdt or 0))
+    if (currency or "BDT").upper() == "USD":
+        rate = Decimal(str(usd_rate or 0))
+        if rate <= 0:
+            return float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        return float((amount / rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
-    # 2. Retainer Health & Burn-Rate Monitor
+
+def compute_retainer_health() -> dict[str, Any]:
+    """Lightweight retainer burn-rate monitor (used by /clients without running the full BI computation)."""
+    burn_threshold = float(get_setting("clients", "burn_over_servicing_percent", 85))
     retainer_rows = query_all(
         """
         SELECT c.id AS contract_id, c.contract_code, cl.company_name, cv.currency, cv.monthly_fee,
@@ -228,22 +120,222 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
         retainer_health.append(item)
         if alert:
             over_servicing_alerts.append(item)
+    return {"retainer_health": retainer_health, "over_servicing_alerts": over_servicing_alerts}
+
+
+def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict[str, Any]:
+    """Compute executive, financial, burn-rate, production, CRM, and people telemetry."""
+    fx_row = query_one("SELECT rate_to_bdt FROM fx_rates WHERE currency = 'USD' AND effective_date <= (NOW() AT TIME ZONE 'Asia/Dhaka')::date ORDER BY effective_date DESC LIMIT 1")
+    usd_rate = Decimal(str(fx_row["rate_to_bdt"])) if fx_row and fx_row["rate_to_bdt"] else None
+    fx_warnings: list[str] = []
+    curr = "USD" if (currency or "BDT").upper() == "USD" else "BDT"
+    if curr == "USD" and not usd_rate:
+        curr = "BDT"
+        fx_warnings.append("No USD FX rate configured; figures are shown in BDT.")
+    usd_rate = usd_rate or Decimal("1")
+    since_dt = _period_start(date_range)
+    since_date = since_dt.date() if since_dt else None
+    burn_threshold = float(get_setting("clients", "burn_over_servicing_percent", 85))
+
+    inv_date_filter = "AND i.issue_date >= %s" if since_date else ""
+    inv_params: tuple = (since_date,) if since_date else ()
+    pi_date_filter = f"AND {PAY_COST_DATE_SQL} >= %s" if since_dt else ""
+    pi_params: tuple = (since_dt,) if since_dt else ()
+    deliv_filter = "AND d.created_at >= %s" if since_dt else ""
+    deliv_params: tuple = (since_dt,) if since_dt else ()
+
+    fx_lateral = """
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN {ccy} = 'BDT' THEN 1::numeric ELSE (
+                SELECT f.rate_to_bdt FROM fx_rates f
+                WHERE f.currency = {ccy} AND f.effective_date <= (NOW() AT TIME ZONE 'Asia/Dhaka')::date ORDER BY f.effective_date DESC LIMIT 1
+            ) END AS rate
+        ) fxr
+    """
+    mrr_row = query_one(
+        f"""
+        SELECT COALESCE(SUM(cv.monthly_fee * fxr.rate) FILTER (WHERE fxr.rate IS NOT NULL), 0) AS mrr_bdt,
+               COUNT(*) FILTER (WHERE fxr.rate IS NULL) AS missing_fx
+        FROM contracts c
+        JOIN contract_versions cv ON cv.contract_id = c.id AND cv.version_number = c.current_version
+        {fx_lateral.format(ccy="cv.currency")}
+        WHERE c.status = 'active' AND cv.billing_type = 'retainer'
+        """  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+    )
+    mrr_bdt = float(mrr_row["mrr_bdt"] or 0) if mrr_row else 0.0
+    if mrr_row and int(mrr_row["missing_fx"] or 0):
+        fx_warnings.append(f"{int(mrr_row['missing_fx'])} active retainer contract(s) excluded from MRR: missing FX rate.")
+
+    rev_row = query_one(
+        f"SELECT COALESCE(SUM(i.total_bdt_invoice_date - i.vat_bdt), 0) AS total_rev_bdt FROM invoices i WHERE i.status IN ('sent', 'partial', 'paid') {inv_date_filter}",  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        inv_params,
+    )
+    cn_row = query_one(
+        f"""
+        SELECT COALESCE(SUM(cn.amount_bdt - cn.vat_bdt), 0) AS total_cn_bdt
+        FROM credit_notes cn JOIN invoices i ON i.id = cn.invoice_id
+        WHERE i.status <> 'voided' {inv_date_filter}
+        """,  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        inv_params,
+    )
+    rev_bdt = float(Decimal(str((rev_row or {}).get("total_rev_bdt") or 0)) - Decimal(str((cn_row or {}).get("total_cn_bdt") or 0)))
+
+    cash_bdt = float(cash_collected_bdt(since_date))
+
+    bookings_row = query_one(
+        f"""
+        SELECT COALESCE(SUM(pr.total_amount * fxr.rate) FILTER (WHERE fxr.rate IS NOT NULL), 0) AS booked_bdt,
+               COUNT(*) FILTER (WHERE fxr.rate IS NULL) AS missing_fx
+        FROM proposals pr
+        {fx_lateral.format(ccy="pr.currency")}
+        WHERE pr.status IN ('accepted', 'converted')
+        """  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+    )
+    booked_bdt = float(bookings_row["booked_bdt"] or 0) if bookings_row else 0.0
+    if bookings_row and int(bookings_row["missing_fx"] or 0):
+        fx_warnings.append(f"{int(bookings_row['missing_fx'])} accepted proposal(s) excluded from bookings: missing FX rate.")
+
+    ar_row = query_one(
+        f"""
+        SELECT COALESCE(SUM({open_ar_bdt_sql("i")}), 0) AS open_ar_bdt
+        FROM invoices i
+        WHERE i.status IN ('sent', 'partial')
+        """  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+    )
+    open_ar_bdt = float(ar_row["open_ar_bdt"] or 0) if ar_row else 0.0
+
+    pay_row = query_one(
+        f"SELECT COALESCE(SUM(pi.amount_bdt), 0) AS total_pay_bdt FROM pay_items pi WHERE pi.status IN ('approved', 'accrued', 'paid') AND {PAY_COST_SOURCES_SQL} {pi_date_filter}",  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        pi_params,
+    )
+    pay_bdt = float(pay_row["total_pay_bdt"] or 0) if pay_row else 0.0
+    pay_pct_of_rev = round((pay_bdt / rev_bdt) * 100, 1) if rev_bdt > 0 else 0.0
+
+    prod_stats = query_one(
+        f"""
+        SELECT
+            COUNT(*) AS total_deliv,
+            COUNT(*) FILTER (WHERE d.stage = 'final_delivery') AS delivered,
+            COUNT(*) FILTER (WHERE d.stage = 'final_delivery' AND (d.delivered_at IS NULL OR d.delivered_at <= d.due_at)) AS on_time,
+            COALESCE(AVG(d.revision_count), 0) AS avg_revisions,
+            COALESCE(AVG(GREATEST(0, (EXTRACT(EPOCH FROM (d.delivered_at - d.footage_received_at)) - COALESCE(d.sla_paused_seconds, 0)) / 3600.0)) FILTER (WHERE d.delivered_at IS NOT NULL), 0) AS avg_internal_tat,
+            COALESCE(AVG(COALESCE(d.sla_paused_seconds, 0) / 3600.0), 0) AS avg_wait_hours
+        FROM deliverables d
+        WHERE 1=1 {deliv_filter}
+        """,  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        deliv_params,
+    )
+    on_time_rate = round((prod_stats["on_time"] / prod_stats["delivered"]) * 100, 1) if prod_stats and prod_stats["delivered"] else 100.0
+
+    att_filter = "WHERE work_date >= %s" if since_date else ""
+    att_params: tuple = (since_date,) if since_date else ()
+    att_stats = query_one(
+        f"""
+        SELECT
+            COUNT(*) AS total_days,
+            COUNT(*) FILTER (WHERE status IN ('present', 'late', 'half_day')) AS attended_days,
+            COUNT(*) FILTER (WHERE status = 'present') AS on_time_days,
+            COALESCE(SUM(ot_minutes), 0) / 60.0 AS total_ot
+        FROM attendance_days
+        {att_filter}
+        """,  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        att_params,
+    )
+    att_rate = round((att_stats["attended_days"] / att_stats["total_days"]) * 100, 1) if att_stats and att_stats["total_days"] else 100.0
+    punctuality_rate = round((att_stats["on_time_days"] / att_stats["attended_days"]) * 100, 1) if att_stats and att_stats["attended_days"] else 100.0
+
+    # 1. Client Profitability Matrix + Burn Rate (respects date_range across sub-tables)
+    d3_filter = "AND d3.created_at >= %s" if since_dt else ""
+    d4_filter = "AND d4.created_at >= %s" if since_dt else ""
+    profit_params = inv_params + inv_params + pi_params + deliv_params + deliv_params
+    profit_rows = query_all(
+        f"""
+        SELECT c.id, c.company_name, c.billing_currency,
+               COALESCE((SELECT SUM(i.total_bdt_invoice_date - i.vat_bdt) FROM invoices i WHERE i.client_id = c.id AND i.status IN ('sent', 'partial', 'paid') {inv_date_filter}), 0)
+               - COALESCE((SELECT SUM(cn.amount_bdt - cn.vat_bdt) FROM credit_notes cn JOIN invoices ci ON ci.id = cn.invoice_id
+                           WHERE ci.client_id = c.id AND ci.status <> 'voided' {inv_date_filter.replace("i.", "ci.")}), 0) AS rev_bdt,
+               COALESCE((SELECT SUM(pi.amount_bdt) FROM pay_items pi JOIN projects p2 ON p2.id = pi.project_id WHERE p2.client_id = c.id AND pi.status IN ('approved', 'accrued', 'paid') AND {PAY_COST_SOURCES_SQL} {pi_date_filter}), 0) AS cost_bdt,
+               COALESCE((SELECT SUM(p3.sold_hours) FROM projects p3 WHERE p3.client_id = c.id AND p3.status = 'active'), 0) AS sold_hours,
+               COALESCE((SELECT SUM(GREATEST(d3.logged_hours, d3.estimated_hours * CASE WHEN d3.stage='final_delivery' THEN 1.0 ELSE 0.5 END)) FROM deliverables d3 WHERE d3.client_id = c.id {d3_filter}), 0) AS consumed_hours,
+               COALESCE((SELECT COUNT(*) FROM deliverables d4 WHERE d4.client_id = c.id {d4_filter}), 0) AS deliv_count
+        FROM clients c
+        ORDER BY rev_bdt DESC
+        """,  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
+        profit_params,
+    )
+    client_profitability = []
+    for r in profit_rows:
+        r_bdt = float(r["rev_bdt"] or 0)
+        c_bdt = float(r["cost_bdt"] or 0)
+        margin_bdt = r_bdt - c_bdt
+        margin_pct = round((margin_bdt / r_bdt) * 100, 1) if r_bdt > 0 else (100.0 if margin_bdt > 0 else 0.0)
+        sold = float(r["sold_hours"] or 0)
+        consumed = float(r["consumed_hours"] or 0)
+        burn_pct = round((consumed / sold) * 100, 1) if sold > 0 else 0.0
+        eff_rate = round(_conv(r_bdt, curr, usd_rate) / max(1.0, consumed), 2) if consumed > 0 else 0.0
+        client_profitability.append({
+            "client_id": r["id"],
+            "company_name": r["company_name"],
+            "revenue": _conv(r_bdt, curr, usd_rate),
+            "rev_bdt": round(r_bdt, 2),
+            "cost": _conv(c_bdt, curr, usd_rate),
+            "margin": _conv(margin_bdt, curr, usd_rate),
+            "margin_pct": margin_pct,
+            "sold_hours": round(sold, 1),
+            "consumed_hours": round(consumed, 1),
+            "burn_pct": burn_pct,
+            "over_servicing": burn_pct >= burn_threshold,
+            "effective_hourly_rate": eff_rate,
+            "deliverables": r["deliv_count"],
+        })
+
+    # 2. Retainer Health & Burn-Rate Monitor
+    _retainer = compute_retainer_health()
+    retainer_health = _retainer["retainer_health"]
+    over_servicing_alerts = _retainer["over_servicing_alerts"]
 
     # 3. Bookings vs Earned vs Cash Collected (+90-Day Forward Forecast)
-    rev_cash_months = query_all(
+    earned_map = {
+        r["ym"]: float(r["earned_bdt"] or 0)
+        for r in query_all(
+            """
+            SELECT to_char(issue_date, 'YYYY-MM') AS ym,
+                   COALESCE(SUM(total_bdt_invoice_date - vat_bdt), 0) AS earned_bdt
+            FROM invoices WHERE status IN ('sent', 'partial', 'paid')
+            GROUP BY ym
+            """
+        )
+    }
+    for r in query_all(
         """
-        SELECT to_char(issue_date, 'YYYY-MM') AS ym,
-               COALESCE(SUM(total_bdt_invoice_date), 0) AS earned_bdt
-        FROM invoices WHERE status <> 'voided'
-        GROUP BY ym ORDER BY ym
+        SELECT to_char(je.entry_date, 'YYYY-MM') AS ym,
+               COALESCE(SUM(cn.amount_bdt - cn.vat_bdt), 0) AS cn_bdt
+        FROM credit_notes cn
+        JOIN invoices i ON i.id = cn.invoice_id
+        JOIN journal_entries je ON je.id = cn.journal_entry_id
+        WHERE i.status <> 'voided' AND je.status = 'posted'
+        GROUP BY ym
         """
-    )
+    ):
+        earned_map[r["ym"]] = earned_map.get(r["ym"], 0.0) - float(r["cn_bdt"] or 0)
+    rev_cash_months = [{"ym": ym, "earned_bdt": earned_map[ym]} for ym in sorted(earned_map)]
     cash_months = {
         r["ym"]: float(r["cash_bdt"] or 0)
         for r in query_all(
-            "SELECT to_char(payment_date, 'YYYY-MM') AS ym, COALESCE(SUM(actual_bdt_received), 0) AS cash_bdt FROM payments WHERE status <> 'voided' GROUP BY ym ORDER BY ym"
+            "SELECT to_char(payment_date, 'YYYY-MM') AS ym, COALESCE(SUM(actual_bdt_received), 0) AS cash_bdt FROM payments WHERE status <> 'voided' GROUP BY ym"
         )
     }
+    for r in query_all(
+        """
+        SELECT to_char(je.entry_date, 'YYYY-MM') AS ym,
+               COALESCE(SUM(cn.refund_actual_bdt), 0) AS refund_bdt
+        FROM credit_notes cn
+        JOIN journal_entries je ON je.id = cn.journal_entry_id
+        WHERE cn.refund_channel <> 'ar_credit' AND je.status = 'posted'
+        GROUP BY ym
+        """
+    ):
+        cash_months[r["ym"]] = cash_months.get(r["ym"], 0.0) - float(r["refund_bdt"] or 0)
     bookings_vs_earned = []
     for rm in rev_cash_months[-6:]:
         ym = rm["ym"]
@@ -272,44 +364,46 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
 
     # 4. AR Aging (Detailed Buckets)
     aging_rows = query_all(
-        """
+        f"""
         SELECT
             CASE
-                WHEN CURRENT_DATE <= due_date THEN 'Current'
-                WHEN CURRENT_DATE - due_date <= 30 THEN '1-30 Days'
-                WHEN CURRENT_DATE - due_date <= 60 THEN '31-60 Days'
+                WHEN {DHAKA_TODAY_SQL} <= due_date THEN 'Current'
+                WHEN {DHAKA_TODAY_SQL} - due_date <= 30 THEN '1-30 Days'
+                WHEN {DHAKA_TODAY_SQL} - due_date <= 60 THEN '31-60 Days'
                 ELSE '60+ Days'
             END AS bucket,
-            COALESCE(SUM(GREATEST(
-                total_bdt_invoice_date
-                - COALESCE((
-                    SELECT SUM(p.amount_received_fx * invoices.fx_rate_to_bdt)
-                    FROM payments p WHERE p.invoice_id = invoices.id AND p.status = 'posted'
-                ), 0)
-                - COALESCE((
-                    SELECT SUM(cn.amount_bdt)
-                    FROM credit_notes cn WHERE cn.invoice_id = invoices.id AND cn.refund_channel = 'ar_credit'
-                ), 0),
-                0
-            )), 0) AS amount_bdt
+            COALESCE(SUM({open_ar_bdt_sql("invoices")}), 0) AS amount_bdt
         FROM invoices
         WHERE status IN ('sent', 'partial')
         GROUP BY bucket
-        """
+        """  # nosec B608  # fragments are module literals or an identifier-validated alias; values bound, see docs/security/SQL_REVIEW.md
     )
     aging = [{"bucket": a["bucket"], "amount": _conv(float(a["amount_bdt"] or 0), curr, usd_rate), "amount_bdt": float(a["amount_bdt"] or 0)} for a in aging_rows]
 
-    # 5. FX Gain / Loss Trend
-    fx_rows = query_all(
+    # 5. FX Gain / Loss Trend (settlements and cash refunds; positive is a gain, matching payments.fx_gain_loss_bdt)
+    fx_map: dict[str, float] = {}
+    for r in query_all(
         """
         SELECT to_char(payment_date, 'YYYY-MM') AS ym,
                COALESCE(SUM(fx_gain_loss_bdt), 0) AS net_fx_bdt
         FROM payments
         WHERE status <> 'voided'
-        GROUP BY ym ORDER BY ym
+        GROUP BY ym
         """
-    )
-    fx_trend = [{"period": r["ym"], "net_fx_bdt": round(float(r["net_fx_bdt"] or 0), 2)} for r in fx_rows]
+    ):
+        fx_map[r["ym"]] = float(r["net_fx_bdt"] or 0)
+    for r in query_all(
+        """
+        SELECT to_char(je.entry_date, 'YYYY-MM') AS ym,
+               COALESCE(SUM(cn.refund_fx_diff_bdt), 0) AS refund_fx_bdt
+        FROM credit_notes cn
+        JOIN journal_entries je ON je.id = cn.journal_entry_id
+        WHERE cn.refund_channel <> 'ar_credit' AND je.status = 'posted'
+        GROUP BY ym
+        """
+    ):
+        fx_map[r["ym"]] = fx_map.get(r["ym"], 0.0) + float(r["refund_fx_bdt"] or 0)
+    fx_trend = [{"period": ym, "net_fx_bdt": round(fx_map[ym], 2)} for ym in sorted(fx_map)]
 
     # 6. Editor Efficiency Leaderboard (Internal TAT excludes Client-Wait Pause)
     editor_rows = query_all(
@@ -370,7 +464,8 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
     return {
         "currency": curr,
         "date_range": date_range,
-        "usd_rate": usd_rate,
+        "usd_rate": float(usd_rate),
+        "fx_warnings": fx_warnings,
         "burn_threshold": burn_threshold,
         "kpis": {
             "mrr_bdt": round(mrr_bdt, 2),

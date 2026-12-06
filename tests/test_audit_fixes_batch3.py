@@ -57,7 +57,7 @@ def test_db_cursor_savepoints_preserve_atomicity_and_utc_timezone(app):
 
 
 def test_live_oauth_callback_and_refresh_use_real_exchange(app, client, monkeypatch):
-    csrf = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     monkeypatch.setenv("ALLOW_MOCK_OAUTH", "false")
 
     with app.app_context():

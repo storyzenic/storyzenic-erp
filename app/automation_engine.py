@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 from typing import Any
+from urllib.parse import urlparse
 
 from psycopg.types.json import Jsonb
 
@@ -87,16 +88,22 @@ def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: 
     idem = f"auto:{rule['id']}:{run_id}"
 
     if action == "notify_slack":
-        NotificationAdapter.send_slack(cfg.get("channel", "#studio-ops"), text, idempotency_key=idem)
+        NotificationAdapter.send_slack(cfg.get("channel", ""), text, idempotency_key=idem)
     elif action == "notify_discord":
-        NotificationAdapter.send_discord(cfg.get("channel", "production"), text, idempotency_key=idem)
+        NotificationAdapter.send_discord(cfg.get("channel", ""), text, idempotency_key=idem)
     elif action == "notify_telegram":
-        NotificationAdapter.send_telegram(cfg.get("chat_id", "ops"), text, idempotency_key=idem)
+        NotificationAdapter.send_telegram(cfg.get("chat_id", ""), text, idempotency_key=idem)
     elif action == "send_email":
-        NotificationAdapter.send_email(cfg.get("to_email", "ops@storyzenic.com"), cfg.get("subject") or rule["name"], text, idempotency_key=idem)
+        to_email = (cfg.get("to_email") or "").strip()
+        if not to_email:
+            raise ValueError("send_email action requires action_config.to_email")
+        NotificationAdapter.send_email(to_email, cfg.get("subject") or rule["name"], text, idempotency_key=idem)
     elif action == "create_activity":
         entity_type = cfg.get("entity_type") or payload.get("entity_type") or "lead"
-        entity_id = int(cfg.get("entity_id") or payload.get("entity_id") or payload.get("lead_id") or payload.get("deliverable_id") or payload.get("invoice_id") or 1)
+        raw_entity_id = cfg.get("entity_id") or payload.get("entity_id") or payload.get("lead_id") or payload.get("deliverable_id") or payload.get("invoice_id")
+        if not raw_entity_id:
+            raise ValueError("create_activity requires an entity_id in the rule config or event payload")
+        entity_id = int(raw_entity_id)
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
@@ -131,15 +138,11 @@ def _execute_rule_action(rule: dict[str, Any], payload: dict[str, Any], run_id: 
             if status_code >= 400:
                 raise RuntimeError(f"Webhook returned HTTP {status_code}")
         else:
+            if urlparse(url).scheme not in ("http", "https") or not urlparse(url).hostname:
+                raise ValueError("webhook_post requires an http(s) URL")
             record_integration_event("automation_webhook", rule["trigger_event"], {"url": url, "payload": payload}, idempotency_key=idem, status="queued")
+            return "recorded"
 
-    push_notification(
-        title=f"Workflow Executed: {rule['name']}",
-        body=text[:200],
-        link="/admin#automations",
-        severity="info",
-        role_code="owner",
-    )
     return "succeeded"
 
 
@@ -156,16 +159,25 @@ def execute_automation_run(run_id: int, allow_live_http: bool = False) -> dict[s
         outcome = _execute_rule_action(rule, run["payload_json"] or {}, run_id, allow_live_http=allow_live_http)
         if outcome == "queued":
             return {"ok": True, "status": "queued", "run_id": run_id}
+        note = RECORDED_ONLY_NOTE if outcome == "recorded" else ""
         with db_cursor(commit=True) as cur:
             cur.execute(
-                "UPDATE automation_runs SET status = 'succeeded', executed_at = %s, last_error = '' WHERE id = %s",
-                (now, run_id),
+                "UPDATE automation_runs SET status = 'succeeded', executed_at = %s, last_error = %s WHERE id = %s",
+                (now, note, run_id),
             )
         return {"ok": True, "status": "succeeded", "run_id": run_id}
     except Exception as exc:
         retries = int(run["retry_count"] or 0) + 1
         new_status = "dead_letter" if retries >= 3 else "retrying"
         next_retry = None if new_status == "dead_letter" else (now + timedelta(minutes=5 * retries))
+        if new_status == "dead_letter":
+            push_notification(
+                title=f"Workflow Failed: {rule['name']}",
+                body=str(exc)[:200],
+                link="/admin#automations",
+                severity="danger",
+                role_code="owner",
+            )
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
@@ -178,7 +190,17 @@ def execute_automation_run(run_id: int, allow_live_http: bool = False) -> dict[s
         return {"ok": False, "status": new_status, "error": str(exc)}
 
 
-def trigger_automations(trigger_event: str, payload: dict[str, Any], idempotency_key_base: str | None = None) -> list[int]:
+RECORDED_ONLY_NOTE = "Webhook event recorded only (not delivered): set action_config.live_http=true to send it"
+INLINE_RUN_LEASE_MINUTES = 5
+RUN_CLAIM_LEASE_MINUTES = 10
+
+
+def trigger_automations(
+    trigger_event: str,
+    payload: dict[str, Any],
+    idempotency_key_base: str | None = None,
+    execute_inline: bool = True,
+) -> list[int]:
     if trigger_event not in SUPPORTED_TRIGGERS:
         return []
     rules = query_all(
@@ -190,35 +212,55 @@ def trigger_automations(trigger_event: str, payload: dict[str, Any], idempotency
         if not matches_condition(rule.get("condition_json"), payload):
             continue
         idem = f"{idempotency_key_base}:rule:{rule['id']}" if idempotency_key_base else None
+        if idem and query_one(
+            "SELECT 1 AS seen FROM automation_runs WHERE idempotency_key = %s UNION ALL SELECT 1 FROM automation_run_tombstones WHERE idempotency_key = %s LIMIT 1",
+            (idem, idem),
+        ):
+            continue
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
-                INSERT INTO automation_runs (rule_id, trigger_event, idempotency_key, payload_json, status)
-                VALUES (%s, %s, %s, %s, 'queued')
+                INSERT INTO automation_runs (rule_id, trigger_event, idempotency_key, payload_json, status, next_retry_at)
+                VALUES (%s, %s, %s, %s, 'queued', %s)
                 ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING id
                 """,
-                (rule["id"], trigger_event, idem, Jsonb(payload)),
+                (
+                    rule["id"],
+                    trigger_event,
+                    idem,
+                    Jsonb(payload),
+                    (utc_now() + timedelta(minutes=INLINE_RUN_LEASE_MINUTES)) if execute_inline else None,
+                ),
             )
             inserted = cur.fetchone()
         if inserted:
             run_ids.append(inserted["id"])
-            execute_automation_run(inserted["id"])
+            if execute_inline:
+                execute_automation_run(inserted["id"])
     return run_ids
 
 
 def process_pending_automation_runs() -> dict[str, int]:
     now = utc_now()
-    rows = query_all(
-        """
-        SELECT id FROM automation_runs
-        WHERE status IN ('queued', 'retrying')
-          AND (next_retry_at IS NULL OR next_retry_at <= %s)
-        ORDER BY id ASC
-        LIMIT 50
-        """,
-        (now,),
-    )
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE automation_runs
+            SET next_retry_at = %s
+            WHERE id IN (
+                SELECT id FROM automation_runs
+                WHERE status IN ('queued', 'retrying')
+                  AND (next_retry_at IS NULL OR next_retry_at <= %s)
+                ORDER BY id ASC
+                LIMIT 50
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id
+            """,
+            (now + timedelta(minutes=RUN_CLAIM_LEASE_MINUTES), now),
+        )
+        rows = sorted(cur.fetchall(), key=lambda r: r["id"])
     succeeded = 0
     dead_lettered = 0
     for r in rows:

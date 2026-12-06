@@ -5,18 +5,31 @@ import re
 
 from flask import Blueprint, g, jsonify, request
 
+from app.approvals import create_approval_request
+from app.db import query_one
+from app.entity_access import can_access_entity
 from app.rbac import ROLE_OWNER, has_permission, require_login
 from app.settings_engine import (
     MODULE_DEFAULTS,
+    can_read_module_settings,
+    VALID_CUSTOM_FIELD_ENTITIES,
     get_custom_fields,
     get_custom_values,
     get_module_settings,
     save_custom_values,
     save_module_settings,
+    split_financial_settings,
+    toggle_custom_field,
     upsert_custom_field,
+    validate_module_settings,
 )
+from app.utils import get_json_object
 
 settings_bp = Blueprint("settings_api", __name__)
+
+
+def _can_modify_module_settings(user: dict, module_key: str) -> bool:
+    return user["designation_code"] == ROLE_OWNER or has_permission(user, module_key, "approve")
 
 
 @settings_bp.route("/settings/api/<module_key>", methods=["GET", "POST"])
@@ -26,7 +39,7 @@ def api_module_settings(module_key: str):
         return jsonify({"error": f"Unknown module_key: {module_key}"}), 404
     user = g.current_user
     if request.method == "GET":
-        if user["designation_code"] != ROLE_OWNER and not has_permission(user, module_key, "view") and not has_permission(user, "admin", "view"):
+        if not can_read_module_settings(user, module_key):
             return jsonify({"error": "Forbidden"}), 403
         entity_map = {"crm": "lead", "clients": "client", "contracts": "contract", "projects": "project", "production": "deliverable", "assets": "asset", "helpdesk": "ticket"}
         req_etype = (request.args.get("entity_type") or "").strip()
@@ -38,61 +51,80 @@ def api_module_settings(module_key: str):
             "custom_fields": get_custom_fields(etype) if etype else [],
         })
 
-    # SZ-010: Only Owner or users with admin.approve may modify module settings (blocks editors disabling controls)
-    if user["designation_code"] != ROLE_OWNER and not has_permission(user, "admin", "approve"):
-        return jsonify({"error": "Forbidden: Owner or admin.approve permission required to modify settings"}), 403
-    data = request.get_json(silent=True) or {}
+    if not _can_modify_module_settings(user, module_key):
+        return jsonify({"error": f"Forbidden: Owner or {module_key}.approve permission required to modify these settings"}), 403
+    data = get_json_object()
     updates = data.get("settings") if isinstance(data.get("settings"), dict) else data
     try:
-        updated = save_module_settings(module_key, updates, user["id"])
+        validated = validate_module_settings(module_key, updates)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    return jsonify({"ok": True, "module_key": module_key, "settings": updated})
+    immediate, financial = split_financial_settings(module_key, validated)
+    pending_id = None
+    if financial:
+        pending_id = create_approval_request(
+            entity_type="module_settings",
+            entity_id=None,
+            action_type="setting_change",
+            payload={"module_key": module_key, "settings": financial},
+            reason=f"Financial setting change: {module_key}.{', '.join(sorted(financial))}",
+            creator_id=user["id"],
+        )
+    if immediate:
+        save_module_settings(module_key, immediate, user["id"])
+    body = {"ok": True, "module_key": module_key, "settings": get_module_settings(module_key)}
+    if pending_id is not None:
+        body["pending_approval_id"] = pending_id
+        body["pending_settings"] = sorted(financial)
+        return jsonify(body), 202
+    return jsonify(body)
 
 
 @settings_bp.route("/settings/api/custom-fields", methods=["GET", "POST"])
 @require_login
 def api_custom_fields():
     user = g.current_user
+    if user["designation_code"] == "client":
+        return jsonify({"error": "Forbidden"}), 403
     if request.method == "GET":
         etype = (request.args.get("entity_type") or "lead").strip()
+        if etype not in VALID_CUSTOM_FIELD_ENTITIES:
+            return jsonify({"error": f"Unsupported entity_type: {etype}"}), 400
         return jsonify({"ok": True, "fields": get_custom_fields(etype)})
 
-    if user["designation_code"] not in (ROLE_OWNER, "pm", "accounts"):
+    if not has_permission(user, "admin", "create"):
         return jsonify({"error": "Forbidden"}), 403
-    data = request.get_json(silent=True) or {}
-    etype = (data.get("entity_type") or "").strip()
-    label = (data.get("label") or "").strip()
-    if etype not in ("lead", "client", "contract", "project", "deliverable", "asset", "ticket") or not label:
+    data = get_json_object()
+    etype = str(data.get("entity_type") or "").strip()
+    label = str(data.get("label") or "").strip()
+    if etype not in VALID_CUSTOM_FIELD_ENTITIES or not label:
         return jsonify({"error": "Valid entity_type and label required"}), 400
-    fkey = re.sub(r"[^a-z0-9_]", "_", (data.get("field_key") or label).lower()).strip("_")
-    ftype = (data.get("field_type") or "text").strip().lower()
+    fkey = re.sub(r"[^a-z0-9_]", "_", str(data.get("field_key") or label).lower()).strip("_")[:60]
+    ftype = str(data.get("field_type") or "text").strip().lower()
     if ftype not in ("text", "number", "select", "date", "boolean", "url"):
         return jsonify({"error": f"Invalid field_type '{ftype}'"}), 400
-    fld = upsert_custom_field(
-        entity_type=etype,
-        field_key=fkey,
-        label=label,
-        field_type=ftype,
-        options_json=data.get("options_json") or [],
-        is_required=bool(data.get("is_required", False)),
-    )
+    try:
+        fld = upsert_custom_field(
+            entity_type=etype,
+            field_key=fkey,
+            label=label,
+            field_type=ftype,
+            options_json=data.get("options_json") or [],
+            is_required=bool(data.get("is_required", False)),
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "field": fld}), 201
 
 
 @settings_bp.route("/settings/api/custom-fields/<int:field_id>/toggle", methods=["POST"])
 @require_login
 def api_toggle_custom_field(field_id: int):
-    if g.current_user["designation_code"] not in (ROLE_OWNER, "pm", "accounts"):
+    if not has_permission(g.current_user, "admin", "create"):
         return jsonify({"error": "Forbidden"}), 403
-    from app.db import db_cursor, query_one
-    row = query_one("SELECT id, is_active FROM custom_field_definitions WHERE id = %s", (field_id,))
-    if not row:
+    updated = toggle_custom_field(field_id)
+    if not updated:
         return jsonify({"error": "Field not found"}), 404
-    nxt = not bool(row["is_active"])
-    with db_cursor(commit=True) as cur:
-        cur.execute("UPDATE custom_field_definitions SET is_active = %s WHERE id = %s RETURNING *", (nxt, field_id))
-        updated = cur.fetchone()
     return jsonify({"ok": True, "field": updated})
 
 
@@ -105,6 +137,24 @@ _ENTITY_MODULE_MAP = {
     "asset": "assets",
     "ticket": "helpdesk",
 }
+
+_ENTITY_EXISTS_SQL = {
+    "lead": "SELECT id FROM leads WHERE id = %s",
+    "client": "SELECT id FROM clients WHERE id = %s",
+    "contract": "SELECT id FROM contracts WHERE id = %s",
+    "project": "SELECT id FROM projects WHERE id = %s",
+    "deliverable": "SELECT id FROM deliverables WHERE id = %s",
+    "asset": "SELECT id FROM hardware_assets WHERE id = %s",
+    "ticket": "SELECT id FROM support_tickets WHERE id = %s",
+}
+
+def entity_access(user: dict, entity_type: str, entity_id: int) -> str:
+    """Return 'ok', 'missing' or 'forbidden' for a custom-field target row (editors only reach their own work)."""
+    if not query_one(_ENTITY_EXISTS_SQL[entity_type], (entity_id,)):
+        return "missing"
+    if not can_access_entity(user, entity_type, entity_id):
+        return "forbidden"
+    return "ok"
 
 
 @settings_bp.route("/settings/api/custom-fields/<entity_type>/<int:entity_id>", methods=["GET", "POST"])
@@ -119,11 +169,17 @@ def api_entity_custom_values(entity_type: str, entity_id: int):
     action = "view" if request.method == "GET" else "edit"
     if user["designation_code"] != ROLE_OWNER and not has_permission(user, mod, action):
         return jsonify({"error": f"Forbidden: {mod}.{action} permission required"}), 403
+    access = entity_access(user, entity_type, entity_id)
+    if access == "missing":
+        return jsonify({"error": f"{entity_type} #{entity_id} not found"}), 404
+    if access == "forbidden":
+        return jsonify({"error": "Forbidden: record is not assigned to you"}), 403
     if request.method == "GET":
         return jsonify({"ok": True, "fields": get_custom_fields(entity_type), "values": get_custom_values(entity_type, entity_id)})
-    data = request.get_json(silent=True) or {}
+    data = get_json_object()
+    values = data.get("values") if isinstance(data.get("values"), dict) else data
     try:
-        vals = save_custom_values(entity_type, entity_id, data.get("values") or data)
+        vals = save_custom_values(entity_type, entity_id, values)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "values": vals})

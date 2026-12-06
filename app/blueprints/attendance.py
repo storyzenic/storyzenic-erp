@@ -2,25 +2,137 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import logging
 import os
-from datetime import date, datetime, time, timedelta, timezone
+import re
+import secrets
+from contextlib import contextmanager
+from datetime import date, datetime, time, timedelta
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from flask import Blueprint, g, jsonify, render_template, request
+from flask import Blueprint, current_app, g, has_app_context, jsonify, render_template, request
+from psycopg import errors as pg_errors
 
 from app.approvals import create_approval_request
 from app.audit import log_audit, push_notification
+from app.crypto_vault import decrypt_credentials, encrypt_credentials
 from app.db import db_cursor, query_all, query_one
-from app.rbac import require_module
+from app.rbac import has_permission, require_module
 from app.settings_engine import get_setting
-from app.utils import DHAKA_TZ, UTC_TZ, today_dhaka, utc_now
+from app.throttle import SharedFailureThrottle
+from app.utils import DHAKA_TZ, UTC_TZ, get_json_object, insecure_dev_allowed, utc_now
+from sync_agent.zk_pull import overlap_start, validate_device_host, validate_device_port
 
 attendance_bp = Blueprint("attendance", __name__)
+logger = logging.getLogger("storyzenic.attendance")
+
+MAX_PUNCHES_PER_REQUEST = 1000
+INGEST_CHUNK_SIZE = 1000
+MAX_DRIFT_SECONDS = 86400
+MIN_DEVICE_TOKEN_LENGTH = 32
+MAX_COMM_KEY = 999999
+CORRECTION_MAX_BACKDAYS = 31
+LATE_AUTOMATION_MAX_AGE_DAYS = 3
+MAP_RECOMPUTE_DAYS = 92
+MAX_MAP_RECOMPUTE_DATES = 200
+MAX_INLINE_RECOMPUTE_DATES = 300
+MAX_REJECTED_DETAILS = MAX_PUNCHES_PER_REQUEST
+DEFAULT_MAX_PUNCH_AGE_DAYS = 400
+DRIFT_RECENT_HOURS = 24
+ENV_MAX_PUNCH_AGE_DAYS = "ATTENDANCE_MAX_PUNCH_AGE_DAYS"
+ENV_PULSE_ALLOW_HTTP_KEY = "ZKTECO_PULSE_ALLOW_HTTP_KEY"
+REGISTER_PAGE_SIZE = 100
+DEVICE_LOCK_NAMESPACE = 41070
+REGISTER_DEFAULT_DAYS = 30
+PULSE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+PULL_OVERLAP_MINUTES = 60
+
+_PLACEHOLDER_SALTS = {"", "dev-salt", "change-me", "change-me-device-salt", "replace-me"}
+_DEVICE_NAME_RE = re.compile(r"^[\w .\-:()#/&]{1,80}$")
+_BADGE_RE = re.compile(r"^[\w.\-]{1,64}$")
+_TRUTHY = ("1", "true", "yes")
+_CORRECTION_TYPES = ("missing_punch", "remote_checkin", "time_fix")
+_PRIVILEGED_ROLES = ("owner", "pm", "accounts")
+
+device_auth_throttle = SharedFailureThrottle("device_auth", max_failures=20, window_seconds=300)
+
+
+def _insecure_dev_allowed() -> bool:
+    testing = bool(has_app_context() and current_app.config.get("TESTING"))
+    return testing or insecure_dev_allowed()
+
+
+def mock_attendance_allowed() -> bool:
+    """Mock K40 sync writes synthetic punches; never honoured when FLASK_ENV=production, whatever the flag says."""
+    testing = bool(has_app_context() and current_app.config.get("TESTING"))
+    if testing:
+        return True
+    return os.environ.get("ALLOW_MOCK_ATTENDANCE", "0").strip().lower() in _TRUTHY and not _is_production()
 
 
 def hash_device_token(raw_token: str) -> str:
-    salt = os.environ.get("DEVICE_PUSH_SHARED_SALT", "dev-salt")
+    salt = (os.environ.get("DEVICE_PUSH_SHARED_SALT") or "").strip()
+    if salt in _PLACEHOLDER_SALTS:
+        if not _insecure_dev_allowed():
+            raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set to a non-placeholder secret")
+        salt = salt or "dev-salt"
     return hashlib.sha256(f"{salt}:{raw_token}".encode("utf-8")).hexdigest()
+
+
+def _query_date(name: str, default: date) -> date:
+    raw = (request.args.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return default
+
+
+def _query_page() -> int:
+    try:
+        return max(1, min(10_000, int(request.args.get("page", "1"))))
+    except ValueError:
+        return 1
+
+
+def _business_tz() -> ZoneInfo:
+    name = str(get_setting("attendance", "timezone", "Asia/Dhaka") or "Asia/Dhaka")
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        logger.warning("Invalid attendance timezone %r; using Asia/Dhaka", name)
+        return DHAKA_TZ
+
+
+def business_today() -> date:
+    """Today's date in the configurable business timezone (the same zone shifts are evaluated in)."""
+    return utc_now().astimezone(_business_tz()).date()
+
+
+def _is_attendance_manager(user: dict) -> bool:
+    return user.get("designation_code") in _PRIVILEGED_ROLES or has_permission(user, "attendance", "approve")
+
+
+def get_device_comm_key(device: dict) -> int:
+    enc = (device.get("comm_key_encrypted") or "").strip()
+    if enc:
+        raw = decrypt_credentials(enc).get("comm_key", "")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            logger.error("Device %s comm key could not be decrypted", device.get("id"))
+            raise ValueError("Device comm key is unreadable; re-enter it") from None
+    return int(device.get("comm_key") or 0)
+
+
+def _encrypt_comm_key(value: int) -> str:
+    return encrypt_credentials({"comm_key": str(value)}) if value else ""
 
 
 def _get_employee_shift(cur, emp_id: int, work_date: date) -> dict:
@@ -40,13 +152,49 @@ def _get_employee_shift(cur, emp_id: int, work_date: date) -> dict:
     return cur.fetchone()
 
 
-def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: ZoneInfo = DHAKA_TZ) -> dict:
-    """Compute daily attendance from raw_punches using shift rules (including midnight-crossing shifts)."""
+def _shift_local_bounds(shift: dict | None, work_date: date, tz: ZoneInfo) -> tuple[datetime, datetime]:
+    st_time: time = shift["start_time"] if shift else time(10, 0)
+    en_time: time = shift["end_time"] if shift else time(19, 0)
+    crosses = bool(shift and shift["crosses_midnight"])
+    local_start = datetime.combine(work_date, st_time, tzinfo=tz)
+    local_end = datetime.combine(work_date + timedelta(days=1 if crosses else 0), en_time, tzinfo=tz)
+    return local_start, local_end
+
+
+def _punch_window_utc(cur, employee_id: int, work_date: date, shift: dict | None, tz: ZoneInfo) -> tuple[datetime, datetime]:
+    """[start-4h, end+6h] clipped to the midpoint between neighbouring shifts so one punch never counts in two days."""
+    local_start, local_end = _shift_local_bounds(shift, work_date, tz)
+    lo = local_start - timedelta(hours=4)
+    hi = local_end + timedelta(hours=6)
+    prev_shift = _get_employee_shift(cur, employee_id, work_date - timedelta(days=1))
+    _, prev_end = _shift_local_bounds(prev_shift, work_date - timedelta(days=1), tz)
+    if prev_end < local_start:
+        lo = max(lo, prev_end + (local_start - prev_end) / 2)
+    next_shift = _get_employee_shift(cur, employee_id, work_date + timedelta(days=1))
+    next_start, _ = _shift_local_bounds(next_shift, work_date + timedelta(days=1), tz)
+    if next_start > local_end:
+        hi = min(hi, local_end + (next_start - local_end) / 2)
+    return lo.astimezone(UTC_TZ), hi.astimezone(UTC_TZ)
+
+
+def _setting_int(module: str, key: str, fallback: int) -> int:
+    try:
+        return int(get_setting(module, key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: ZoneInfo | None = None) -> dict:
+    """Compute daily attendance from raw_punches and approved corrections using shift rules (including midnight-crossing shifts).
+
+    Shift boundaries are always interpreted in the business timezone; `shift_tz` is accepted for backward compatibility only.
+    """
+    biz_tz = _business_tz()
+    cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (employee_id, work_date.toordinal()))
     cur.execute("SELECT * FROM employees WHERE id = %s", (employee_id,))
     emp = cur.fetchone()
     shift = _get_employee_shift(cur, employee_id, work_date)
 
-    # Check approved leave or holiday or weekly holiday
     cur.execute("SELECT * FROM holidays WHERE holiday_date = %s", (work_date,))
     holiday = cur.fetchone()
     cur.execute(
@@ -56,50 +204,99 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
     leave = cur.fetchone()
 
     weekly_hol = (shift["weekly_holiday"] if shift and shift["weekly_holiday"] else None) or str(get_setting("attendance", "weekly_holiday", "Friday"))
-    weekday_name = work_date.strftime("%A")
-    is_weekend = weekday_name.lower() == weekly_hol.lower()
+    is_weekend = work_date.strftime("%A").lower() == weekly_hol.lower()
 
-    # Build shift UTC search window
-    st_time: time = shift["start_time"] if shift else time(10, 0)
-    en_time: time = shift["end_time"] if shift else time(19, 0)
-    crosses = bool(shift and shift["crosses_midnight"])
+    local_start, local_end = _shift_local_bounds(shift, work_date, biz_tz)
+    window_start_utc, window_end_utc = _punch_window_utc(cur, employee_id, work_date, shift, biz_tz)
+    sched_start_utc = local_start.astimezone(UTC_TZ)
+    sched_end_utc = local_end.astimezone(UTC_TZ)
 
-    local_start = datetime.combine(work_date, st_time, tzinfo=shift_tz)
-    local_end = datetime.combine(work_date + timedelta(days=1 if crosses else 0), en_time, tzinfo=shift_tz)
-    window_start_utc = (local_start - timedelta(hours=4)).astimezone(UTC_TZ)
-    window_end_utc = (local_end + timedelta(hours=6)).astimezone(UTC_TZ)
+    punches: list[dict] = []
+    duid = (emp["device_user_id"] if emp else None) or ""
+    cur.execute(
+        """
+        SELECT COALESCE(rp.corrected_time_utc, rp.punch_time_utc) AS punch_time_utc, rp.source
+        FROM raw_punches rp
+        WHERE rp.punch_time_utc >= %s AND rp.punch_time_utc <= %s
+          AND COALESCE(rp.corrected_time_utc, rp.punch_time_utc) >= %s
+          AND COALESCE(rp.corrected_time_utc, rp.punch_time_utc) <= %s
+          AND (%s OR rp.source <> 'mock')
+          AND (
+                (rp.device_user_id = %s
+                 AND EXISTS (SELECT 1 FROM devices dv WHERE dv.id = rp.device_id AND dv.legacy_badge_fallback)
+                 AND NOT EXISTS (
+                    SELECT 1 FROM device_user_map m2
+                    WHERE m2.device_id = rp.device_id AND m2.device_user_id = rp.device_user_id AND m2.employee_id <> %s))
+                OR EXISTS (
+                    SELECT 1 FROM device_user_map m
+                    WHERE m.device_id = rp.device_id AND m.device_user_id = rp.device_user_id AND m.employee_id = %s)
+          )
+        ORDER BY 1 ASC
+        """,
+        (
+            window_start_utc - timedelta(days=1),
+            window_end_utc + timedelta(days=1),
+            window_start_utc,
+            window_end_utc,
+            mock_attendance_allowed(),
+            duid,
+            employee_id,
+            employee_id,
+        ),
+    )
+    punches.extend(cur.fetchall())
+    punches.sort(key=lambda p: p["punch_time_utc"])
 
-    punches = []
-    if emp and emp["device_user_id"]:
-        cur.execute(
-            """
-            SELECT punch_time_utc, source FROM raw_punches
-            WHERE device_user_id = %s AND punch_time_utc >= %s AND punch_time_utc <= %s
-            ORDER BY punch_time_utc ASC
-            """,
-            (emp["device_user_id"], window_start_utc, window_end_utc),
-        )
-        punches = cur.fetchall()
+    cur.execute(
+        """
+        SELECT requested_in_utc, requested_out_utc, correction_type FROM punch_corrections
+        WHERE employee_id = %s AND work_date = %s AND status = 'approved' ORDER BY id
+        """,
+        (employee_id, work_date),
+    )
+    corrections = cur.fetchall()
+    fix_in = fix_out = None
+    for corr in corrections:
+        if corr["correction_type"] == "time_fix":
+            fix_in = corr["requested_in_utc"] or fix_in
+            fix_out = corr["requested_out_utc"] or fix_out
+    if fix_in is not None and punches:
+        punches = punches[1:]
+    if fix_out is not None and punches:
+        punches = punches[:-1]
+    for corr in corrections:
+        for ts in (corr["requested_in_utc"], corr["requested_out_utc"]):
+            if ts is not None:
+                punches.append({"punch_time_utc": ts, "source": "correction"})
+    punches.sort(key=lambda p: p["punch_time_utc"])
 
-    # Merge duplicate punches within configurable window (default 2 minutes)
     cur.execute("SELECT value_json FROM system_settings WHERE key = 'duplicate_punch_merge_minutes'")
     merge_row = cur.fetchone()
-    merge_min = int((merge_row["value_json"] or {}).get("minutes", get_setting("attendance", "duplicate_punch_merge_minutes", 2))) if merge_row else int(get_setting("attendance", "duplicate_punch_merge_minutes", 2))
+    merge_default = get_setting("attendance", "duplicate_punch_merge_minutes", 2)
+    merge_val = merge_row["value_json"] if merge_row else None
+    if isinstance(merge_val, dict):
+        merge_val = merge_val.get("minutes", merge_default)
+    try:
+        merge_min = int(merge_val if merge_val is not None else merge_default)
+    except (TypeError, ValueError):
+        merge_min = int(merge_default)
 
-    deduped = []
+    deduped: list[dict] = []
     for p in punches:
         if not deduped or (p["punch_time_utc"] - deduped[-1]["punch_time_utc"]).total_seconds() > merge_min * 60:
             deduped.append(p)
 
+    if leave:
+        day_off_status = "on_leave"
+    elif holiday:
+        day_off_status = "holiday"
+    elif is_weekend:
+        day_off_status = "weekend"
+    else:
+        day_off_status = None
+
     if not deduped:
-        if leave:
-            status = "on_leave"
-        elif holiday:
-            status = "holiday"
-        elif is_weekend:
-            status = "weekend"
-        else:
-            status = "absent"
+        status = day_off_status or "absent"
         first_in, last_out = None, None
         worked_min, late_min, ot_min = 0, 0, 0
         src = "schedule"
@@ -107,25 +304,33 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
         first_in = deduped[0]["punch_time_utc"]
         last_out = deduped[-1]["punch_time_utc"]
         worked_min = max(0, int((last_out - first_in).total_seconds() // 60))
-
-        grace_min = int(shift["grace_minutes"] if shift else get_setting("attendance", "grace_minutes", 15))
-        sched_start_utc = local_start.astimezone(UTC_TZ)
-        late_sec = (first_in - sched_start_utc).total_seconds()
-        late_min = max(0, int(late_sec // 60)) if late_sec > grace_min * 60 else 0
-
-        ot_thresh_min = int(float(shift["ot_threshold_hours"] if shift else get_setting("attendance", "ot_threshold_hours", 9.0)) * 60)
-        ot_min = max(0, worked_min - ot_thresh_min)
-
-        half_day_min = int(float(shift["half_day_hours"] if shift else get_setting("attendance", "half_day_hours", 4.5)) * 60)
-        if len(deduped) == 1 and work_date < today_dhaka():
-            status = "missing_out"
-        elif worked_min > 0 and len(deduped) > 1 and worked_min < half_day_min:
-            status = "half_day"
-        elif late_min > 0:
-            status = "late"
-        else:
-            status = "present"
         src = deduped[0]["source"]
+
+        if day_off_status:
+            status = day_off_status
+            late_min = 0
+            ot_min = 0 if leave else worked_min
+        else:
+            grace_min = int(shift["grace_minutes"] if shift else get_setting("attendance", "grace_minutes", 15))
+            late_sec = (first_in - sched_start_utc).total_seconds()
+            late_min = max(0, int(late_sec // 60)) if late_sec > grace_min * 60 else 0
+
+            shift_len_min = max(0, int((sched_end_utc - sched_start_utc).total_seconds() // 60))
+            thr_hours = shift["ot_threshold_hours"] if shift and shift["ot_threshold_hours"] is not None else None
+            ot_thresh_min = int(float(thr_hours) * 60) if thr_hours is not None else (shift_len_min or int(float(get_setting("attendance", "ot_threshold_hours", 9.0)) * 60))
+            ot_worked_min = max(0, int((last_out - max(first_in, sched_start_utc)).total_seconds() // 60))
+            ot_min = max(0, ot_worked_min - ot_thresh_min)
+
+            half_day_min = int(float(shift["half_day_hours"] if shift else get_setting("attendance", "half_day_hours", 4.5)) * 60)
+            missing_out_grace = _setting_int("attendance", "missing_out_grace_minutes", 120)
+            if len(deduped) == 1 and not corrections and utc_now() > sched_end_utc + timedelta(minutes=missing_out_grace):
+                status = "missing_out"
+            elif worked_min > 0 and len(deduped) > 1 and worked_min < half_day_min and not corrections:
+                status = "half_day"
+            elif late_min > 0:
+                status = "late"
+            else:
+                status = "present"
 
     cur.execute(
         """
@@ -141,7 +346,7 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
             late_minutes = EXCLUDED.late_minutes,
             status = EXCLUDED.status,
             source = EXCLUDED.source,
-            updated_at = (NOW() AT TIME ZONE 'UTC')
+            updated_at = NOW()
         WHERE attendance_days.locked_by_payroll = FALSE
         RETURNING *
         """,
@@ -150,192 +355,588 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
     return cur.fetchone()
 
 
-def ingest_raw_punches(device: dict, punches: list[dict], clock_drift_seconds: int = 0, record_count: int | None = None) -> dict:
-    """Shared ingestion pipeline for both local pyzk pull and HTTPS LAN Sync Agent push."""
+def _sanitize_drift(value) -> tuple[int, int]:
+    """Return (drift_to_apply, drift_to_record); out-of-range or invalid values are never applied."""
+    try:
+        raw = int(value or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    recorded = max(-2_000_000_000, min(2_000_000_000, raw))
+    applied = raw if abs(raw) <= MAX_DRIFT_SECONDS else 0
+    return applied, recorded
+
+
+def _drift_is_historical(punch_utc: datetime, device: dict, now_utc: datetime) -> bool:
+    """Current clock drift applies only to punches since the previous sync (or the last day, on a first sync)."""
+    last_sync = device.get("last_sync_at")
+    if last_sync is not None:
+        if getattr(last_sync, "tzinfo", None) is None:
+            last_sync = last_sync.replace(tzinfo=UTC_TZ)
+        return punch_utc < last_sync - timedelta(minutes=PULL_OVERLAP_MINUTES)
+    return punch_utc < now_utc - timedelta(hours=DRIFT_RECENT_HOURS)
+
+
+def _max_punch_age_days() -> int:
+    try:
+        return max(1, int(os.environ.get(ENV_MAX_PUNCH_AGE_DAYS, str(DEFAULT_MAX_PUNCH_AGE_DAYS))))
+    except ValueError:
+        return DEFAULT_MAX_PUNCH_AGE_DAYS
+
+
+def _punch_floor(device: dict, now_utc: datetime) -> datetime:
+    """Oldest accepted punch time: bounded by a global age cap and, once the device has history, by its own watermark."""
+    floor = now_utc - timedelta(days=_max_punch_age_days())
+    last = device.get("last_punch_utc")
+    if last is not None:
+        floor = max(floor, last - timedelta(days=MAP_RECOMPUTE_DAYS))
+    return floor
+
+
+def _parse_punch(p, dev_tz: ZoneInfo, now_utc: datetime, mock_ok: bool, floor: datetime | None = None) -> tuple[dict | None, str]:
+    if not isinstance(p, dict):
+        return None, "not_an_object"
+    duid = str(p.get("device_user_id") or p.get("badge_number") or "").strip()
+    raw_ts = p.get("punch_time_local") or p.get("punch_time")
+    if not duid or not raw_ts:
+        return None, "missing_fields"
+    if not _BADGE_RE.fullmatch(duid):
+        return None, "invalid_device_user_id"
+    try:
+        dt = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else raw_ts
+        if not isinstance(dt, datetime):
+            return None, "invalid_timestamp"
+        if dt.tzinfo is not None:
+            dt_utc = dt.astimezone(UTC_TZ)
+            dt_local = dt.astimezone(dev_tz).replace(tzinfo=None)
+        else:
+            dt_local = dt
+            dt_utc = dt.replace(tzinfo=dev_tz).astimezone(UTC_TZ)
+        raw_status = int(p.get("raw_status", p.get("punch_state", 0)) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_value"
+    if dt_utc.year < 2000 or dt_utc > now_utc + timedelta(days=1):
+        return None, "timestamp_out_of_range"
+    if floor is not None and dt_utc < floor:
+        return None, "timestamp_too_old"
+    if not (0 <= raw_status <= 255):
+        return None, "invalid_status"
+    raw_src = str(p.get("source") or "zk_k40").strip().lower()
+    if raw_src == "mock":
+        if not mock_ok:
+            return None, "mock_source_not_allowed"
+        src = "mock"
+    else:
+        src = "zk_k40"
+    return {"duid": duid, "utc": dt_utc, "local": dt_local, "status": raw_status, "source": src}, ""
+
+
+def _resolve_employee(cur, cache: dict, device: dict, duid: str) -> int | None:
+    """Resolve a badge through the per-device map; the legacy global badge applies only to devices flagged for it."""
+    device_id = device["id"]
+    key = (device_id, duid)
+    if key in cache:
+        return cache[key]
+    cur.execute("SELECT employee_id FROM device_user_map WHERE device_id = %s AND device_user_id = %s", (device_id, duid))
+    row = cur.fetchone()
+    if row:
+        emp_id = row["employee_id"]
+    elif device.get("legacy_badge_fallback", True):
+        cur.execute("SELECT id FROM employees WHERE device_user_id = %s", (duid,))
+        row = cur.fetchone()
+        emp_id = row["id"] if row else None
+    else:
+        emp_id = None
+    cache[key] = emp_id
+    return emp_id
+
+
+def ingest_raw_punches(
+    device: dict,
+    punches: list[dict],
+    clock_drift_seconds: int | None = 0,
+    record_count: int | None = None,
+    pull_error: str | None = None,
+) -> dict:
+    """Shared ingestion pipeline for both local pyzk pull and HTTPS LAN Sync Agent push.
+
+    Each punch is validated independently; invalid punches are skipped and reported in `rejected`.
+    The dedupe key is the uncorrected device timestamp; drift-corrected UTC is stored in `corrected_time_utc`.
+    A punch may carry its own `clock_drift_seconds` (measured when it was pulled); otherwise the request-level drift applies.
+    `clock_drift_seconds=None` means the device clock could not be read, so the stored drift is left untouched, and
+    `pull_error` marks the device offline while still recording that the agent is alive.
+    """
     tz_name = device.get("timezone") or "Asia/Dhaka"
     dev_tz = ZoneInfo(tz_name)
+    drift_known = clock_drift_seconds is not None and not pull_error
+    drift_apply, drift_record = _sanitize_drift(clock_drift_seconds if drift_known else 0)
+    mock_ok = mock_attendance_allowed()
+    now_utc = utc_now()
+    floor = _punch_floor(device, now_utc)
     inserted = 0
     duplicates = 0
+    rejected: list[dict] = []
+    rejected_total = 0
     unmapped_users: set[str] = set()
     affected_emp_dates: set[tuple[int, date]] = set()
+    max_punch_utc: datetime | None = None
+    emp_cache: dict = {}
+    locked_days_skipped = 0
+    biz_tz = _business_tz()
 
     with db_cursor(commit=True) as cur:
-        for p in punches:
-            duid = str(p.get("device_user_id") or p.get("badge_number") or "").strip()
-            raw_ts = p.get("punch_time_local") or p.get("punch_time")
-            if not duid or not raw_ts:
+        cur.execute("SELECT status FROM devices WHERE id = %s FOR UPDATE", (device["id"],))
+        prev_device = cur.fetchone()
+        prev_status = prev_device["status"] if prev_device else ""
+        for idx, p in enumerate(punches):
+            parsed, reason = _parse_punch(p, dev_tz, now_utc, mock_ok, floor)
+            if parsed is None:
+                rejected_total += 1
+                if len(rejected) < MAX_REJECTED_DETAILS:
+                    rejected.append({"index": idx, "reason": reason})
                 continue
-            dt_local = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else raw_ts
-            if dt_local.tzinfo is not None:
-                dt_utc = dt_local.astimezone(UTC_TZ)
-                dt_local_naive = dt_local.astimezone(dev_tz).replace(tzinfo=None)
+            explicit = p.get("clock_drift_seconds")
+            if p.get("drift_unknown") is True or _drift_is_historical(parsed["utc"], device, now_utc):
+                punch_drift, drift_unknown = 0, True
+            elif explicit is not None:
+                punch_drift, drift_unknown = _sanitize_drift(explicit)[0], False
             else:
-                dt_local_naive = dt_local
-                dt_utc = dt_local.replace(tzinfo=dev_tz).astimezone(UTC_TZ)
-            if clock_drift_seconds:
-                dt_utc = dt_utc - timedelta(seconds=clock_drift_seconds)
-                dt_local_naive = dt_local_naive - timedelta(seconds=clock_drift_seconds)
-
-            raw_src = str(p.get("source") or "zk_k40").strip().lower()
-            punch_src = raw_src if raw_src in ("zk_k40", "mock", "manual", "remote") else "zk_k40"
+                punch_drift, drift_unknown = drift_apply, False
+            corrected_utc = parsed["utc"] - timedelta(seconds=punch_drift)
             cur.execute(
                 """
-                INSERT INTO raw_punches (device_id, device_user_id, punch_time_utc, punch_time_local, raw_status, source)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO raw_punches
+                    (device_id, device_user_id, punch_time_utc, punch_time_local, raw_status, source, corrected_time_utc, drift_seconds_applied, drift_unknown)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (device_id, device_user_id, punch_time_utc) DO NOTHING
                 RETURNING id
                 """,
-                (device["id"], duid, dt_utc, dt_local_naive, int(p.get("raw_status", p.get("punch_state", 0)) or 0), punch_src),
+                (device["id"], parsed["duid"], parsed["utc"], parsed["local"], parsed["status"], parsed["source"], corrected_utc, punch_drift, drift_unknown),
             )
             if cur.fetchone():
                 inserted += 1
             else:
                 duplicates += 1
+            if max_punch_utc is None or parsed["utc"] > max_punch_utc:
+                max_punch_utc = parsed["utc"]
 
-            cur.execute("SELECT id FROM employees WHERE device_user_id = %s", (duid,))
-            emp = cur.fetchone()
-            if not emp:
-                unmapped_users.add(duid)
+            emp_id = _resolve_employee(cur, emp_cache, device, parsed["duid"])
+            if emp_id is None:
+                unmapped_users.add(parsed["duid"])
             else:
-                local_d = dt_local_naive.date()
-                affected_emp_dates.add((emp["id"], local_d))
-                # Also recompute previous date in case this morning punch belongs to an overnight shift
-                affected_emp_dates.add((emp["id"], local_d - timedelta(days=1)))
+                biz_day = corrected_utc.astimezone(biz_tz).date()
+                for offset in (-1, 0, 1):
+                    affected_emp_dates.add((emp_id, biz_day + timedelta(days=offset)))
 
-        for emp_id, wdate in sorted(affected_emp_dates):
-            day_rec = recompute_attendance_day(cur, emp_id, wdate, dev_tz)
-            if day_rec and day_rec["status"] == "late":
-                from app.automation_engine import trigger_automations
-                trigger_automations(
-                    "attendance.late",
-                    {"entity_type": "employee", "entity_id": emp_id, "employee_id": emp_id, "work_date": wdate.isoformat(), "late_minutes": day_rec["late_minutes"]},
-                    idempotency_key_base=f"att.late:{emp_id}:{wdate.isoformat()}",
-                )
+        late_events: list[tuple[int, date, int]] = []
+        ordered_dates = sorted(affected_emp_dates, key=lambda x: (x[1], x[0]), reverse=True)
+        inline, deferred = ordered_dates[:MAX_INLINE_RECOMPUTE_DATES], ordered_dates[MAX_INLINE_RECOMPUTE_DATES:]
+        failed_days: list[tuple[int, date]] = []
+        for emp_id, wdate in sorted(inline):
+            cur.execute("SAVEPOINT sz_ingest_recompute")
+            try:
+                day_rec = recompute_attendance_day(cur, emp_id, wdate)
+            except Exception:
+                logger.exception("Attendance recompute failed for employee %s on %s; raw punches kept, retry deferred", emp_id, wdate)
+                cur.execute("ROLLBACK TO SAVEPOINT sz_ingest_recompute")
+                failed_days.append((emp_id, wdate))
+                day_rec = None
+            cur.execute("RELEASE SAVEPOINT sz_ingest_recompute")
+            if day_rec is None:
+                locked_days_skipped += 1
+            elif day_rec["status"] == "late" and (now_utc.date() - wdate).days <= LATE_AUTOMATION_MAX_AGE_DAYS:
+                late_events.append((emp_id, wdate, day_rec["late_minutes"]))
+        deferred = deferred + failed_days
+        if deferred:
+            cur.executemany(
+                "INSERT INTO attendance_recompute_queue (employee_id, work_date) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                deferred,
+            )
 
-        drift_warn = abs(clock_drift_seconds) > 120
-        new_status = "warning" if drift_warn else "online"
+        drift_warn = drift_known and abs(drift_record) > 120
+        if pull_error:
+            new_status = "offline"
+        else:
+            new_status = "warning" if drift_warn else "online"
         cur.execute(
             """
             UPDATE devices
-            SET last_sync_at = (NOW() AT TIME ZONE 'UTC'),
+            SET last_sync_at = NOW(),
                 last_record_count = COALESCE(%s, last_record_count + %s),
-                clock_drift_seconds = %s,
-                status = %s
+                clock_drift_seconds = CASE WHEN %s THEN %s ELSE clock_drift_seconds END,
+                status = %s,
+                last_error = COALESCE(%s::text, ''),
+                last_punch_utc = CASE WHEN %s::timestamptz IS NULL THEN last_punch_utc
+                                      ELSE GREATEST(COALESCE(last_punch_utc, '-infinity'::timestamptz), %s::timestamptz) END
             WHERE id = %s
             """,
-            (record_count, inserted, clock_drift_seconds, new_status, device["id"]),
+            (
+                record_count,
+                inserted,
+                drift_known,
+                drift_record,
+                new_status,
+                _public_agent_error(pull_error),
+                max_punch_utc,
+                max_punch_utc,
+                device["id"],
+            ),
         )
-        if drift_warn:
-            push_notification(
-                title=f"Clock Drift Warning: {device['name']}",
-                body=f"Device clock drift is {clock_drift_seconds}s (>120s threshold).",
-                link="/attendance",
-                severity="warn",
-                role_code="pm",
-                commit=False,
+        if drift_warn and prev_status != "warning":
+            drift_title = f"Clock Drift Warning: {device['name']}"
+            cur.execute(
+                "SELECT 1 FROM notifications WHERE title = %s AND created_at > NOW() - INTERVAL '12 hours' LIMIT 1",
+                (drift_title,),
+            )
+            if not cur.fetchone():
+                push_notification(
+                    title=drift_title,
+                    body=f"Device clock drift is {drift_record}s (>120s threshold).",
+                    link="/attendance",
+                    severity="warn",
+                    role_code="pm",
+                    commit=False,
+                )
+        if locked_days_skipped:
+            lock_title = f"Attendance punches for a finalized payroll month: {device['name']}"
+            cur.execute(
+                "SELECT 1 FROM notifications WHERE title = %s AND created_at > NOW() - INTERVAL '12 hours' LIMIT 1",
+                (lock_title,),
+            )
+            if not cur.fetchone():
+                push_notification(
+                    title=lock_title,
+                    body=f"{locked_days_skipped} attendance day(s) were locked or left unchanged because payroll for that month is already finalized.",
+                    link="/attendance",
+                    severity="warn",
+                    role_code="accounts",
+                    commit=False,
+                )
+
+    if late_events:
+        from app.automation_engine import trigger_automations
+
+        for emp_id, wdate, late_minutes in late_events:
+            trigger_automations(
+                "attendance.late",
+                {"entity_type": "employee", "entity_id": emp_id, "employee_id": emp_id, "work_date": wdate.isoformat(), "late_minutes": late_minutes},
+                idempotency_key_base=f"att.late:{emp_id}:{wdate.isoformat()}",
+                execute_inline=False,
             )
 
     return {
         "inserted": inserted,
         "duplicates": duplicates,
+        "rejected": rejected_total,
+        "rejected_details": rejected,
         "unmapped_user_ids": sorted(unmapped_users),
-        "recomputed_days": len(affected_emp_dates),
-        "clock_drift_warning": abs(clock_drift_seconds) > 120,
+        "recomputed_days": len(inline) - len(failed_days),
+        "deferred_days": len(deferred),
+        "recompute_failures": len(failed_days),
+        "clock_drift_warning": bool(drift_warn),
+        "locked_days_skipped": locked_days_skipped,
+        "rejected_indices": [d["index"] for d in rejected],
     }
+
+
+def _public_agent_error(pull_error: str | None) -> str | None:
+    """Store only a short, control-character-free agent-reported device error."""
+    if not pull_error:
+        return None
+    return re.sub(r"[^\w .:()/\-]", "", str(pull_error))[:200] or "device unreachable"
+
+
+def _merge_ingest_results(parts: list[dict]) -> dict:
+    out = {
+        "inserted": 0, "duplicates": 0, "rejected": 0, "rejected_details": [], "rejected_indices": [],
+        "unmapped_user_ids": [], "recomputed_days": 0, "deferred_days": 0, "recompute_failures": 0,
+        "clock_drift_warning": False, "locked_days_skipped": 0,
+    }
+    unmapped: set[str] = set()
+    for r in parts:
+        out["inserted"] += r["inserted"]
+        out["duplicates"] += r["duplicates"]
+        out["rejected"] += r["rejected"]
+        out["recomputed_days"] += r["recomputed_days"]
+        out["deferred_days"] += r.get("deferred_days", 0)
+        out["recompute_failures"] += r.get("recompute_failures", 0)
+        out["locked_days_skipped"] += r.get("locked_days_skipped", 0)
+        out["rejected_details"].extend(r["rejected_details"])
+        out["rejected_indices"].extend(r.get("rejected_indices") or [d["index"] for d in r["rejected_details"]])
+        out["clock_drift_warning"] = out["clock_drift_warning"] or r["clock_drift_warning"]
+        unmapped.update(r["unmapped_user_ids"])
+    out["rejected_details"] = out["rejected_details"][:MAX_REJECTED_DETAILS]
+    out["rejected_indices"] = out["rejected_indices"][:MAX_REJECTED_DETAILS]
+    out["unmapped_user_ids"] = sorted(unmapped)
+    return out
+
+
+def ingest_punches_chunked(device: dict, punches: list[dict], clock_drift_seconds: int = 0, record_count: int | None = None) -> dict:
+    if len(punches) <= INGEST_CHUNK_SIZE:
+        return ingest_raw_punches(device, punches, clock_drift_seconds=clock_drift_seconds, record_count=record_count)
+    parts = [
+        ingest_raw_punches(device, punches[i : i + INGEST_CHUNK_SIZE], clock_drift_seconds=clock_drift_seconds, record_count=record_count)
+        for i in range(0, len(punches), INGEST_CHUNK_SIZE)
+    ]
+    return _merge_ingest_results(parts)
+
+
+def _client_ip() -> str:
+    return request.remote_addr or "unknown"
+
+
+def _is_production() -> bool:
+    return (os.environ.get("FLASK_ENV") or os.environ.get("ENV") or "").strip().lower() == "production"
+
+
+def _https_required_failure():
+    if _is_production() and not request.is_secure and os.environ.get("DEVICE_PUSH_ALLOW_HTTP", "0").strip().lower() not in _TRUTHY:
+        return jsonify({"error": "HTTPS is required for device ingestion"}), 400
+    return None
+
+
+def _device_auth_failed(reason: str, status: int):
+    ip = _client_ip()
+    count = device_auth_throttle.record_failure(ip)
+    logger.warning("Device ingestion auth failure (%s) from %s (%s recent)", reason, ip, count)
+    if count == device_auth_throttle.max_failures:
+        log_audit("device_auth_lockout", "device", "", new_data={"ip": ip, "reason": reason}, source="device_ingest")
+    return jsonify({"error": "Invalid device credentials" if status == 403 else reason}), status
+
+
+def _parse_drift_and_count(data: dict) -> tuple[object, int | None]:
+    rec = data.get("record_count")
+    try:
+        rec_cnt = int(rec) if rec is not None else None
+    except (TypeError, ValueError):
+        rec_cnt = None
+    return data.get("clock_drift_seconds"), rec_cnt
 
 
 @attendance_bp.route("/api/v1/attendance/push", methods=["POST"])
 def api_push_punches():
     """Token-authenticated endpoint for the standalone LAN Sync Agent (sync_agent/agent.py)."""
+    if device_auth_throttle.blocked(_client_ip()):
+        return jsonify({"error": "Too many failed attempts; retry later"}), 429
+    https_fail = _https_required_failure()
+    if https_fail:
+        return https_fail
     token = request.headers.get("X-Device-Token", "").strip()
     if not token:
-        return jsonify({"error": "Missing X-Device-Token"}), 401
-    token_hash = hash_device_token(token)
+        return _device_auth_failed("Missing X-Device-Token", 401)
+    try:
+        token_hash = hash_device_token(token)
+    except RuntimeError:
+        logger.error("DEVICE_PUSH_SHARED_SALT is not configured; device ingestion unavailable")
+        return jsonify({"error": "Device ingestion is not configured"}), 503
     device = query_one("SELECT * FROM devices WHERE api_token_hash = %s", (token_hash,))
     if not device:
-        return jsonify({"error": "Invalid device token"}), 403
+        return _device_auth_failed("Invalid device token", 403)
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON object body required"}), 400
     punches = data.get("punches") or []
-    drift = int(data.get("clock_drift_seconds", 0))
-    rec_cnt = data.get("record_count")
-    res = ingest_raw_punches(device, punches, clock_drift_seconds=drift, record_count=rec_cnt)
-    log_audit("device_sync_push", "device", device["id"], new_data=res, source="sync_agent")
+    if not isinstance(punches, list):
+        return jsonify({"error": "punches must be a list"}), 400
+    if len(punches) > MAX_PUNCHES_PER_REQUEST:
+        return jsonify({"error": f"Too many punches in one request (max {MAX_PUNCHES_PER_REQUEST})"}), 413
+    drift, rec_cnt = _parse_drift_and_count(data)
+    pull_error = data.get("pull_error") if isinstance(data.get("pull_error"), str) else None
+    res = ingest_raw_punches(device, punches, clock_drift_seconds=drift, record_count=rec_cnt, pull_error=pull_error)
+    if punches or pull_error:
+        log_audit("device_sync_push", "device", device["id"], new_data=res, source="sync_agent")
     return jsonify({"ok": True, **res})
+
+
+def _verify_pulse_signature(raw: bytes, secret: str, sig_hdr: str) -> tuple[bool, str]:
+    ts_hdr = request.headers.get("X-ZKTeco-Timestamp", "").strip()
+    require_ts = os.environ.get("ZKTECO_PULSE_REQUIRE_TIMESTAMP", "1" if _is_production() else "0").strip().lower() in _TRUTHY
+    if ts_hdr:
+        try:
+            ts = int(ts_hdr)
+        except ValueError:
+            return False, "Invalid X-ZKTeco-Timestamp"
+        if abs(int(utc_now().timestamp()) - ts) > 300:
+            return False, "Stale X-ZKTeco-Timestamp"
+        material = ts_hdr.encode("utf-8") + b"." + raw
+    elif require_ts:
+        return False, "X-ZKTeco-Timestamp required"
+    else:
+        material = raw
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig_hdr), "Invalid ZKTeco webhook signature"
+
+
+def _pulse_signature_key(sig_hdr: str) -> str:
+    return hashlib.sha256(sig_hdr.encode("utf-8")).hexdigest()
+
+
+def _pulse_signature_replayed(sig_hdr: str) -> bool:
+    """True when this exact signed request was already ingested (a captured webhook cannot refresh device status again)."""
+    row = query_one(
+        "SELECT 1 AS seen FROM webhook_idempotency_events WHERE provider = 'zkteco_pulse' AND idempotency_key = %s",
+        (_pulse_signature_key(sig_hdr),),
+    )
+    return row is not None
+
+
+def _pulse_mark_signature_seen(sig_hdr: str) -> None:
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type)
+            VALUES ('zkteco_pulse', %s, 'attendance.punches_synced')
+            ON CONFLICT (provider, idempotency_key) DO NOTHING
+            """,
+            (_pulse_signature_key(sig_hdr),),
+        )
+
+
+def _resolve_pulse_device(data: dict):
+    """Resolve the target device strictly from identifiers inside the signed body (or the only device)."""
+    dev_id = data.get("device_id")
+    serial = str(data.get("device_serial") or data.get("serial_number") or "").strip()
+    name = str(data.get("device_name") or "").strip()
+    if dev_id is not None:
+        try:
+            return query_one("SELECT * FROM devices WHERE id = %s", (int(dev_id),)), True
+        except (TypeError, ValueError):
+            return None, True
+    if serial:
+        return query_one("SELECT * FROM devices WHERE serial_number = %s", (serial,)), True
+    if name:
+        return query_one("SELECT * FROM devices WHERE name = %s", (name,)), True
+    rows = query_all("SELECT * FROM devices ORDER BY id LIMIT 2")
+    if len(rows) == 1:
+        return rows[0], False
+    return None, False
 
 
 @attendance_bp.route("/api/v1/webhooks/zkteco-pulse", methods=["POST"])
 def webhook_zkteco_pulse():
     """Signed webhook receiver for ZKTeco-Pulse push events (attendance.punches_synced)."""
-    import hmac as _hmac
+    if device_auth_throttle.blocked(_client_ip()):
+        return jsonify({"error": "Too many failed attempts; retry later"}), 429
+    https_fail = _https_required_failure()
+    if https_fail:
+        return https_fail
 
     raw = request.get_data()
     dev_token = request.headers.get("X-Device-Token", "").strip()
     sig_hdr = request.headers.get("X-ZKTeco-Signature", "").strip()
     device = None
     if dev_token:
-        device = query_one("SELECT * FROM devices WHERE api_token_hash = %s", (hash_device_token(dev_token),))
+        try:
+            device = query_one("SELECT * FROM devices WHERE api_token_hash = %s", (hash_device_token(dev_token),))
+        except RuntimeError:
+            return jsonify({"error": "Device ingestion is not configured"}), 503
+        if not device:
+            return _device_auth_failed("Invalid device token", 403)
 
-    secret = os.environ.get("ZKTECO_PULSE_WEBHOOK_SECRET", "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+
     if sig_hdr:
+        secret = os.environ.get("ZKTECO_PULSE_WEBHOOK_SECRET", "").strip()
         if not secret:
             return jsonify({"error": "ZKTECO_PULSE_WEBHOOK_SECRET is not configured"}), 503
-        expected = "sha256=" + _hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-        if not _hmac.compare_digest(expected, sig_hdr):
-            return jsonify({"error": "Invalid ZKTeco webhook signature"}), 401
+        ok, msg = _verify_pulse_signature(raw, secret, sig_hdr)
+        if not ok:
+            return _device_auth_failed(msg, 401)
+        if _pulse_signature_replayed(sig_hdr):
+            return jsonify({"ok": True, "replay": True, "inserted": 0, "duplicates": 0, "rejected": 0}), 200
         if not device:
-            dev_name = request.headers.get("X-Device-Name", "").strip()
-            device = (
-                query_one("SELECT * FROM devices WHERE name = %s", (dev_name,)) if dev_name else None
-            ) or query_one("SELECT * FROM devices ORDER BY id LIMIT 1")
+            device, identified = _resolve_pulse_device(data)
+            if not device:
+                if identified:
+                    return jsonify({"error": "Unknown device identifier in signed payload"}), 404
+                return jsonify({"error": "Signed payload must identify the device (device_id, device_serial or device_name)"}), 400
     elif not device:
-        return jsonify({"error": "Valid X-ZKTeco-Signature or X-Device-Token required"}), 401
+        return _device_auth_failed("Valid X-ZKTeco-Signature or X-Device-Token required", 401)
 
-    if not device:
-        return jsonify({"error": "No target attendance device configured in ERP"}), 404
-
-    data = request.get_json(silent=True) or {}
     punches = data.get("punches") or []
-    res = ingest_raw_punches(device, punches, clock_drift_seconds=int(data.get("clock_drift_seconds", 0) or 0))
+    if not isinstance(punches, list):
+        return jsonify({"error": "punches must be a list"}), 400
+    if len(punches) > MAX_PUNCHES_PER_REQUEST:
+        return jsonify({"error": f"Too many punches in one request (max {MAX_PUNCHES_PER_REQUEST})"}), 413
+    drift, _ = _parse_drift_and_count(data)
+    res = ingest_raw_punches(device, punches, clock_drift_seconds=drift)
+    if sig_hdr:
+        _pulse_mark_signature_seen(sig_hdr)
     log_audit("zkteco_pulse_webhook_push", "device", device["id"], new_data=res, source="zkteco_pulse")
     return jsonify({"ok": True, **res})
+
+
+_DEVICE_PUBLIC_COLUMNS = (
+    "id, name, ip_address, port, timezone, transport, pulse_bridge_url, serial_number, firmware_version, last_sync_at, "
+    "last_record_count, device_capacity, clock_drift_seconds, last_device_time, last_error, status, "
+    "(comm_key <> 0 OR comm_key_encrypted <> '') AS has_comm_key"
+)
 
 
 @attendance_bp.route("/attendance")
 @require_module("attendance", "view")
 def attendance_home():
     user = g.current_user
+    manager = _is_attendance_manager(user)
+    can_edit = has_permission(user, "attendance", "edit")
     emp = query_one("SELECT * FROM employees WHERE user_id = %s", (user["id"],))
-    devices = query_all("SELECT * FROM devices ORDER BY id")
+    devices = query_all(f"SELECT {_DEVICE_PUBLIC_COLUMNS} FROM devices ORDER BY id") if can_edit else []  # nosec B608  # column list is a module constant or static assignments; values bound, see docs/security/SQL_REVIEW.md
     shifts = query_all("SELECT * FROM shifts ORDER BY id")
-    if user["designation_code"] == "editor" and emp:
-        days = query_all(
-            "SELECT ad.*, e.full_name, s.name AS shift_name FROM attendance_days ad JOIN employees e ON e.id = ad.employee_id LEFT JOIN shifts s ON s.id = ad.shift_id WHERE ad.employee_id = %s ORDER BY ad.work_date DESC LIMIT 60",
-            (emp["id"],),
-        )
-        corrections = query_all(
-            "SELECT pc.*, e.full_name FROM punch_corrections pc JOIN employees e ON e.id = pc.employee_id WHERE pc.employee_id = %s ORDER BY pc.id DESC",
-            (emp["id"],),
-        )
-    else:
-        days = query_all(
-            "SELECT ad.*, e.full_name, s.name AS shift_name FROM attendance_days ad JOIN employees e ON e.id = ad.employee_id LEFT JOIN shifts s ON s.id = ad.shift_id ORDER BY ad.work_date DESC, e.full_name LIMIT 100"
-        )
+    today = business_today()
+    range_to = _query_date("to", today)
+    range_from = _query_date("from", range_to - timedelta(days=REGISTER_DEFAULT_DAYS))
+    if range_from > range_to:
+        range_from, range_to = range_to, range_from
+    page = _query_page()
+    scope_sql, scope_params = "", ()
+    if not manager:
+        scope_sql, scope_params = " AND ad.employee_id = %s", (emp["id"],) if emp else (-1,)
+    base_where = "FROM attendance_days ad JOIN employees e ON e.id = ad.employee_id WHERE ad.work_date BETWEEN %s AND %s" + scope_sql
+    total_days = int(query_one("SELECT COUNT(*) AS c " + base_where, (range_from, range_to, *scope_params))["c"])  # nosec B608  # static fragments, values bound
+    days = query_all(
+        "SELECT ad.*, e.full_name, (SELECT s.name FROM shifts s WHERE s.id = ad.shift_id) AS shift_name "  # nosec B608  # static fragments, values bound
+        + base_where
+        + " ORDER BY ad.work_date DESC, e.full_name LIMIT %s OFFSET %s",
+        (range_from, range_to, *scope_params, REGISTER_PAGE_SIZE, (page - 1) * REGISTER_PAGE_SIZE),
+    )
+    ot_summary = query_all(
+        "SELECT e.id, e.full_name, SUM(ad.ot_minutes)::int AS ot_minutes, SUM(ad.worked_minutes)::int AS worked_minutes, "  # nosec B608  # static fragments, values bound
+        "COUNT(*) FILTER (WHERE ad.ot_minutes > 0)::int AS ot_days "
+        + base_where
+        + " GROUP BY e.id, e.full_name HAVING SUM(ad.ot_minutes) > 0 ORDER BY SUM(ad.ot_minutes) DESC, e.full_name LIMIT 200",
+        (range_from, range_to, *scope_params),
+    )
+    if manager:
         corrections = query_all(
             "SELECT pc.*, e.full_name FROM punch_corrections pc JOIN employees e ON e.id = pc.employee_id ORDER BY pc.id DESC LIMIT 50"
         )
+    elif emp:
+        corrections = query_all(
+            "SELECT pc.*, e.full_name FROM punch_corrections pc JOIN employees e ON e.id = pc.employee_id WHERE pc.employee_id = %s ORDER BY pc.id DESC LIMIT 50",
+            (emp["id"],),
+        )
+    else:
+        corrections = []
 
-    unmapped = query_all(
-        """
-        SELECT rp.device_user_id, COUNT(*) AS punch_count, MAX(rp.punch_time_utc) AS last_seen
-        FROM raw_punches rp
-        LEFT JOIN employees e ON e.device_user_id = rp.device_user_id
-        WHERE e.id IS NULL
-        GROUP BY rp.device_user_id
-        ORDER BY last_seen DESC
-        """
-    )
-    employees = query_all("SELECT id, full_name, device_user_id FROM employees WHERE status = 'active' ORDER BY full_name")
+    unmapped: list[dict] = []
+    employees: list[dict] = []
+    if manager and can_edit:
+        unmapped = query_all(
+            """
+            SELECT rp.device_id, d.name AS device_name, rp.device_user_id, COUNT(*) AS punch_count, MAX(rp.punch_time_utc) AS last_seen
+            FROM raw_punches rp
+            JOIN devices d ON d.id = rp.device_id
+            WHERE rp.punch_time_utc >= NOW() - INTERVAL '90 days'
+              AND NOT EXISTS (SELECT 1 FROM device_user_map m WHERE m.device_id = rp.device_id AND m.device_user_id = rp.device_user_id)
+              AND NOT (d.legacy_badge_fallback AND EXISTS (SELECT 1 FROM employees e WHERE e.device_user_id = rp.device_user_id))
+            GROUP BY rp.device_id, d.name, rp.device_user_id
+            ORDER BY last_seen DESC
+            LIMIT 50
+            """
+        )
+        employees = query_all("SELECT id, full_name, device_user_id FROM employees WHERE status = 'active' ORDER BY full_name")
     holidays = query_all("SELECT * FROM holidays ORDER BY holiday_date DESC LIMIT 20")
     return render_template(
         "attendance.html",
@@ -346,7 +947,33 @@ def attendance_home():
         unmapped=unmapped,
         employees=employees,
         holidays=holidays,
+        can_edit_devices=can_edit,
+        is_attendance_manager=manager,
+        mock_enabled=mock_attendance_allowed(),
+        ot_summary=ot_summary,
+        range_from=range_from.isoformat(),
+        range_to=range_to.isoformat(),
+        page=page,
+        page_size=REGISTER_PAGE_SIZE,
+        total_days=total_days,
     )
+
+
+def _parse_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in _TRUTHY
+
+
+def _validate_pulse_url(pulse_url: str) -> str | None:
+    if not pulse_url:
+        return None
+    parsed = urlparse(pulse_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        return "pulse_bridge_url must be an http(s) URL without embedded credentials"
+    if len(pulse_url) > 300:
+        return "pulse_bridge_url is too long"
+    return None
 
 
 @attendance_bp.route("/attendance/api/devices", methods=["GET", "POST"])
@@ -354,26 +981,49 @@ def attendance_home():
 def api_upsert_device():
     """Register or update a live physical ZKTeco K40 device and optionally its ZKTeco-Pulse bridge URL."""
     if request.method == "GET":
-        rows = query_all(
-            "SELECT id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, serial_number, firmware_version, last_sync_at, last_record_count, device_capacity, clock_drift_seconds, last_device_time, last_error, status FROM devices ORDER BY id"
-        )
+        rows = query_all(f"SELECT {_DEVICE_PUBLIC_COLUMNS} FROM devices ORDER BY id")  # nosec B608  # column list is a module constant or static assignments; values bound, see docs/security/SQL_REVIEW.md
         return jsonify({"ok": True, "devices": rows})
 
-    import secrets as _secrets
-
-    data = request.get_json(silent=True) or {}
-    dev_id = data.get("id")
-    name = (data.get("name") or "").strip()
-    ip_addr = (data.get("ip_address") or "").strip()
+    data = get_json_object()
+    denied = _step_up_denied()
+    if denied:
+        return denied
+    dev_id_raw = data.get("id")
+    dev_id: int | None = None
+    if dev_id_raw not in (None, ""):
+        try:
+            dev_id = int(dev_id_raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": "id must be an integer"}), 400
+    name = str(data.get("name") or "").strip()
+    ip_addr = str(data.get("ip_address") or "").strip()
     if not name or not ip_addr:
         return jsonify({"error": "Device name and ip_address are required"}), 400
+    if not _DEVICE_NAME_RE.fullmatch(name):
+        return jsonify({"error": "Device name may contain letters, digits, spaces and . - _ : ( ) # / & only (max 80 chars)"}), 400
+    try:
+        ip_addr = validate_device_host(ip_addr, resolve=True)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     try:
         port = int(data.get("port", 4370))
-        comm_key = int(data.get("comm_key", 0))
     except (TypeError, ValueError):
-        return jsonify({"error": "port and comm_key must be integers"}), 400
+        return jsonify({"error": "port must be an integer"}), 400
     if not (1 <= port <= 65535):
         return jsonify({"error": "port must be between 1 and 65535"}), 400
+    try:
+        validate_device_port(port)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    comm_key_given = data.get("comm_key") not in (None, "")
+    comm_key = 0
+    if comm_key_given:
+        try:
+            comm_key = int(data.get("comm_key"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "comm_key must be an integer"}), 400
+        if not (0 <= comm_key <= MAX_COMM_KEY):
+            return jsonify({"error": f"comm_key must be between 0 and {MAX_COMM_KEY}"}), 400
     transport = (data.get("transport") or "tcp").strip().lower()
     if transport not in ("tcp", "udp"):
         return jsonify({"error": "transport must be 'tcp' or 'udp'"}), 400
@@ -381,68 +1031,133 @@ def api_upsert_device():
     try:
         ZoneInfo(tz_name)
     except Exception:
-        return jsonify({"error": f"Invalid timezone: {tz_name}"}), 400
+        return jsonify({"error": "Invalid timezone"}), 400
     pulse_url = (data.get("pulse_bridge_url") or "").strip()
-    if pulse_url and not (pulse_url.startswith("http://") or pulse_url.startswith("https://")):
-        return jsonify({"error": "pulse_bridge_url must start with http:// or https://"}), 400
+    pulse_err = _validate_pulse_url(pulse_url)
+    if pulse_err:
+        return jsonify({"error": pulse_err}), 400
 
     raw_token = (data.get("device_token") or "").strip()
+    if raw_token and len(raw_token) < MIN_DEVICE_TOKEN_LENGTH:
+        return jsonify({"error": f"device_token must be at least {MIN_DEVICE_TOKEN_LENGTH} characters (leave blank to auto-generate)"}), 400
+    rotate_requested = dev_id is not None and _parse_flag(data.get("rotate_token")) and not raw_token
     issued_token = None
-    if dev_id:
-        with db_cursor(commit=True) as cur:
-            if raw_token:
-                cur.execute(
-                    """
-                    UPDATE devices
-                    SET name = %s, ip_address = %s, port = %s, comm_key = %s, timezone = %s,
-                        transport = %s, pulse_bridge_url = %s, api_token_hash = %s
-                    WHERE id = %s
-                    RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
-                    """,
-                    (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, hash_device_token(raw_token), int(dev_id)),
-                )
-            else:
-                cur.execute(
-                    """
-                    UPDATE devices
-                    SET name = %s, ip_address = %s, port = %s, comm_key = %s, timezone = %s,
-                        transport = %s, pulse_bridge_url = %s
-                    WHERE id = %s
-                    RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
-                    """,
-                    (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, int(dev_id)),
-                )
-            row = cur.fetchone()
-        if not row:
-            return jsonify({"error": "Device not found"}), 404
-        log_audit("device_updated", "device", row["id"], new_data={"name": name, "ip": ip_addr, "port": port})
-        return jsonify({"ok": True, "device": row})
-
-    if not raw_token:
-        issued_token = "szk40_" + _secrets.token_urlsafe(18)
+    if rotate_requested:
+        issued_token = "szk40_" + secrets.token_urlsafe(32)
         raw_token = issued_token
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO devices (name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, api_token_hash, status)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'online')
-            ON CONFLICT (name) DO UPDATE SET
-                ip_address = EXCLUDED.ip_address,
-                port = EXCLUDED.port,
-                comm_key = EXCLUDED.comm_key,
-                timezone = EXCLUDED.timezone,
-                transport = EXCLUDED.transport,
-                pulse_bridge_url = EXCLUDED.pulse_bridge_url
-            RETURNING id, name, ip_address, port, comm_key, timezone, transport, pulse_bridge_url, status
-            """,
-            (name, ip_addr, port, comm_key, tz_name, transport, pulse_url, hash_device_token(raw_token)),
-        )
-        row = cur.fetchone()
-    log_audit("device_registered", "device", row["id"], new_data={"name": name, "ip": ip_addr, "port": port})
+    try:
+        token_hash = hash_device_token(raw_token) if raw_token else None
+    except RuntimeError:
+        return jsonify({"error": "DEVICE_PUSH_SHARED_SALT is not configured on the server"}), 503
+
+    try:
+        if dev_id is not None:
+            sets = ["name = %s", "ip_address = %s", "port = %s", "timezone = %s", "transport = %s", "pulse_bridge_url = %s"]
+            params: list = [name, ip_addr, port, tz_name, transport, pulse_url]
+            if comm_key_given:
+                sets += ["comm_key = %s", "comm_key_encrypted = %s"]
+                params += [0, _encrypt_comm_key(comm_key)]
+            if token_hash:
+                sets.append("api_token_hash = %s")
+                params.append(token_hash)
+            params.append(dev_id)
+            with db_cursor(commit=True) as cur:
+                cur.execute("SELECT timezone FROM devices WHERE id = %s FOR UPDATE", (dev_id,))
+                current = cur.fetchone()
+                if not current:
+                    return jsonify({"error": "Device not found"}), 404
+                if current["timezone"] != tz_name:
+                    cur.execute("SELECT 1 FROM raw_punches WHERE device_id = %s LIMIT 1", (dev_id,))
+                    if cur.fetchone():
+                        return jsonify({"error": "timezone cannot change once the device has recorded punches (it keys duplicate detection)"}), 409
+                cur.execute(
+                    f"UPDATE devices SET {', '.join(sets)} WHERE id = %s RETURNING id, name, ip_address, port, timezone, transport, pulse_bridge_url, status",  # nosec B608  # column list is a module constant or static assignments; values bound, see docs/security/SQL_REVIEW.md
+                    params,
+                )
+                row = cur.fetchone()
+            log_audit(
+                "device_updated",
+                "device",
+                row["id"],
+                new_data={"name": name, "ip": ip_addr, "port": port, "token_rotated": bool(token_hash), "comm_key_changed": comm_key_given},
+            )
+            if token_hash:
+                _alert_device_token(row["id"], name, "rotated")
+            resp = {"ok": True, "device": row}
+            if issued_token:
+                resp["device_token"] = issued_token
+            return jsonify(resp)
+
+        if not raw_token:
+            issued_token = "szk40_" + secrets.token_urlsafe(32)
+            raw_token = issued_token
+            token_hash = hash_device_token(raw_token)
+        with db_cursor(commit=True) as cur:
+            cur.execute("SELECT id FROM devices WHERE name = %s", (name,))
+            if cur.fetchone():
+                return jsonify({"error": "A device with this name already exists; edit it instead"}), 409
+            cur.execute(
+                """
+                INSERT INTO devices (name, ip_address, port, comm_key, comm_key_encrypted, timezone, transport, pulse_bridge_url, api_token_hash, status, legacy_badge_fallback)
+                VALUES (%s, %s, %s, 0, %s, %s, %s, %s, %s, 'online', FALSE)
+                RETURNING id, name, ip_address, port, timezone, transport, pulse_bridge_url, status
+                """,
+                (name, ip_addr, port, _encrypt_comm_key(comm_key), tz_name, transport, pulse_url, token_hash),
+            )
+            row = cur.fetchone()
+    except pg_errors.UniqueViolation:
+        return jsonify({"error": "Device name or token already in use"}), 409
+    log_audit(
+        "device_registered",
+        "device",
+        row["id"],
+        new_data={"name": name, "ip": ip_addr, "port": port, "token_issued": bool(issued_token), "comm_key_set": bool(comm_key)},
+    )
+    if token_hash:
+        _alert_device_token(row["id"], name, "issued")
     resp = {"ok": True, "device": row}
     if issued_token:
         resp["device_token"] = issued_token
     return jsonify(resp), 201
+
+
+class DeviceBusyError(RuntimeError):
+    """Another pull/probe already holds this terminal's single protocol session."""
+
+
+@contextmanager
+def device_session_lock(device_id: int):
+    """Serialize K40 sessions per device across web, worker and agent-adjacent callers (a K40 accepts one connection at a time)."""
+    from app.db import get_pool
+
+    with get_pool().connection() as lock_conn:
+        got = lock_conn.execute("SELECT pg_try_advisory_lock(%s, %s) AS ok", (DEVICE_LOCK_NAMESPACE, int(device_id))).fetchone()["ok"]
+        if not got:
+            raise DeviceBusyError("Device is busy with another sync; retry shortly")
+        try:
+            yield
+        finally:
+            lock_conn.execute("SELECT pg_advisory_unlock(%s, %s)", (DEVICE_LOCK_NAMESPACE, int(device_id)))
+
+
+def _public_device_error(exc: Exception) -> str:
+    from zk.exception import ZKErrorConnection, ZKErrorResponse, ZKNetworkError
+
+    if isinstance(exc, ValueError):
+        return str(exc)[:200]
+    if isinstance(exc, ZKErrorResponse):
+        return "Device rejected the request (check comm key)"
+    if isinstance(exc, (OSError, TimeoutError, ZKNetworkError, ZKErrorConnection)):
+        return "Device unreachable or timed out"
+    return "Device error; see server logs"
+
+
+def record_device_failure(device_id: int, exc: Exception) -> str:
+    logger.warning("K40 device %s sync/probe failed: %s", device_id, exc, exc_info=True)
+    err_str = _public_device_error(exc)
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE devices SET status = 'offline', last_error = %s, last_pull_at = NOW() WHERE id = %s", (err_str, device_id))
+    return err_str
 
 
 @attendance_bp.route("/attendance/api/devices/<int:device_id>/test", methods=["POST"])
@@ -456,13 +1171,15 @@ def api_test_k40_device(device_id: int):
         return jsonify({"error": "Device not found"}), 404
 
     try:
-        info = probe_k40_device(
-            device["ip_address"],
-            port=int(device["port"] or 4370),
-            comm_key=int(device.get("comm_key") or 0),
-            transport=device.get("transport") or "tcp",
-            timeout=6,
-        )
+        with device_session_lock(device_id):
+            info = probe_k40_device(
+                device["ip_address"],
+                port=int(device["port"] or 4370),
+                comm_key=get_device_comm_key(device),
+                transport=device.get("transport") or "tcp",
+                timeout=6,
+                device_timezone=device.get("timezone") or "Asia/Dhaka",
+            )
         new_status = "warning" if abs(info["clock_drift_seconds"]) > 120 else "online"
         with db_cursor(commit=True) as cur:
             cur.execute(
@@ -489,44 +1206,54 @@ def api_test_k40_device(device_id: int):
             )
         log_audit("device_probe_ok", "device", device_id, new_data=info)
         return jsonify({"ok": True, "probe": info, "status": new_status})
+    except DeviceBusyError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
     except Exception as exc:
-        err_str = str(exc)[:240]
-        with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE devices SET status = 'offline', last_error = %s WHERE id = %s", (err_str, device_id))
+        err_str = record_device_failure(device_id, exc)
         log_audit("device_probe_failed", "device", device_id, new_data={"error": err_str})
         return jsonify({"ok": False, "status": "offline", "error": err_str}), 502
 
 
-def sync_live_k40_device(device: dict, include_users: bool = True) -> dict:
-    """Pull live attendance punches (and optionally map users) directly from K40 over pyzk."""
+def _suggest_user_mappings(users: list[dict]) -> list[dict]:
+    """Suggest (never apply) badge -> employee mappings for unmapped terminal users with a unique exact-name match."""
+    suggestions: list[dict] = []
+    with db_cursor() as cur:
+        for u in users[:500]:
+            cur.execute(
+                "SELECT 1 FROM employees WHERE device_user_id = %s UNION ALL SELECT 1 FROM device_user_map WHERE device_user_id = %s LIMIT 1",
+                (u["device_user_id"], u["device_user_id"]),
+            )
+            if cur.fetchone():
+                continue
+            cur.execute(
+                "SELECT id, full_name FROM employees WHERE LOWER(full_name) = LOWER(%s) AND (device_user_id IS NULL OR device_user_id = '') LIMIT 2",
+                (u["name"],),
+            )
+            rows = cur.fetchall()
+            if len(rows) == 1:
+                suggestions.append({"device_user_id": u["device_user_id"], "terminal_name": u["name"], "employee_id": rows[0]["id"], "employee_name": rows[0]["full_name"]})
+    return suggestions[:200]
+
+
+def sync_live_k40_device(device: dict, include_users: bool = True, lock_device: bool = False) -> dict:
+    """Pull live attendance punches directly from K40 over pyzk using an incremental per-device watermark."""
     from sync_agent.zk_pull import pull_punches_from_k40
 
-    pulled = pull_punches_from_k40(
-        device["ip_address"],
-        port=int(device["port"] or 4370),
-        comm_key=int(device.get("comm_key") or 0),
-        transport=device.get("transport") or "tcp",
-        since_utc=None,
-        device_timezone=device.get("timezone") or "Asia/Dhaka",
-        include_users=include_users,
-    )
-    auto_mapped = 0
-    if pulled.get("users"):
-        with db_cursor(commit=True) as cur:
-            for u in pulled["users"]:
-                cur.execute("SELECT id FROM employees WHERE device_user_id = %s", (u["device_user_id"],))
-                if cur.fetchone():
-                    continue
-                cur.execute(
-                    "SELECT id FROM employees WHERE LOWER(full_name) = LOWER(%s) AND (device_user_id IS NULL OR device_user_id = '') LIMIT 1",
-                    (u["name"],),
-                )
-                matched = cur.fetchone()
-                if matched:
-                    cur.execute("UPDATE employees SET device_user_id = %s WHERE id = %s", (u["device_user_id"], matched["id"]))
-                    auto_mapped += 1
+    since = overlap_start(device.get("last_punch_utc"), PULL_OVERLAP_MINUTES)
+    with device_session_lock(device["id"]):
+        pulled = pull_punches_from_k40(
+            device["ip_address"],
+            port=int(device["port"] or 4370),
+            comm_key=get_device_comm_key(device),
+            transport=device.get("transport") or "tcp",
+            since_utc=since,
+            device_timezone=device.get("timezone") or "Asia/Dhaka",
+            include_users=include_users,
+            lock_device=lock_device,
+        )
+    suggestions = _suggest_user_mappings(pulled["users"]) if pulled.get("users") else []
 
-    res = ingest_raw_punches(
+    res = ingest_punches_chunked(
         device,
         pulled.get("punches") or [],
         clock_drift_seconds=int(pulled.get("clock_drift_seconds") or 0),
@@ -539,6 +1266,7 @@ def sync_live_k40_device(device: dict, include_users: bool = True) -> dict:
             SET serial_number = COALESCE(NULLIF(%s, ''), serial_number),
                 firmware_version = COALESCE(NULLIF(%s, ''), firmware_version),
                 last_device_time = COALESCE(NULLIF(%s, ''), last_device_time),
+                last_pull_at = NOW(),
                 last_error = ''
             WHERE id = %s
             """,
@@ -548,7 +1276,8 @@ def sync_live_k40_device(device: dict, include_users: bool = True) -> dict:
         **res,
         "record_count": pulled.get("record_count", 0),
         "users_discovered": len(pulled.get("users") or []),
-        "auto_mapped_users": auto_mapped,
+        "auto_mapped_users": 0,
+        "suggested_mappings": suggestions,
         "clock_drift_seconds": pulled.get("clock_drift_seconds", 0),
         "device_time": pulled.get("device_time", ""),
         "serial_number": pulled.get("serial_number", ""),
@@ -564,138 +1293,415 @@ def api_live_k40_sync(device_id: int):
         return jsonify({"error": "Device not found"}), 404
     try:
         res = sync_live_k40_device(device, include_users=True)
-        log_audit("device_live_sync", "device", device_id, new_data=res)
+        log_audit("device_live_sync", "device", device_id, new_data={k: v for k, v in res.items() if k != "suggested_mappings"})
         return jsonify({"ok": True, **res})
+    except DeviceBusyError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
     except Exception as exc:
-        err_str = str(exc)[:240]
-        with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE devices SET status = 'offline', last_error = %s WHERE id = %s", (err_str, device_id))
+        err_str = record_device_failure(device_id, exc)
         log_audit("device_live_sync_failed", "device", device_id, new_data={"error": err_str})
         return jsonify({"ok": False, "error": err_str}), 502
+
+
+def _pulse_origin_allowed(parsed) -> bool:
+    """Allow-list entries are `host:port` pairs; a bare host only matches the scheme's default port."""
+    allowed: set[str] = set()
+    for part in os.environ.get("ZKTECO_PULSE_ALLOWED_HOSTS", "").split(","):
+        part = part.strip().lower()
+        if part:
+            allowed.add(part)
+    env_url = os.environ.get("ZKTECO_PULSE_URL", "").strip()
+    if env_url:
+        env_parsed = urlparse(env_url)
+        if env_parsed.netloc:
+            allowed.add(env_parsed.netloc.lower())
+    host = (parsed.hostname or "").lower()
+    default_port = 443 if parsed.scheme == "https" else 80
+    try:
+        port = parsed.port or default_port
+    except ValueError:
+        return False
+    if f"{host}:{port}" in allowed:
+        return True
+    return host in allowed and port == default_port
+
+
+def _pulse_key_may_be_sent(parsed) -> bool:
+    """The bridge API key goes over plain http only to loopback/private literals unless explicitly allowed."""
+    if parsed.scheme == "https" or os.environ.get(ENV_PULSE_ALLOW_HTTP_KEY, "0").strip().lower() in _TRUTHY:
+        return True
+    host = (parsed.hostname or "").strip("[]").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost"
+    return ip.is_loopback or ip.is_private
+
+
+def _fetch_pulse_logs(bridge_url: str, headers: dict[str, str]) -> object:
+    parsed = urlparse(bridge_url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, port, timeout=8)
+    try:
+        base_path = parsed.path.rstrip("/")
+        conn.request("GET", f"{base_path}/api/logs?limit=250", headers=headers)
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError("Pulse bridge redirects are not followed")
+        body = resp.read(PULSE_MAX_RESPONSE_BYTES + 1)
+        if len(body) > PULSE_MAX_RESPONSE_BYTES:
+            raise ValueError("Pulse bridge response too large")
+        if resp.status >= 400:
+            raise ValueError(f"Pulse bridge returned HTTP {resp.status}")
+        return json.loads(body.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 @attendance_bp.route("/attendance/api/devices/<int:device_id>/sync-pulse", methods=["POST"])
 @require_module("attendance", "edit")
 def api_sync_via_pulse_bridge(device_id: int):
-    """Pull attendance logs from an operator-configured ZKTeco-Pulse service on the LAN/loopback."""
-    import json as _json
-    import urllib.request as _ureq
-    from urllib.parse import urlparse as _urlparse
-
+    """Pull attendance logs from an operator-allow-listed ZKTeco-Pulse service on the LAN/loopback."""
     device = query_one("SELECT * FROM devices WHERE id = %s", (device_id,))
     if not device:
         return jsonify({"error": "Device not found"}), 404
     bridge_url = (device.get("pulse_bridge_url") or os.environ.get("ZKTECO_PULSE_URL", "")).strip().rstrip("/")
     if not bridge_url:
         return jsonify({"error": "pulse_bridge_url is not configured on this device (e.g. http://127.0.0.1:8080)"}), 400
-    parsed = _urlparse(bridge_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    parsed = urlparse(bridge_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
         return jsonify({"error": "Invalid pulse_bridge_url"}), 400
+    if not _pulse_origin_allowed(parsed):
+        return jsonify({"error": "Pulse bridge host is not in ZKTECO_PULSE_ALLOWED_HOSTS"}), 400
 
-    api_key = (request.get_json(silent=True) or {}).get("api_key") or os.environ.get("ZKTECO_PULSE_API_KEY", "")
     headers = {"Accept": "application/json"}
-    if api_key:
+    api_key = os.environ.get("ZKTECO_PULSE_API_KEY", "")
+    if api_key and _pulse_key_may_be_sent(parsed):
         headers["X-API-Key"] = api_key
+    elif api_key:
+        logger.warning("ZKTECO_PULSE_API_KEY not sent to %s over plain http; use https or set ZKTECO_PULSE_ALLOW_HTTP_KEY=1", parsed.hostname)
 
     try:
-        # Optional live pull via ZKTeco-Pulse HTTP API (LAN bridge only)
-        logs_url = f"{bridge_url}/api/logs?limit=250"
-        req = _ureq.Request(logs_url, headers=headers, method="GET")  # nosec B310 - scheme validated http/https above for configured LAN K40 bridge
-        with _ureq.urlopen(req, timeout=8) as resp:  # nosec B310
-            payload = _json.loads(resp.read().decode("utf-8"))
-        raw_logs = payload.get("logs") or payload if isinstance(payload, dict) else (payload or [])
+        payload = _fetch_pulse_logs(bridge_url, headers)
+        raw_logs = (payload.get("logs") or []) if isinstance(payload, dict) else payload
+        if not isinstance(raw_logs, list):
+            raise ValueError("Unexpected pulse bridge payload")
         punches = []
-        for lg in raw_logs:
+        for lg in raw_logs[:MAX_PUNCHES_PER_REQUEST]:
+            if not isinstance(lg, dict):
+                continue
             duid = str(lg.get("badge_number") or lg.get("device_user_id") or "").strip()
             pt = lg.get("punch_time") or lg.get("punch_time_local")
             if duid and pt:
-                punches.append({
-                    "device_user_id": duid,
-                    "punch_time_local": str(pt).replace(" ", "T"),
-                    "raw_status": int(lg.get("punch_state") or 0),
-                    "source": "zk_k40",
-                })
+                try:
+                    state = int(lg.get("punch_state") or 0)
+                except (TypeError, ValueError):
+                    state = 0
+                punches.append({"device_user_id": duid, "punch_time_local": str(pt).replace(" ", "T"), "raw_status": state, "source": "zk_k40"})
         res = ingest_raw_punches(device, punches, clock_drift_seconds=0)
         log_audit("device_pulse_sync", "device", device_id, new_data=res)
-        return jsonify({"ok": True, "bridge_url": bridge_url, **res})
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)[:240]}), 502
+        return jsonify({"ok": True, **res})
+    except Exception:
+        logger.exception("Pulse bridge sync failed for device %s", device_id)
+        return jsonify({"ok": False, "error": "Pulse bridge request failed; see server logs"}), 502
 
 
 @attendance_bp.route("/attendance/api/mock-sync", methods=["POST"])
 @require_module("attendance", "edit")
 def api_mock_sync():
-    """Run local mock K40 punch sync for testing without physical hardware."""
+    """Run local mock K40 punch sync for testing without physical hardware (disabled unless ALLOW_MOCK_ATTENDANCE=1)."""
+    if not mock_attendance_allowed():
+        return jsonify({"error": "Mock attendance sync is disabled on this server"}), 404
     from sync_agent.mock_k40 import generate_mock_punches
 
     device = query_one("SELECT * FROM devices ORDER BY id LIMIT 1")
     if not device:
         return jsonify({"error": "No device registered"}), 404
-    punches = generate_mock_punches(today_dhaka())
+    punches = generate_mock_punches(business_today())
     res = ingest_raw_punches(device, punches, clock_drift_seconds=0)
+    log_audit("device_mock_sync", "device", device["id"], new_data=res)
     return jsonify({"ok": True, **res})
+
+
+def _parse_correction_time(value, tz: ZoneInfo) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("invalid datetime") from exc
+    if dt.year < 2000 or dt.year > 2100:
+        raise ValueError("datetime year is out of range")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    try:
+        return dt.astimezone(UTC_TZ)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("datetime is out of range") from exc
+
+
+def _step_up_denied():
+    """Privileged attendance mutations need a recent password proof (CLAUDE.md rule 7)."""
+    from app.auth import recent_auth_ok, step_up_required_response
+
+    if getattr(g, "current_user", None) and not recent_auth_ok():
+        return step_up_required_response()
+    return None
+
+
+def _alert_device_token(device_id: int, name: str, action: str) -> None:
+    push_notification(
+        title=f"Device token {action}: {name}",
+        body=f"An attendance device token was {action} for {name} (device #{device_id}). Confirm this was expected.",
+        link="/attendance",
+        severity="warn",
+        role_code="owner",
+    )
+
+
+def _api_device_map_needs_approval(device_id: int, duid: str, emp_id: int) -> bool:
+    """First mapping on an API device needs a second approver unless unmapped punches already belong to that employee's badge."""
+    punch = query_one(
+        "SELECT 1 AS ok FROM raw_punches WHERE device_id = %s AND device_user_id = %s LIMIT 1",
+        (device_id, duid),
+    )
+    suggested = query_one("SELECT id FROM employees WHERE device_user_id = %s AND status = 'active'", (duid,))
+    return not (punch and suggested and suggested["id"] == emp_id)
 
 
 @attendance_bp.route("/attendance/api/corrections", methods=["POST"])
 @require_module("attendance", "create")
 def api_request_correction():
     """Remote check-in or missing-punch correction (Dual-Control approval)."""
-    data = request.get_json(silent=True) or {}
-    emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
-    role = g.current_user.get("designation_code")
-    own_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
-    emp_id = data.get("employee_id") if role in ("owner", "pm", "accounts") and data.get("employee_id") else (own_emp["id"] if own_emp else None) or (emp["id"] if emp else None)
+    data = get_json_object()
+    user = g.current_user
+    own_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+    if _is_attendance_manager(user) and data.get("employee_id"):
+        try:
+            emp_id = int(data.get("employee_id"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "employee_id must be an integer"}), 400
+    else:
+        emp_id = own_emp["id"] if own_emp else None
     if not emp_id:
         return jsonify({"error": "employee_id required"}), 400
-    work_date = data.get("work_date") or today_dhaka().isoformat()
+    if not query_one("SELECT id FROM employees WHERE id = %s AND status = 'active'", (emp_id,)):
+        return jsonify({"error": "Employee not found or inactive"}), 404
+
+    biz_tz = _business_tz()
+    today = business_today()
+    try:
+        work_date = date.fromisoformat(str(data.get("work_date") or today.isoformat()).strip())
+    except ValueError:
+        return jsonify({"error": "work_date must be an ISO date (YYYY-MM-DD)"}), 400
+    if work_date > today:
+        return jsonify({"error": "work_date cannot be in the future"}), 400
+    if (today - work_date).days > CORRECTION_MAX_BACKDAYS:
+        return jsonify({"error": f"work_date is older than {CORRECTION_MAX_BACKDAYS} days"}), 400
     reason = (data.get("reason") or "").strip()
     if not reason:
         return jsonify({"error": "reason is required"}), 400
-    ctype = data.get("correction_type", "remote_checkin")
-    in_ts = data.get("requested_in_utc") or utc_now().isoformat()
-    out_ts = data.get("requested_out_utc") or None
+    if len(reason) > 1000:
+        return jsonify({"error": "reason is too long"}), 400
+    ctype = str(data.get("correction_type") or "remote_checkin").strip()
+    if ctype not in _CORRECTION_TYPES:
+        return jsonify({"error": f"correction_type must be one of {', '.join(_CORRECTION_TYPES)}"}), 400
 
-    with db_cursor(commit=True) as cur:
+    try:
+        in_dt = _parse_correction_time(data.get("requested_in_utc"), biz_tz)
+        out_dt = _parse_correction_time(data.get("requested_out_utc"), biz_tz)
+    except ValueError:
+        return jsonify({"error": "requested_in_utc / requested_out_utc must be ISO datetimes"}), 400
+    if in_dt is None and out_dt is None:
+        if ctype == "remote_checkin" and work_date == today:
+            in_dt = utc_now()
+        else:
+            return jsonify({"error": "requested_in_utc or requested_out_utc is required"}), 400
+    if in_dt is not None and out_dt is not None and out_dt < in_dt:
+        return jsonify({"error": "requested_out_utc cannot precede requested_in_utc"}), 400
+    anchor = in_dt or out_dt
+    if abs((anchor.astimezone(biz_tz).date() - work_date).days) > 1:
+        return jsonify({"error": "Requested times must fall on work_date"}), 400
+    if in_dt is not None and out_dt is not None and (out_dt - in_dt) > timedelta(hours=24):
+        return jsonify({"error": "Requested in/out span cannot exceed 24 hours"}), 400
+    if max(t for t in (in_dt, out_dt) if t is not None) > utc_now() + timedelta(minutes=5):
+        return jsonify({"error": "Requested times cannot be in the future"}), 400
+
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute("SELECT id FROM punch_corrections WHERE employee_id = %s AND work_date = %s AND status = 'pending'", (emp_id, work_date))
+            if cur.fetchone():
+                return jsonify({"error": "A pending correction already exists for this employee and date"}), 409
+            cur.execute(
+                """
+                INSERT INTO punch_corrections
+                    (employee_id, work_date, requested_in_utc, requested_out_utc, reason, correction_type, creator_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (emp_id, work_date, in_dt, out_dt, reason, ctype, user["id"]),
+            )
+            pc_id = cur.fetchone()["id"]
+            approval_id = create_approval_request(
+                entity_type="punch_correction",
+                entity_id=pc_id,
+                action_type=ctype,
+                payload={
+                    "employee_id": emp_id,
+                    "work_date": work_date.isoformat(),
+                    "correction_type": ctype,
+                    "requested_in_utc": in_dt.isoformat() if in_dt else None,
+                    "requested_out_utc": out_dt.isoformat() if out_dt else None,
+                },
+                reason=reason,
+                creator_id=user["id"],
+                cur=cur,
+            )
+    except pg_errors.UniqueViolation:
+        return jsonify({"error": "A pending correction already exists for this employee and date"}), 409
+    return jsonify({"ok": True, "correction_id": pc_id, "approval_id": approval_id}), 201
+
+
+def apply_device_user_mapping(cur, employee_id: int, duid: str, device_id: int | None, actor_id: int | None) -> dict:
+    """Apply a badge mapping and recompute affected employees' recent days (bounded)."""
+    affected_emp_ids = {employee_id}
+    previous_employee_id: int | None = None
+    if device_id is not None:
+        cur.execute("SELECT employee_id FROM device_user_map WHERE device_id = %s AND device_user_id = %s FOR UPDATE", (device_id, duid))
+        row = cur.fetchone()
+        if row:
+            previous_employee_id = row["employee_id"]
+        else:
+            cur.execute("SELECT legacy_badge_fallback FROM devices WHERE id = %s", (device_id,))
+            dev_row = cur.fetchone()
+            row = None
+            if dev_row and dev_row["legacy_badge_fallback"]:
+                cur.execute("SELECT id FROM employees WHERE device_user_id = %s", (duid,))
+                row = cur.fetchone()
+            previous_employee_id = row["id"] if row else None
         cur.execute(
             """
-            INSERT INTO punch_corrections
-                (employee_id, work_date, requested_in_utc, requested_out_utc, reason, correction_type, creator_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            RETURNING id
+            INSERT INTO device_user_map (device_id, device_user_id, employee_id, created_by)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (device_id, device_user_id) DO UPDATE SET employee_id = EXCLUDED.employee_id, created_by = EXCLUDED.created_by
             """,
-            (emp_id, work_date, in_ts, out_ts, reason, ctype, g.current_user["id"]),
+            (device_id, duid, employee_id, actor_id),
         )
-        pc_id = cur.fetchone()["id"]
+    else:
+        cur.execute("SELECT id FROM employees WHERE device_user_id = %s AND id <> %s FOR UPDATE", (duid, employee_id))
+        row = cur.fetchone()
+        if row:
+            previous_employee_id = row["id"]
+            cur.execute("UPDATE employees SET device_user_id = NULL WHERE id = %s", (row["id"],))
+        cur.execute("UPDATE employees SET device_user_id = %s WHERE id = %s", (duid, employee_id))
+    if previous_employee_id:
+        affected_emp_ids.add(previous_employee_id)
 
-    approval_id = create_approval_request(
-        entity_type="punch_correction",
-        entity_id=pc_id,
-        action_type=ctype,
-        payload={"employee_id": emp_id, "work_date": work_date},
-        reason=reason,
-        creator_id=g.current_user["id"],
-    )
-    return jsonify({"ok": True, "correction_id": pc_id, "approval_id": approval_id}), 201
+    since = utc_now() - timedelta(days=MAP_RECOMPUTE_DAYS)
+    biz_tz_name = _business_tz().key
+    if device_id is not None:
+        cur.execute(
+            """
+            SELECT DISTINCT (COALESCE(corrected_time_utc, punch_time_utc) AT TIME ZONE %s)::date AS d
+            FROM raw_punches
+            WHERE device_user_id = %s AND device_id = %s AND punch_time_utc >= %s
+            """,
+            (biz_tz_name, duid, device_id, since),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT DISTINCT (COALESCE(corrected_time_utc, punch_time_utc) AT TIME ZONE %s)::date AS d
+            FROM raw_punches
+            WHERE device_user_id = %s AND punch_time_utc >= %s
+            """,
+            (biz_tz_name, duid, since),
+        )
+    recompute_dates: set[date] = set()
+    for r in cur.fetchall():
+        recompute_dates.add(r["d"])
+        recompute_dates.add(r["d"] - timedelta(days=1))
+        recompute_dates.add(r["d"] + timedelta(days=1))
+    ordered = sorted(recompute_dates)[-MAX_MAP_RECOMPUTE_DATES:]
+    for eid in sorted(affected_emp_ids):
+        for d in ordered:
+            recompute_attendance_day(cur, eid, d)
+    return {"previous_employee_id": previous_employee_id, "recomputed_dates": len(ordered)}
 
 
 @attendance_bp.route("/attendance/api/map-user", methods=["POST"])
 @require_module("attendance", "edit")
 def api_map_device_user():
-    data = request.get_json(silent=True) or {}
-    role = g.current_user.get("designation_code")
-    own_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
-    emp_id = data.get("employee_id") if role in ("owner", "pm", "accounts") and data.get("employee_id") else (own_emp["id"] if own_emp else None)
+    data = get_json_object()
+    user = g.current_user
+    if not _is_attendance_manager(user):
+        return jsonify({"error": "Forbidden: only attendance managers can map device users"}), 403
+    denied = _step_up_denied()
+    if denied:
+        return denied
     duid = str(data.get("device_user_id") or "").strip()
-    if not emp_id or not duid:
-        return jsonify({"error": "employee_id and device_user_id required"}), 400
-    with db_cursor(commit=True) as cur:
-        cur.execute("UPDATE employees SET device_user_id = %s WHERE id = %s", (duid, emp_id))
-        cur.execute("SELECT DISTINCT DATE(punch_time_local) AS d FROM raw_punches WHERE device_user_id = %s", (duid,))
-        recompute_dates: set[date] = set()
-        for r in cur.fetchall():
-            recompute_dates.add(r["d"])
-            recompute_dates.add(r["d"] - timedelta(days=1))
-        for d in sorted(recompute_dates):
-            recompute_attendance_day(cur, int(emp_id), d)
-    log_audit("device_user_mapped", "employee", emp_id, new_data={"device_user_id": duid})
+    if not duid or not _BADGE_RE.fullmatch(duid):
+        return jsonify({"error": "device_user_id is required (letters, digits, . - _ only)"}), 400
+    try:
+        emp_id = int(data.get("employee_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "employee_id must be an integer"}), 400
+    device_id = None
+    if data.get("device_id") not in (None, ""):
+        try:
+            device_id = int(data.get("device_id"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "device_id must be an integer"}), 400
+        mapped_device = query_one("SELECT id, legacy_badge_fallback FROM devices WHERE id = %s", (device_id,))
+        if not mapped_device:
+            return jsonify({"error": "Device not found"}), 404
+    emp = query_one("SELECT id, device_user_id FROM employees WHERE id = %s AND status = 'active'", (emp_id,))
+    if not emp:
+        return jsonify({"error": "Employee not found or inactive"}), 404
+
+    if device_id is not None:
+        owner = query_one("SELECT employee_id FROM device_user_map WHERE device_id = %s AND device_user_id = %s", (device_id, duid))
+        owner_id = owner["employee_id"] if owner else None
+        if owner_id is None and mapped_device["legacy_badge_fallback"]:
+            legacy = query_one("SELECT id FROM employees WHERE device_user_id = %s", (duid,))
+            owner_id = legacy["id"] if legacy else None
+        conflict = owner_id is not None and owner_id != emp_id
+        if not conflict and not mapped_device["legacy_badge_fallback"] and _api_device_map_needs_approval(device_id, duid, emp_id):
+            conflict = True
+    else:
+        owner = query_one("SELECT id FROM employees WHERE device_user_id = %s", (duid,))
+        owner_id = owner["id"] if owner else None
+        conflict = (owner_id is not None and owner_id != emp_id) or bool(emp["device_user_id"] and emp["device_user_id"] != duid)
+
+    if conflict:
+        if owner_id is None:
+            reason = f"Map badge {duid} on device #{device_id} to employee #{emp_id} (first mapping requires a second approver)"
+        else:
+            reason = f"Remap badge {duid} to employee #{emp_id} (currently employee #{owner_id})"
+        approval_id = create_approval_request(
+            entity_type="device_user_map",
+            entity_id=emp_id,
+            action_type="remap_device_user",
+            payload={"employee_id": emp_id, "device_user_id": duid, "device_id": device_id, "previous_employee_id": owner_id, "previous_badge": emp["device_user_id"]},
+            reason=reason,
+            creator_id=user["id"],
+        )
+        return jsonify({"ok": True, "pending_approval": True, "approval_id": approval_id}), 202
+
+    try:
+        with db_cursor(commit=True) as cur:
+            info = apply_device_user_mapping(cur, emp_id, duid, device_id, user["id"])
+    except pg_errors.UniqueViolation:
+        return jsonify({"error": "Badge is already mapped to another employee"}), 409
+    log_audit(
+        "device_user_mapped",
+        "employee",
+        emp_id,
+        old_data={"device_user_id": emp["device_user_id"], "previous_employee_id": info["previous_employee_id"]},
+        new_data={"device_user_id": duid, "device_id": device_id, "recomputed_dates": info["recomputed_dates"]},
+    )
     return jsonify({"ok": True})

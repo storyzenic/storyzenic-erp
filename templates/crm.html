@@ -21,19 +21,19 @@
   <button class="sz-tab" data-tab="onboarding">Client Onboarding ({{ onboarding_clients | length }})</button>
   <button class="sz-tab" data-tab="commissions">BD Commissions ({{ commissions | length }})</button>
   <button class="sz-tab" data-tab="sources">Lead Sources &amp; Rules</button>
-  <button class="br-btn" style="margin-left:auto;" type="button" onclick="openModal('import-leads-modal')">Import CSV</button>
-  <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('crm', 'lead')">Settings</button>
-  <button class="br-btn br-btn-primary" onclick="openModal('lead-modal')">+ New Lead</button>
+  <button class="br-btn" style="margin-left:auto;" type="button" data-click="openModal('import-leads-modal')">Import CSV</button>
+  <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('crm', 'lead')">Settings</button>
+  <button class="br-btn br-btn-primary" data-click="openModal('lead-modal')">+ New Lead</button>
 </div>
 
 <div class="sz-panel active" id="tab-leads">
   <div class="br-card" style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-    <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:220px;" oninput="filterLeadsTable()">
-    <select class="br-select" id="crm-stage-filter" aria-label="Filter by stage" style="width:auto;" onchange="filterLeadsTable()">
+    <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:220px;" data-input="filterLeadsTable()">
+    <select class="br-select" id="crm-stage-filter" aria-label="Filter by stage" style="width:auto;" data-change="filterLeadsTable()">
       <option value="">All Stages</option>
       {% for s in stages %}<option value="{{ s }}">{{ s.replace('_', ' ').title() }}</option>{% endfor %}
     </select>
-    <select class="br-select" id="crm-temp-filter" aria-label="Filter by temperature" style="width:auto;" onchange="filterLeadsTable()">
+    <select class="br-select" id="crm-temp-filter" aria-label="Filter by temperature" style="width:auto;" data-change="filterLeadsTable()">
       <option value="">All Temps</option>
       <option value="hot">Hot (&ge;70)</option>
       <option value="warm">Warm (40–69)</option>
@@ -44,16 +44,16 @@
         <option value="">Enroll Sequence...</option>
         {% for seq in sequences %}<option value="{{ seq.id }}">{{ seq.name }}</option>{% endfor %}
       </select>
-      <button class="br-btn" type="button" onclick="bulkEnrollSequence()">Enroll Selected</button>
+      <button class="br-btn" type="button" data-click="bulkEnrollSequence()">Enroll Selected</button>
       <select class="br-select" id="crm-bulk-owner" aria-label="Bulk assign owner" style="width:auto;">
         {% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}
       </select>
-      <button class="br-btn" type="button" onclick="bulkAssignLeads()">Bulk Assign</button>
+      <button class="br-btn" type="button" data-click="bulkAssignLeads()">Bulk Assign</button>
     </div>
   </div>
   <div class="br-table-wrap">
     <table class="br-table" id="crm-leads-tbl">
-      <thead><tr><th><input type="checkbox" aria-label="Select all leads" onclick="document.querySelectorAll('.crm-sel').forEach(function(c){c.checked=this.checked;}.bind(this))"></th><th>Lead / Brand</th><th>Score</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Actions</th></tr></thead>
+      <thead><tr><th><input type="checkbox" aria-label="Select all leads" data-click="toggleAllLeads(this.checked)"></th><th>Lead / Brand</th><th>Score</th><th>Channel / Source</th><th class="sz-num">Budget</th><th>Stage</th><th>Owner</th><th>Actions</th></tr></thead>
       <tbody>
         {% for l in leads %}
         <tr data-stage="{{ l.stage }}" data-temp="{{ l.temperature or 'warm' }}" data-q="{{ (l.lead_name ~ ' ' ~ (l.brand_name or '') ~ ' ' ~ (l.contact_email or '')) | lower }}">
@@ -72,8 +72,8 @@
           <td>
             {% set u = (l.creator_channel_url or '') | lower %}
             {% set mark = 'youtube.svg' if 'youtube' in u else ('instagram.svg' if 'instagram' in u else ('tiktok.svg' if 'tiktok' in u else ('facebook.svg' if 'facebook' in u else 'youtube.svg'))) %}
-            {% if l.creator_channel_url %}
-            <a href="{{ l.creator_channel_url }}" target="_blank" rel="noopener" class="sz-mark-pill" style="text-decoration:none;">
+            {% if l.creator_channel_url and (u.startswith('http://') or u.startswith('https://')) %}
+            <a href="{{ l.creator_channel_url }}" target="_blank" rel="noopener noreferrer" class="sz-mark-pill" style="text-decoration:none;">
               <img class="sz-mark" src="{{ url_for('static', filename='img/marks/' + mark) }}" alt="">{{ l.source }}
             </a>
             {% else %}<span class="br-badge">{{ l.source }}</span>{% endif %}
@@ -81,7 +81,7 @@
           </td>
           <td class="sz-num"><strong>{{ l.currency }} {{ l.estimated_budget }}</strong></td>
           <td>
-            <select class="br-select" style="min-width:130px;" onchange="changeLeadStage({{ l.id }}, this.value)">
+            <select class="br-select" style="min-width:130px;" data-change="changeLeadStage({{ l.id }}, this.value)">
               {% for s in stages %}
               <option value="{{ s }}" {% if l.stage == s %}selected{% endif %}>{{ s.replace('_', ' ').title() }}</option>
               {% endfor %}
@@ -90,7 +90,7 @@
           <td>{{ l.owner_name or '—' }}</td>
           <td>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="br-btn br-btn-primary" type="button" onclick="openJourneyModal({{ l.id }})">Journey</button>
+              <button class="br-btn br-btn-primary" type="button" data-click="openJourneyModal({{ l.id }})">Journey</button>
               <button class="br-btn" data-action="open-proposal" data-id="{{ l.id }}" data-name="{{ l.brand_name or l.lead_name }}" data-currency="{{ l.currency }}" data-budget="{{ l.estimated_budget }}">+ Proposal</button>
               <button class="br-btn" data-sz-chatter="1" data-entity="lead" data-id="{{ l.id }}" data-label="{{ l.brand_name or l.lead_name }}">Chatter</button>
             </div>
@@ -113,7 +113,7 @@
         <span class="br-badge">{{ leads | selectattr('stage', 'equalto', s) | list | length }}</span>
       </div>
       {% for l in leads if l.stage == s %}
-      <div class="br-card" style="padding:10px;margin-bottom:8px;background:var(--bg-elevated);cursor:pointer;" onclick="openJourneyModal({{ l.id }})">
+      <div class="br-card" style="padding:10px;margin-bottom:8px;background:var(--bg-elevated);cursor:pointer;" data-click="openJourneyModal({{ l.id }})">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <strong style="font-size:13px;">{{ l.brand_name or l.lead_name }}</strong>
           <span class="br-badge accent" style="font-size:10px;">{{ l.lead_score or 50 }}</span>
@@ -167,7 +167,7 @@
               <td><span class="br-badge">{{ c.target_segment }}</span></td>
               <td style="font-size:11.5px;">Sent: <strong>{{ c.sent_count }}</strong> · Opens: <strong>{{ c.open_count }}</strong> · Clicks: <strong>{{ c.click_count }}</strong></td>
               <td>
-                <button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" onclick="sendCampaign({{ c.id }})">Send Now</button>
+                <button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" data-click="sendCampaign({{ c.id }})">Send Now</button>
               </td>
             </tr>
             {% else %}
@@ -181,7 +181,7 @@
     <div class="br-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
         <h3 style="margin:0;font-size:15px;">Automated Drip Sequences</h3>
-        <button class="br-btn" type="button" onclick="processSequences()">Run Due Steps</button>
+        <button class="br-btn" type="button" data-click="processSequences()">Run Due Steps</button>
       </div>
       <form id="sequence-form" class="sz-form-grid" style="margin-bottom:14px;">
         <div class="sz-field"><label>Sequence Name *</label><input class="br-input" name="name" required placeholder="Creator Nurture 2-Step"></div>
@@ -238,9 +238,9 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/print/proposal/{{ p.id }}" target="_blank">Print</a>
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/pdf/proposal/{{ p.id }}.pdf" target="_blank">PDF</a>
-              <button class="br-btn" style="padding:4px 8px;font-size:11px;" onclick="createESign('proposal', {{ p.id }})">E-Sign Link</button>
+              <button class="br-btn" style="padding:4px 8px;font-size:11px;" data-click="createESign('proposal', {{ p.id }})">E-Sign Link</button>
               {% if p.status != 'converted' %}
-              <button class="br-btn br-btn-primary" onclick="convertProposal({{ p.id }})">1-Click Convert → Contract &amp; Invoice</button>
+              <button class="br-btn br-btn-primary" data-click="convertProposal({{ p.id }})">1-Click Convert → Contract &amp; Invoice</button>
               {% else %}
               <span class="br-badge ok">Converted</span>
               {% endif %}
@@ -265,7 +265,7 @@
       </div>
       {% for st in oc.steps %}
       <label class="ob-step-row" style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-subtle);cursor:pointer;font-size:12.5px;">
-        <input type="checkbox" {% if st.is_done %}checked{% endif %} onchange="toggleOnboardingStep({{ st.id }}, this)">
+        <input type="checkbox" {% if st.is_done %}checked{% endif %} data-change="toggleOnboardingStep({{ st.id }}, this)">
         <span style="{% if st.is_done %}text-decoration:line-through;color:var(--text-muted);{% endif %}">{{ st.title }}</span>
       </label>
       {% endfor %}
@@ -318,7 +318,7 @@
     <div class="br-card">
       <h3 style="margin:0 0 10px;font-size:15px;">Framer Intake &amp; Auto-Assign Policy</h3>
       <p style="font-size:12.5px;color:var(--text-secondary);">Webhook Endpoint: <code>POST /api/v1/webhooks/framer</code> (HMAC + Idempotent deduplication).</p>
-      <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('crm', 'lead')">Edit Lead Sources &amp; Follow-up SLA</button>
+      <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('crm', 'lead')">Edit Lead Sources &amp; Follow-up SLA</button>
     </div>
   </div>
 </div>
@@ -328,7 +328,7 @@
   <div class="sz-modal" style="max-width:740px;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <h3 id="jr-title" style="margin:0;">End-to-End Client Journey</h3>
-      <button type="button" class="br-btn" onclick="closeModal('journey-modal')">Close</button>
+      <button type="button" class="br-btn" data-click="closeModal('journey-modal')">Close</button>
     </div>
     <div id="jr-summary" style="font-size:12.5px;color:var(--text-secondary);margin-bottom:12px;"></div>
     <form id="jr-touch-form" class="sz-form-grid" style="margin-bottom:14px;">
@@ -368,7 +368,7 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
         </select>
       </div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
-        <button type="button" class="br-btn" onclick="closeModal('import-leads-modal')">Cancel</button>
+        <button type="button" class="br-btn" data-click="closeModal('import-leads-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Import Leads</button>
       </div>
     </form>
@@ -389,7 +389,7 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
       <div class="sz-field"><label>Owner</label><select class="br-select" name="owner_id">{% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}</select></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Service Interest</label><input class="br-input" name="service_interest" placeholder="4x Long-Form YouTube Edits/mo" aria-label="4x Long-Form YouTube Edits/mo"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="closeModal('lead-modal')">Cancel</button>
+        <button type="button" class="br-btn" data-click="closeModal('lead-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Save Lead</button>
       </div>
     </form>
@@ -412,7 +412,7 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
       <div class="sz-field"><label>SLA Turnaround (Hours)</label><input class="br-input" name="sla_turnaround_hours" type="number" value="48"></div>
       <div class="sz-field"><label>Deposit %</label><input class="br-input" name="deposit_percent" type="number" value="50"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="closeModal('proposal-modal')">Cancel</button>
+        <button type="button" class="br-btn" data-click="closeModal('proposal-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Create Proposal</button>
       </div>
     </form>
@@ -421,7 +421,10 @@ Maya Lin,TechCraft Studio,maya@techcraft.example,YouTube Outbound,3200</textarea
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
+function toggleAllLeads(checked) {
+  document.querySelectorAll('.crm-sel').forEach(function (c) { c.checked = checked; });
+}
 document.querySelectorAll('.sz-tab[data-tab]').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-tab[data-tab]').forEach(function (b) { b.classList.remove('active'); });
@@ -495,7 +498,8 @@ function createESign(etype, eid) {
   window.szFetch('/api/esign/create', { method: 'POST', body: JSON.stringify({ entity_type: etype, entity_id: eid }) })
     .then(function (r) { return r.json(); })
     .then(function (d) {
-      if (d.ok) { window.szToast('E-Sign link ready: ' + d.sign_url); window.open(d.sign_url, '_blank'); }
+      if (d.ok && d.sign_url) { window.szToast('E-Sign link ready: ' + d.sign_url); window.open(d.sign_url, '_blank'); }
+      else if (d.ok) window.szToast('E-Sign link e-mailed to the client (delivery: ' + d.delivery + ').');
       else window.szToast(d.error || 'Failed', 'error');
     });
 }
@@ -538,6 +542,7 @@ document.getElementById('campaign-form').addEventListener('submit', function (e)
     });
 });
 function sendCampaign(cid) {
+  if (!window.confirm('Send this campaign now to all eligible recipients? This cannot be undone.')) return;
   window.szFetch('/crm/api/campaigns/' + cid + '/send', { method: 'POST', body: '{}' })
     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {

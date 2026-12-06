@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
 import hashlib
 import hmac
 import io
 import json
-import os
 
-from app.db import query_one
+from app.db import db_cursor, query_one
 from sync_agent import agent as sync_agent_mod
 from tests.conftest import login_as
 from worker import run_monthly_retainer_drafts, run_subscription_alerts
@@ -134,6 +132,9 @@ def test_bd_commission_moves_pending_to_earned_on_deposit_settlement(app, client
         headers={"X-CSRF-Token": csrf_bd},
         json={"lead_id": lead_id, "total_amount": 2000, "deposit_percent": 50},
     ).get_json()["proposal"]["id"]
+    with app.app_context():
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s", (prop_id,))
     inv_id = client.post(f"/crm/api/proposals/{prop_id}/convert", headers={"X-CSRF-Token": csrf_bd}, json={}).get_json()["invoice_id"]
 
     with app.app_context():
@@ -141,6 +142,7 @@ def test_bd_commission_moves_pending_to_earned_on_deposit_settlement(app, client
         assert comm["status"] == "pending"
 
     csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
+    assert client.post(f"/accounting/api/invoices/{inv_id}/issue", headers={"X-CSRF-Token": csrf_acc}, json={}).status_code == 200
     r_pay = client.post(
         f"/accounting/api/invoices/{inv_id}/pay",
         headers={"X-CSRF-Token": csrf_acc},
@@ -157,7 +159,16 @@ def test_subscriptions_worker_retainers_and_static_assets(app, client):
     with app.app_context():
         sub = query_one("SELECT id FROM subscriptions ORDER BY id LIMIT 1")
     r_sub = client.post(f"/accounting/api/subscriptions/{sub['id']}/pay", headers={"X-CSRF-Token": csrf_acc}, json={})
-    assert r_sub.status_code == 200
+    if r_sub.status_code == 202:
+        # A renewal that, with this user's other spend, crosses the rolling cap waits for a second person.
+        csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+        assert client.post(
+            f"/admin/api/approvals/{r_sub.get_json()['approval_id']}/decide",
+            headers={"X-CSRF-Token": csrf_own},
+            json={"decision": "approved"},
+        ).status_code == 200
+    else:
+        assert r_sub.status_code == 200
 
     with app.app_context():
         assert run_subscription_alerts() >= 0

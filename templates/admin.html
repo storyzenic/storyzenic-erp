@@ -41,9 +41,9 @@
         <a class="br-btn" href="/change-password">Change Password</a>
         {% if current_user.totp_enabled %}
         <span class="br-badge ok">2FA Active</span>
-        <button class="br-btn br-btn-danger" type="button" onclick="disableMfa()">Disable 2FA</button>
+        <button class="br-btn br-btn-danger" type="button" data-click="disableMfa()">Disable 2FA</button>
         {% else %}
-        <button class="br-btn br-btn-primary" type="button" onclick="setupMfa()">Enable 2FA (Authenticator)</button>
+        <button class="br-btn br-btn-primary" type="button" data-click="setupMfa()">Enable 2FA (Authenticator)</button>
         {% endif %}
       </div>
 
@@ -97,8 +97,8 @@
               <span class="br-badge">Dual-Control Locked (Own Request)</span>
             {% else %}
               <div style="display:flex;gap:6px;">
-                <button class="br-btn br-btn-success" onclick="decideApproval({{ a.id }}, 'approved')">Approve</button>
-                <button class="br-btn br-btn-danger" onclick="decideApproval({{ a.id }}, 'rejected')">Reject</button>
+                <button class="br-btn br-btn-success" data-click="decideApproval({{ a.id }}, 'approved')">Approve</button>
+                <button class="br-btn br-btn-danger" data-click="decideApproval({{ a.id }}, 'rejected')">Reject</button>
               </div>
             {% endif %}
           </td>
@@ -129,7 +129,7 @@
           {% if current_user.designation_code == 'owner' %}
           <td>
             {% if e.user_id and e.user_id != current_user.id %}
-            <button class="br-btn br-btn-danger" type="button" style="padding:3px 8px;font-size:11px;" onclick="deactivateUser({{ e.user_id }}, '{{ e.full_name | e }}')">Offboard</button>
+            <button class="br-btn br-btn-danger" type="button" style="padding:3px 8px;font-size:11px;" data-click='deactivateUser({{ e.user_id }}, {{ e.full_name|tojson }})'>Offboard</button>
             {% endif %}
           </td>
           {% endif %}
@@ -163,7 +163,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-tab').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-tab').forEach(function (b) { b.classList.remove('active'); });
@@ -215,13 +215,23 @@ function saveSetting(key) {
   }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      if (res.j.pending_approval_id) return window.szToast('Submitted for approval #' + res.j.pending_approval_id, 'warn');
       window.szToast('Saved setting: ' + key);
     });
 }
-function setupMfa() {
-  window.szFetch('/api/auth/mfa/setup', { method: 'POST', body: '{}' })
+function setupMfa(enrolmentCode) {
+  var pw = prompt('Confirm your current password to enrol an authenticator:');
+  if (!pw) return;
+  var payload = { current_password: pw };
+  if (enrolmentCode) payload.enrolment_code = enrolmentCode;
+  window.szFetch('/api/auth/mfa/setup', { method: 'POST', body: JSON.stringify(payload) })
     .then(function (r) { return r.json(); })
     .then(function (d) {
+      if (d.enrolment_code_required && !enrolmentCode) {
+        var supplied = prompt('An owner reset your MFA. Enter the one-time enrolment code they gave you:');
+        if (supplied) setupMfa(supplied.trim());
+        return;
+      }
       if (!d.ok) return window.szToast(d.error || 'MFA setup failed', 'error');
       var code = prompt('Add secret to Authenticator app:\n' + d.secret + '\n\nEnter 6-digit code to activate 2FA:');
       if (!code) return;
@@ -230,6 +240,7 @@ function setupMfa() {
         .then(function (res2) {
           if (!res2.ok) return window.szToast(res2.j.error || 'Invalid code', 'error');
           window.szToast('2FA enabled!');
+          alert('Save these one-time recovery codes now (shown only once):\n\n' + (res2.j.recovery_codes || []).join('\n'));
           location.reload();
         });
     });

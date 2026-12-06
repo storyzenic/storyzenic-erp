@@ -15,10 +15,10 @@
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
     <a class="br-btn br-btn-primary" href="/website/editor">Open Visual Canvas Editor</a>
     <a class="br-btn" href="/site" target="_blank">View Live Public /site</a>
-    <button class="br-btn" type="button" onclick="document.getElementById('preview-modal').classList.add('open')">Quick Preview</button>
-    <button class="br-btn" type="button" onclick="bridge('sanity-sync')">Sync Sanity</button>
-    <button class="br-btn" type="button" onclick="bridge('indexnow')">Ping IndexNow</button>
-    <button class="br-btn" type="button" onclick="bridge('vercel-deploy')">Trigger Vercel Deploy</button>
+    <button class="br-btn" type="button" data-modal-open="preview-modal">Quick Preview</button>
+    <button class="br-btn" type="button" data-click="bridge('sanity-sync')">Sync Sanity</button>
+    <button class="br-btn" type="button" data-click="bridge('indexnow')">Ping IndexNow</button>
+    <button class="br-btn" type="button" data-click="bridge('vercel-deploy')">Trigger Vercel Deploy</button>
   </div>
 </div>
 
@@ -40,7 +40,7 @@
       <div class="sz-field"><label>Primary CTA Label</label><input class="br-input" name="primary_cta_label" value="{{ settings.primary_cta_label or '' }}"></div>
       <div class="sz-field"><label>Primary CTA URL</label><input class="br-input" name="primary_cta_url" value="{{ settings.primary_cta_url or '/contact' }}"></div>
       <div class="sz-field"><label>Announcement Banner</label><input class="br-input" name="announcement_banner" value="{{ settings.announcement_banner or '' }}"></div>
-      <div class="sz-field"><label>Contact Email</label><input class="br-input" name="contact_email" value="{{ settings.contact_email or 'hello@storyzenic.com' }}"></div>
+      <div class="sz-field"><label>Contact Email</label><input class="br-input" name="contact_email" value="{{ settings.contact_email }}"></div>
       <div class="sz-field"><label>SEO Title</label><input class="br-input" name="seo_title" value="{{ settings.seo_title or '' }}"></div>
       <div class="sz-field"><label>OG Image URL</label><input class="br-input" name="og_image_url" value="{{ settings.og_image_url or '' }}"></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>SEO Meta Description</label><input class="br-input" name="seo_description" value="{{ settings.seo_description or '' }}"></div>
@@ -165,7 +165,7 @@
           <td><span class="br-badge {{ 'ok' if sub.status == 'converted' else 'warn' }}">{{ sub.status }}</span></td>
           <td>
             {% if not sub.converted_lead_id %}
-            <button class="br-btn br-btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="convertLead({{ sub.id }})">Convert to CRM Lead</button>
+            <button class="br-btn br-btn-primary" style="padding:4px 10px;font-size:11.5px;" data-click="convertLead({{ sub.id }})">Convert to CRM Lead</button>
             {% else %}
             <a class="br-btn" style="padding:4px 10px;font-size:11.5px;" href="/crm">Lead #{{ sub.converted_lead_id }}</a>
             {% endif %}
@@ -183,7 +183,7 @@
   <div class="sz-modal" style="width:min(760px,100%);">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <h3 style="margin:0;">Live Public Website Hero Preview</h3>
-      <button class="br-btn" type="button" onclick="document.getElementById('preview-modal').classList.remove('open')">Close</button>
+      <button class="br-btn" type="button" data-modal-close="preview-modal">Close</button>
     </div>
     <div class="br-card" style="background:var(--bg-canvas);padding:28px;text-align:center;">
       {% if settings.announcement_banner %}<div class="br-badge accent" style="margin-bottom:12px;">{{ settings.announcement_banner }}</div>{% endif %}
@@ -197,7 +197,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-tab[data-tab]').forEach(function (t) {
   t.onclick = function () {
     document.querySelectorAll('.sz-tab[data-tab]').forEach(function (x) { x.classList.remove('active'); });

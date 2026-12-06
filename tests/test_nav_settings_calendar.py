@@ -1,9 +1,9 @@
 """Verification suite for Navigation Overhaul, Unified Settings Hub, Deep Sub-Modules, & Master Calendar."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
-from app.db import db_cursor, query_one
+from app.db import query_one
 from tests.conftest import login_as
 
 
@@ -101,7 +101,7 @@ def test_master_calendar_crud_role_isolation_ics_and_mcp(app, client):
     # Create open invoice due inside calendar window via accounting API so finance layer is populated with valid JE
     with app.app_context():
         cl = query_one("SELECT id FROM clients LIMIT 1")
-    due_str = (date.today() + timedelta(days=3)).isoformat()
+    due_str = (datetime.now(timezone.utc).date() + timedelta(days=3)).isoformat()
     r_cal_inv = client.post(
         "/accounting/api/invoices",
         headers={"X-CSRF-Token": csrf_owner},
@@ -149,7 +149,7 @@ def test_master_calendar_crud_role_isolation_ics_and_mcp(app, client):
     csrf_owner = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     with app.app_context():
         owner = query_one("SELECT id FROM users WHERE email = 'owner@storyzenic.com'")
-    mcp_tok = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf_owner}, json={"label": "Cal Bot", "user_id": owner["id"]}).get_json()["token"]
+    mcp_tok = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf_owner}, json={"label": "Cal Bot", "user_id": owner["id"], "current_password": "StoryZenic!2026", "allowed_tools": ["create_calendar_event", "list_calendar_events"]}).get_json()["token"]
     m_hdr = {"Authorization": f"Bearer {mcp_tok}"}
 
     c_ev = client.post(
@@ -166,4 +166,4 @@ def test_master_calendar_crud_role_isolation_ics_and_mcp(app, client):
         headers=m_hdr,
     )
     assert l_ev.status_code == 200
-    assert any(e["title"] == "MCP Standup" for e in l_ev.get_json()["result"]["content"][0]["json"]["events"])
+    assert any(e["title"]["untrusted_text"] == "MCP Standup" for e in l_ev.get_json()["result"]["content"][0]["json"]["events"])

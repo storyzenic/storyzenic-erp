@@ -46,10 +46,10 @@
           <td><span class="br-badge {{ 'ok' if po.status == 'billed' else ('danger' if po.status == 'voided' else 'warn') }}">{{ po.status }}</span></td>
           <td style="display:flex;gap:6px;">
             {% if po.status in ('draft', 'approved') %}
-            <button class="br-btn br-btn-success" style="padding:4px 8px;font-size:11px;" onclick="postBill({{ po.id }})">Post AP Bill</button>
+            <button class="br-btn br-btn-success" style="padding:4px 8px;font-size:11px;" data-click="postBill({{ po.id }})">Post AP Bill</button>
             {% endif %}
             {% if po.status != 'voided' %}
-            <button class="br-btn br-btn-danger" style="padding:4px 8px;font-size:11px;" onclick="voidPo({{ po.id }})">Void</button>
+            <button class="br-btn br-btn-danger" style="padding:4px 8px;font-size:11px;" data-click="voidPo({{ po.id }})">Void</button>
             {% endif %}
           </td>
         </tr>
@@ -63,7 +63,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById('vendor-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;

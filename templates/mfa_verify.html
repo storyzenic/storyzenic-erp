@@ -11,7 +11,7 @@
     <div class="br-card" style="width:min(420px,100%);padding:28px;">
       <h1 style="margin:0 0 8px;font-size:20px;">Two-Factor Authentication</h1>
       <p style="font-size:13px;color:var(--text-secondary);margin:0 0 18px;">
-        Enter the 6-digit code from your authenticator app to complete sign-in.
+        Enter the 6-digit code from your authenticator app, or one of your one-time recovery codes, to complete sign-in.
       </p>
       {% if error %}
       <div class="br-badge bad" style="display:block;padding:8px 10px;margin-bottom:14px;">{{ error }}</div>
@@ -19,8 +19,8 @@
       <form method="POST" action="/mfa-verify" style="display:flex;flex-direction:column;gap:12px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="sz-field">
-          <label for="mfa-code">6-Digit Authenticator Code</label>
-          <input id="mfa-code" class="br-input" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
+          <label for="mfa-code">Authenticator or Recovery Code</label>
+          <input id="mfa-code" class="br-input" name="code" maxlength="16" autocomplete="one-time-code" required autofocus>
         </div>
         <button class="br-btn br-btn-primary" type="submit">Verify &amp; Sign In</button>
       </form>

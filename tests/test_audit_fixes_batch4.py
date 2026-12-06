@@ -40,7 +40,7 @@ def test_p1_4_payroll_accrued_lifecycle_deduction_gl_tax_slabs_and_approval_sync
     r_item = client.post(
         "/payroll/api/items",
         headers={"X-CSRF-Token": csrf_acc},
-        json={"employee_id": emp["id"], "source_type": "deduction", "amount": 5000, "currency": "BDT", "description": "Gear Advance Recovery"},
+        json={"employee_id": emp["id"], "source_type": "deduction", "amount": 5000, "currency": "BDT", "kind": "staff_advance", "description": "Gear Advance Recovery"},
     )
     assert r_item.status_code == 201
     item_id = r_item.get_json()["pay_item"]["id"]
@@ -54,9 +54,35 @@ def test_p1_4_payroll_accrued_lifecycle_deduction_gl_tax_slabs_and_approval_sync
         appr = query_one("SELECT status FROM approvals WHERE entity_type = 'pay_item' AND entity_id = %s ORDER BY id DESC LIMIT 1", (item_id,))
         assert appr is not None and appr["status"] == "approved"
 
+    # A staff_advance recovery credits 1300 only up to the account's posted net debit.
+    from app.blueprints.accounting import post_balanced_journal
+
+    with app.app_context(), db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(jl.debit_bdt - jl.credit_bdt), 0) AS net
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.journal_entry_id
+            JOIN accounts a ON a.id = jl.account_id
+            WHERE a.code = '1300' AND je.status = 'posted'
+            """
+        )
+        shortfall = Decimal("5000.00") - Decimal(str(cur.fetchone()["net"]))
+        if shortfall > 0:
+            cur.execute("SELECT id, code FROM accounts WHERE code IN ('1300', '3000')")
+            acc = {r["code"]: r["id"] for r in cur.fetchall()}
+            post_balanced_journal(
+                cur, date(2026, 1, 15), "b4_test", None, "Fund staff advance",
+                [
+                    {"account_id": acc["1300"], "debit_bdt": shortfall, "credit_bdt": 0, "currency": "BDT", "amount_fx": shortfall, "fx_rate": 1},
+                    {"account_id": acc["3000"], "debit_bdt": 0, "credit_bdt": shortfall, "currency": "BDT", "amount_fx": shortfall, "fx_rate": 1},
+                ],
+                None,
+            )
+
     # Run payroll for isolated future month 2099-03: pay_item must move to 'accrued', NOT 'paid'
     csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
-    r_run = client.post("/payroll/api/runs", headers={"X-CSRF-Token": csrf_acc}, json={"month_key": "2099-03"})
+    r_run = client.post("/payroll/api/runs", headers={"X-CSRF-Token": csrf_acc}, json={"month_key": "2099-03", "allow_future_month": True})
     assert r_run.status_code == 201
     run = r_run.get_json()["payroll_run"]
     assert run["status"] == "finalized"
@@ -241,7 +267,11 @@ def test_p1_8_audit_log_redacts_bank_and_wallet_pii(app, client):
         assert payload_logged.get("wallet_number") == "****3344"
 
         appr = query_one("SELECT payload_json FROM approvals WHERE id = %s", (appr_id,))
-        assert appr["payload_json"]["bank_account_number"] == secret_acct
+        from app.crypto_vault import decrypt_sensitive_field
+
+        stored = appr["payload_json"]["bank_account_number"]
+        assert stored != secret_acct and stored.startswith("enc:v1:")
+        assert decrypt_sensitive_field(stored) == secret_acct
 
 
 def test_p1_10_pdf_embeds_unicode_fonts_for_bangla():

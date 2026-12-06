@@ -11,7 +11,7 @@
       <h1 style="margin:10px 0 2px;font-size:24px;">{{ client_rec.company_name }}</h1>
       <p style="margin:0;font-size:13px;color:var(--text-secondary);">Submit briefs, review cuts, track retainer credits, and check invoices.</p>
     </div>
-    <button class="br-btn br-btn-primary" onclick="document.getElementById('brief-modal').classList.add('open')">+ Submit Brief</button>
+    <button class="br-btn br-btn-primary" data-modal-open="brief-modal">+ Submit Brief</button>
   </div>
 
   <div class="sz-grid-3" style="margin-bottom:22px;">
@@ -62,8 +62,8 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <button class="br-btn" type="button" data-action="open-portal-review" data-id="{{ d.id }}" data-title="{{ d.title }}">Pin Note ({{ (comments_by_deliv.get(d.id, [])) | length }})</button>
               {% if d.stage == 'client_review' %}
-              <button class="br-btn br-btn-success" onclick="decideCut({{ d.id }}, 'approve')">Approve Cut</button>
-              <button class="br-btn br-btn-warn" onclick="decideCut({{ d.id }}, 'revision')">Request Revision</button>
+              <button class="br-btn br-btn-success" data-click="decideCut({{ d.id }}, 'approve')">Approve Cut</button>
+              <button class="br-btn br-btn-warn" data-click="decideCut({{ d.id }}, 'revision')">Request Revision</button>
               {% elif d.stage == 'final_delivery' %}
               <span class="br-badge ok">Delivered</span>
               {% else %}
@@ -129,7 +129,7 @@
       <div class="sz-field" style="grid-column:1/-1;"><label>Footage Link (Drive / Dropbox / Frame.io) *</label><input class="br-input" name="raw_footage_url" type="url" required placeholder="https://drive.google.com/..." aria-label="https://drive.google.com/..."></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Creative Notes</label><textarea class="br-textarea" name="brief_notes" rows="3" placeholder="Pacing, hook notes, brand references…" aria-label="Pacing, hook notes, brand references…"></textarea></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:6px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('brief-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="brief-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Submit Brief</button>
       </div>
     </form>
@@ -140,7 +140,7 @@
   <div class="sz-modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <h3 id="prv-title" style="margin:0;">Pin Timecode Feedback</h3>
-      <button type="button" class="br-btn" onclick="document.getElementById('portal-rv-modal').classList.remove('open')">Close</button>
+      <button type="button" class="br-btn" data-modal-close="portal-rv-modal">Close</button>
     </div>
     <form id="prv-form" style="display:grid;grid-template-columns:100px 120px 1fr auto;gap:8px;">
       <input class="br-input" name="timecode" aria-label="Timecode MM:SS" required value="00:45" placeholder="01:15">
@@ -153,7 +153,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById('brief-form').addEventListener('submit', function (e) {
   e.preventDefault();
   var body = {}; new FormData(e.target).forEach(function (v, k) { body[k] = v; });

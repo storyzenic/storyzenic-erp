@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 
 def generate_mock_punches(target_date: date | None = None) -> list[dict]:
     """Generate realistic local (Asia/Dhaka) K40 punches including duplicates and unmapped user."""
-    d = target_date or date.today()
+    d = target_date or datetime.now(ZoneInfo("Asia/Dhaka")).date()
     return [
         # Editor 101: on time + duplicate punch 75s later + checkout 19:30
         {"device_user_id": "101", "punch_time_local": datetime.combine(d, time(10, 5, 0)).isoformat(), "raw_status": 0, "source": "mock"},

@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from flask import abort, g, has_request_context, jsonify, redirect, request, url_for
 
-from app.db import query_all
+from app.db import query_all, query_one
 
 ROLE_OWNER = "owner"
 ROLE_ACCOUNTS = "accounts"
@@ -16,6 +16,33 @@ ROLE_BD = "bd"
 ROLE_CLIENT = "client"
 
 ALL_ROLES = [ROLE_OWNER, ROLE_ACCOUNTS, ROLE_PM, ROLE_EDITOR, ROLE_BD, ROLE_CLIENT]
+
+
+PORTAL_MODULE = "portal"
+
+
+def _module_allowed_for_designation(user: dict[str, Any], module_key: str) -> bool:
+    """External `client` users may only ever touch the portal module; staff never hold portal rights."""
+    is_client = user.get("designation_code") == ROLE_CLIENT
+    return (module_key == PORTAL_MODULE) == is_client
+
+
+def editor_scope_employee_id(user: dict[str, Any] | None) -> int | None:
+    """None = unrestricted; for editors the employee id they are assigned to (-1 when they have no employee row)."""
+    if not user or user.get("designation_code") != ROLE_EDITOR:
+        return None
+    if has_request_context():
+        cache = getattr(g, "_editor_scope_cache", None)
+        if cache is None:
+            cache = {}
+            g._editor_scope_cache = cache
+        if user["id"] in cache:
+            return cache[user["id"]]
+    row = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+    scope = int(row["id"]) if row else -1
+    if has_request_context():
+        g._editor_scope_cache[user["id"]] = scope
+    return scope
 
 
 def get_user_access_map(user: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -63,7 +90,7 @@ def get_user_access_map(user: dict[str, Any]) -> dict[str, dict[str, Any]]:
             """,
             (user["id"], user["designation_id"]),
         )
-        result = {r["module_key"]: r for r in rows if r["can_view"]}
+        result = {r["module_key"]: r for r in rows if r["can_view"] and _module_allowed_for_designation(user, r["module_key"])}
 
     if has_request_context():
         g._rbac_access_cache[uid] = result
@@ -84,6 +111,8 @@ def get_user_nav_items(user: dict[str, Any]) -> list[dict[str, Any]]:
 
 def has_permission(user: dict[str, Any] | None, module_key: str, action: str = "view") -> bool:
     if not user:
+        return False
+    if not _module_allowed_for_designation(user, module_key):
         return False
     if user.get("designation_code") == ROLE_OWNER:
         return True

@@ -20,8 +20,8 @@
     </div>
     {% endif %}
     {% if current_user.designation_code in ['owner', 'pm'] %}
-    <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('production', 'deliverable')">Settings</button>
-    <button class="br-btn br-btn-primary" onclick="document.getElementById('deliv-modal').classList.add('open')">+ New Deliverable</button>
+    <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('production', 'deliverable')">Settings</button>
+    <button class="br-btn br-btn-primary" data-modal-open="deliv-modal">+ New Deliverable</button>
     {% endif %}
   </div>
 </div>
@@ -70,7 +70,7 @@
         <strong>Overage Flag:</strong> Exceeded contract revisions. PM approval required.
         {% if current_user.designation_code in ['owner', 'pm'] %}
         <div style="margin-top:6px;">
-          <button class="br-btn br-btn-danger" style="height:26px;font-size:11px;" onclick="approveOverage({{ d.id }}, true)">Approve (+{{ d.extra_revision_fee or 150 }})</button>
+          <button class="br-btn br-btn-danger" style="height:26px;font-size:11px;" data-click="approveOverage({{ d.id }}, true)">Approve (+{{ d.extra_revision_fee or 150 }})</button>
         </div>
         {% endif %}
       </div>
@@ -96,7 +96,7 @@
         <button class="br-btn" style="height:28px;font-size:11.5px;" data-action="open-link-drawer" data-id="{{ d.id }}" data-title="{{ d.title }}">+ Links</button>
         {% set rc = review_counts.get(d.id) %}
         <button class="br-btn {% if rc and rc.unresolved_comments > 0 %}br-btn-warn{% endif %}" style="height:28px;font-size:11.5px;" data-action="open-review-modal" data-id="{{ d.id }}" data-title="{{ d.title }}">Review ({{ rc.unresolved_comments if rc else 0 }})</button>
-        <button class="br-btn" style="height:28px;font-size:11.5px;" onclick="logHours({{ d.id }})">+ Hrs</button>
+        <button class="br-btn" style="height:28px;font-size:11.5px;" data-click="logHours({{ d.id }})">+ Hrs</button>
         <button class="br-btn" style="height:28px;font-size:11.5px;" data-sz-chatter="1" data-entity="deliverable" data-id="{{ d.id }}" data-label="{{ d.title }}">Chatter</button>
       </div>
     </div>
@@ -110,15 +110,15 @@
 
 <div class="sz-panel" id="tab-list">
   <div class="br-card" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-    <select class="br-select" id="prod-flt-editor" aria-label="Filter by editor" style="width:auto;" onchange="filterProdList()">
+    <select class="br-select" id="prod-flt-editor" aria-label="Filter by editor" style="width:auto;" data-change="filterProdList()">
       <option value="">All Editors</option>
       {% for ed in editors %}<option value="{{ ed.full_name | lower }}">{{ ed.full_name }}</option>{% endfor %}
     </select>
-    <select class="br-select" id="prod-flt-client" aria-label="Filter by client" style="width:auto;" onchange="filterProdList()">
+    <select class="br-select" id="prod-flt-client" aria-label="Filter by client" style="width:auto;" data-change="filterProdList()">
       <option value="">All Clients</option>
       {% for cl in clients_list %}<option value="{{ cl.company_name | lower }}">{{ cl.company_name }}</option>{% endfor %}
     </select>
-    <select class="br-select" id="prod-flt-sla" aria-label="Filter by SLA" style="width:auto;" onchange="filterProdList()">
+    <select class="br-select" id="prod-flt-sla" aria-label="Filter by SLA" style="width:auto;" data-change="filterProdList()">
       <option value="">All SLA States</option>
       <option value="on_track">On Track</option><option value="at_risk">At Risk</option><option value="overdue">Overdue</option><option value="delivered">Delivered</option>
     </select>
@@ -157,7 +157,7 @@
           <td><strong>{{ rq.author_name }}</strong>: {{ rq.body }}</td>
           <td>
             <div style="display:flex;gap:6px;">
-              <button class="br-btn br-btn-primary" type="button" onclick="window.szFetch('/production/api/review-comments/{{ rq.id }}/resolve',{method:'POST',body:'{}'}).then(function(){location.reload();})">Resolve</button>
+              <button class="br-btn br-btn-primary" type="button" data-click="resolveReviewComment({{ rq.id }})">Resolve</button>
               <button class="br-btn" type="button" data-action="open-review-modal" data-id="{{ rq.deliverable_id }}" data-title="{{ rq.deliverable_title }}">Open Cut</button>
             </div>
           </td>
@@ -226,7 +226,7 @@
       <div class="sz-field"><label>Finished Minutes</label><input class="br-input" name="finished_minutes" type="number" step="0.5" value="15"></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Raw Footage Link (Drive/Dropbox)</label><input class="br-input" name="raw_footage_url" type="url" placeholder="https://drive.google.com/..." aria-label="https://drive.google.com/..."></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('deliv-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="deliv-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Create Deliverable</button>
       </div>
     </form>
@@ -252,7 +252,7 @@
       <div class="sz-field" style="grid-column:1/-1;"><label>External URL (http/https only) *</label><input class="br-input" name="url" type="url" required placeholder="https://frame.io/presentations/..." aria-label="https://frame.io/presentations/..."></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Access Note</label><input class="br-input" name="access_note" placeholder="Password / cut timestamp notes" aria-label="Password / cut timestamp notes"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('link-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="link-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Save Link</button>
       </div>
     </form>
@@ -268,8 +268,8 @@
         <h3 id="rv-title" style="margin:6px 0 0;font-size:16px;">Deliverable Review</h3>
       </div>
       <div style="display:flex;gap:8px;">
-        <button class="br-btn br-btn-warn" type="button" onclick="convertReviewToRevision()">Convert Unresolved → Revision Round</button>
-        <button class="br-btn" type="button" onclick="document.getElementById('review-modal').classList.remove('open')">Close</button>
+        <button class="br-btn br-btn-warn" type="button" data-click="convertReviewToRevision()">Convert Unresolved → Revision Round</button>
+        <button class="br-btn" type="button" data-modal-close="review-modal">Close</button>
       </div>
     </div>
     <div id="rv-style-rules" style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap;"></div>
@@ -288,7 +288,11 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
+function resolveReviewComment(commentId) {
+  window.szFetch('/production/api/review-comments/' + encodeURIComponent(commentId) + '/resolve', { method: 'POST', body: '{}' })
+    .then(function () { location.reload(); });
+}
 document.addEventListener('DOMContentLoaded', function () {
   var now = Date.now();
   document.querySelectorAll('.sz-sla-fill[data-start]').forEach(function (bar) {

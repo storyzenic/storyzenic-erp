@@ -7,22 +7,22 @@
 {% block content %}
 <div class="br-card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    <button class="br-btn" type="button" onclick="navCal(-1)">← Prev</button>
-    <button class="br-btn br-btn-primary" type="button" onclick="goToday()">Today</button>
-    <button class="br-btn" type="button" onclick="navCal(1)">Next →</button>
+    <button class="br-btn" type="button" data-click="navCal(-1)">← Prev</button>
+    <button class="br-btn br-btn-primary" type="button" data-click="goToday()">Today</button>
+    <button class="br-btn" type="button" data-click="navCal(1)">Next →</button>
     <strong id="cal-period-label" style="font-size:16px;font-family:var(--font-display);margin-left:6px;">Schedule</strong>
   </div>
   <div class="sz-tabs" style="margin-bottom:0;border-bottom:0;padding-bottom:0;">
-    <button class="sz-tab active" type="button" data-view="month" onclick="setCalView('month', this)">Month Grid</button>
-    <button class="sz-tab" type="button" data-view="week" onclick="setCalView('week', this)">Week Grid</button>
-    <button class="sz-tab" type="button" data-view="day" onclick="setCalView('day', this)">Day Schedule</button>
-    <button class="sz-tab" type="button" data-view="agenda" onclick="setCalView('agenda', this)">Upcoming Agenda</button>
+    <button class="sz-tab active" type="button" data-view="month" data-click="setCalView('month', this)">Month Grid</button>
+    <button class="sz-tab" type="button" data-view="week" data-click="setCalView('week', this)">Week Grid</button>
+    <button class="sz-tab" type="button" data-view="day" data-click="setCalView('day', this)">Day Schedule</button>
+    <button class="sz-tab" type="button" data-view="agenda" data-click="setCalView('agenda', this)">Upcoming Agenda</button>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
     <a class="br-btn" href="/calendar/export.ics">Export .ics</a>
-    <button class="br-btn" type="button" onclick="openExternalSyncModal()">Google / ClickUp Sync</button>
-    <button class="br-btn" type="button" onclick="issueFeedUrl()">Sync Feed URL</button>
-    <button class="br-btn br-btn-primary" type="button" onclick="openEventModal()">+ New Event</button>
+    {% if can_manage_integrations %}<button class="br-btn" type="button" data-click="openExternalSyncModal()">Google / ClickUp Sync</button>{% endif %}
+    <button class="br-btn" type="button" data-click="issueFeedUrl()">Sync Feed URL</button>
+    <button class="br-btn br-btn-primary" type="button" data-click="openEventModal()">+ New Event</button>
   </div>
 </div>
 
@@ -55,10 +55,10 @@
         </select>
       </div>
       <div class="sz-field"><label>Location / Meet Link</label><input class="br-input" name="location_or_link" placeholder="Google Meet / Studio Bay 1" aria-label="Google Meet / Studio Bay 1"></div>
-      <div class="sz-field"><label>Start (Local/ISO) *</label><input class="br-input" name="start_at" id="ev-start-in" type="datetime-local" required></div>
-      <div class="sz-field"><label>End (Local/ISO) *</label><input class="br-input" name="end_at" id="ev-end-in" type="datetime-local" required></div>
+      <div class="sz-field"><label>Start (Dhaka time) *</label><input class="br-input" name="start_at" id="ev-start-in" type="datetime-local" required></div>
+      <div class="sz-field"><label>End (Dhaka time) *</label><input class="br-input" name="end_at" id="ev-end-in" type="datetime-local" required></div>
       <div class="sz-field"><label>Linked Deliverable</label>
-        <select class="br-select" name="linked_entity_id" onchange="document.getElementById('ev-ltype').value = this.value ? 'deliverable' : ''">
+        <select class="br-select" name="linked_entity_id" data-change="syncLinkedEntityType(this.value)">
           <option value="">None</option>
           {% for d in deliverables %}<option value="{{ d.id }}">{{ d.title }}</option>{% endfor %}
         </select>
@@ -69,7 +69,7 @@
       </div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Notes</label><textarea class="br-textarea" name="notes" rows="2"></textarea></div>
       <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('cal-create-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="cal-create-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Save Event</button>
       </div>
     </form>
@@ -81,7 +81,7 @@
   <div class="sz-modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <span class="br-badge accent" id="cd-cat">EVENT</span>
-      <button type="button" class="br-btn" onclick="document.getElementById('cal-detail-modal').classList.remove('open')">Close</button>
+      <button type="button" class="br-btn" data-modal-close="cal-detail-modal">Close</button>
     </div>
     <h3 id="cd-title" style="margin:4px 0 8px;">Event Title</h3>
     <div id="cd-meta" style="font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:14px;"></div>
@@ -99,10 +99,10 @@
   <div class="sz-modal" style="max-width:720px;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
       <h3 style="margin:0;">External Calendar &amp; Task Sync Hub</h3>
-      <button type="button" class="br-btn" onclick="document.getElementById('cal-ext-modal').classList.remove('open')">Close</button>
+      <button type="button" class="br-btn" data-modal-close="cal-ext-modal">Close</button>
     </div>
     <p style="font-size:12px;color:var(--text-secondary);margin-top:0;">
-      Connect two-way OAuth providers in <a href="/integrations" style="color:var(--brand-yellow);">Integrations Hub</a> or subscribe to any private Google Calendar, ClickUp, Calendly, Notion, or Apple <code>.ics</code> feed below.
+      Connect OAuth providers in <a href="/integrations" style="color:var(--brand-yellow);">Integrations Hub</a> or subscribe to any private Google Calendar, ClickUp, Calendly, Notion, or Apple <code>.ics</code> feed below. Active feeds are pulled automatically by the background worker (about every 30 minutes, one-way import); use Sync for an immediate refresh.
     </p>
     <div id="cal-ext-providers" class="sz-grid-3" style="margin-bottom:14px;"></div>
     <div class="br-card" style="background:var(--bg-elevated);margin-bottom:12px;">
@@ -132,13 +132,27 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
+window.syncLinkedEntityType = function (value) {
+  document.getElementById('ev-ltype').value = value ? 'deliverable' : '';
+};
 (function () {
   var cursor = new Date();
   var viewMode = 'month';
   var cachedEvents = [];
 
   function isoDay(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  var dhakaDayFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit' });
+  function dhakaDay(ev) {
+    if (ev.date) return ev.date;
+    try { return dhakaDayFmt.format(new Date(ev.start)); } catch (e) { return (ev.start || '').slice(0, 10); }
+  }
+  function safeHref(u) {
+    var v = String(u || '');
+    if (/^https?:\/\//i.test(v)) return v;
+    if (v.charAt(0) === '/' && v.charAt(1) !== '/') return v;
+    return '/';
+  }
   function fmtTime(iso) {
     try { return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(iso)); }
     catch (e) { return ''; }
@@ -180,7 +194,7 @@
         var d = new Date(start); d.setDate(start.getDate() + i);
         var key = isoDay(d);
         var inMo = d.getMonth() === cursor.getMonth();
-        var dayEvs = cachedEvents.filter(function (ev) { return (ev.start || '').slice(0, 10) === key; });
+        var dayEvs = cachedEvents.filter(function (ev) { return dhakaDay(ev) === key; });
         html += '<div data-cal-day="' + window.szEsc(key) + '" style="min-height:92px;padding:6px;border-radius:10px;border:1px solid var(--border-subtle);background:' + (inMo ? 'var(--bg-elevated)' : 'var(--bg-canvas)') + ';opacity:' + (inMo ? '1' : '.52') + ';cursor:pointer;display:flex;flex-direction:column;gap:4px;">' +
           '<div style="font-size:11.5px;font-weight:700;color:' + (key === isoDay(new Date()) ? 'var(--brand-yellow)' : 'var(--text-secondary)') + ';">' + d.getDate() + '</div>' +
           dayEvs.slice(0, 3).map(function (ev) {
@@ -197,7 +211,7 @@
       for (var w = 0; w < 7; w++) {
         var wd = new Date(wStart); wd.setDate(wStart.getDate() + w);
         var k = isoDay(wd);
-        var list = cachedEvents.filter(function (ev) { return (ev.start || '').slice(0, 10) === k; });
+        var list = cachedEvents.filter(function (ev) { return dhakaDay(ev) === k; });
         cols += '<div style="min-height:240px;padding:8px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--bg-elevated);">' +
           '<div style="font-size:12px;font-weight:700;margin-bottom:8px;">' + wd.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric' }) + '</div>' +
           list.map(function (ev) {
@@ -208,7 +222,7 @@
     } else if (viewMode === 'day') {
       var dk = isoDay(cursor);
       lbl.textContent = cursor.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' });
-      var dList = cachedEvents.filter(function (ev) { return (ev.start || '').slice(0, 10) === dk; });
+      var dList = cachedEvents.filter(function (ev) { return dhakaDay(ev) === dk; });
       surf.innerHTML = dList.length ? dList.map(function (ev) {
         return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + safeColor(ev.color) + ';display:flex;justify-content:space-between;align-items:center;">' +
           '<div><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:12px;color:var(--text-secondary);">' + fmtTime(ev.start) + ' · ' + window.szEsc(ev.location) + '</div></div>' +
@@ -218,7 +232,7 @@
       lbl.textContent = 'Upcoming Studio Agenda';
       surf.innerHTML = cachedEvents.length ? cachedEvents.slice(0, 40).map(function (ev) {
         return '<div data-cal-event="' + window.szEsc(String(ev.id)) + '" class="br-card" style="margin-bottom:8px;cursor:pointer;border-left:4px solid ' + safeColor(ev.color) + ';display:flex;justify-content:space-between;align-items:center;gap:10px;">' +
-          '<div><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:12px;color:var(--text-secondary);">' + (ev.start || '').slice(0, 10) + ' · ' + fmtTime(ev.start) + ' · ' + window.szEsc(ev.location) + '</div></div>' +
+          '<div><strong>' + window.szEsc(ev.title) + '</strong><div style="font-size:12px;color:var(--text-secondary);">' + dhakaDay(ev) + ' · ' + fmtTime(ev.start) + ' · ' + window.szEsc(ev.location) + '</div></div>' +
           '<span class="br-badge accent">' + window.szEsc(ev.category) + '</span></div>';
       }).join('') : '<div class="sz-empty">No upcoming items in selected layers.</div>';
     }
@@ -251,7 +265,7 @@
     document.getElementById('cd-cat').textContent = (ev.layer + ' · ' + ev.category).toUpperCase();
     document.getElementById('cd-title').textContent = ev.title;
     document.getElementById('cd-meta').innerHTML = 'Start: <strong>' + window.szEsc(ev.start) + '</strong><br>Location: ' + window.szEsc(ev.location || 'Studio') + '<br>Notes: ' + window.szEsc(ev.notes || '—');
-    document.getElementById('cd-open-src').href = ev.source_url || '/';
+    document.getElementById('cd-open-src').href = safeHref(ev.source_url);
     var delBtn = document.getElementById('cd-del-btn');
     var pushGcal = document.getElementById('cd-push-gcal');
     var pushCu = document.getElementById('cd-push-clickup');
@@ -300,7 +314,7 @@
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong style="font-size:13px;">' + window.szEsc(p.display_name) + '</strong>' + badge + '</div>' +
           '<div style="font-size:11px;color:var(--text-muted);margin:6px 0;">' + (p.sandbox_mode ? 'Sandbox / OAuth ready' : 'Live API active') + '</div>' +
           '<div style="display:flex;gap:6px;">' +
-            '<button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" onclick="syncCalProvider(\'' + p.provider + '\')">Sync Now</button>' +
+            '<button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" data-click="syncCalProvider(this.dataset.provider)" data-provider="' + window.szEsc(p.provider) + '">Sync Now</button>' +
             '<a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/integrations">Configure</a>' +
           '</div></div>';
       }).join('');
@@ -310,10 +324,11 @@
       fWrap.innerHTML = feeds.length ? feeds.map(function (f) {
         return '<div class="br-card" style="padding:10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
           '<div><strong>' + window.szEsc(f.name) + '</strong> <span class="br-badge accent">' + window.szEsc(f.provider) + '</span>' +
-          '<div style="font-size:11px;color:var(--text-muted);">Status: ' + window.szEsc(f.last_sync_status) + ' · Events: ' + (f.last_event_count || 0) + '</div></div>' +
+          '<div style="font-size:11px;color:var(--text-muted);">' + window.szEsc(f.url_hint || '') + ' · Status: ' + window.szEsc(f.last_sync_status) + (f.is_active ? '' : ' (paused)') + ' · Events: ' + (f.last_event_count || 0) + '</div></div>' +
           '<div style="display:flex;gap:6px;">' +
-            '<button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" onclick="syncCalFeed(' + f.id + ')">Sync</button>' +
-            '<button class="br-btn br-btn-danger" type="button" style="padding:4px 8px;font-size:11px;" onclick="deleteCalFeed(' + f.id + ')">Remove</button>' +
+            '<button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" data-click="toggleCalFeed(' + Number(f.id) + ', ' + (f.is_active ? 'false' : 'true') + ')">' + (f.is_active ? 'Pause' : 'Resume') + '</button>' +
+            '<button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" data-click="syncCalFeed(' + Number(f.id) + ')">Sync</button>' +
+            '<button class="br-btn br-btn-danger" type="button" style="padding:4px 8px;font-size:11px;" data-click="deleteCalFeed(' + Number(f.id) + ')">Remove</button>' +
           '</div></div>';
       }).join('') : '<div class="sz-empty" style="padding:12px;">No external .ics feeds subscribed yet.</div>';
     });
@@ -337,6 +352,10 @@
         loadEvents();
         loadExternalHub();
       });
+  };
+  window.toggleCalFeed = function (fid, active) {
+    window.szFetch('/calendar/api/feeds/' + fid + '/toggle', { method: 'POST', body: JSON.stringify({ is_active: active }) })
+      .then(function () { loadExternalHub(); });
   };
   window.deleteCalFeed = function (fid) {
     window.szFetch('/calendar/api/feeds/' + fid + '/delete', { method: 'POST', body: '{}' })
@@ -362,7 +381,7 @@
       if (d.ok) {
         var box = document.getElementById('cal-feed-box');
         box.style.display = 'block';
-        box.innerHTML = '<strong>External Calendar Feed (.ics):</strong> <code>' + window.szEsc(location.origin + d.feed_url) + '</code>';
+        box.innerHTML = '<strong>External Calendar Feed (.ics):</strong> <code>' + window.szEsc(location.origin + d.feed_url) + '</code><div style="font-size:11px;color:var(--text-muted);margin-top:4px;">Shown once. Expires ' + window.szEsc((d.expires_at || '').slice(0, 10)) + '; excludes finance, CRM and personal items. Generating a new link revokes the previous one.</div>';
       }
     });
   };

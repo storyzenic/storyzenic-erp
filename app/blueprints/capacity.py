@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, g, jsonify, render_template, request
 
@@ -63,6 +63,7 @@ def capacity_view():
         JOIN projects p ON p.id = d.project_id
         WHERE d.stage <> 'final_delivery'
         ORDER BY d.due_at ASC
+        LIMIT 300
         """
     )
     return render_template("capacity.html", weeks=weeks, heatmap=heatmap, deliverables=unassigned)
@@ -113,15 +114,29 @@ def api_suggest_editors():
 @require_module("capacity", "edit")
 def api_assign_editor():
     data = request.get_json(silent=True) or {}
-    deliv_id = data.get("deliverable_id")
-    emp_id = data.get("employee_id")
-    week_start = data.get("week_start") or _four_week_starts()[0].isoformat()
-    deliv = query_one("SELECT * FROM deliverables WHERE id = %s", (deliv_id,))
-    if not deliv:
-        return jsonify({"error": "Deliverable not found"}), 404
-    hours = d2(data.get("allocated_hours") or deliv["estimated_hours"] or 10)
+    try:
+        deliv_id = int(data.get("deliverable_id"))
+        emp_id = int(data.get("employee_id"))
+        raw_week = data.get("week_start")
+        week_dt = date.fromisoformat(str(raw_week)) if raw_week else _four_week_starts()[0]
+    except (TypeError, ValueError):
+        return jsonify({"error": "deliverable_id, employee_id (integers) and week_start (YYYY-MM-DD) are required"}), 400
+    week_start = week_dt - timedelta(days=week_dt.weekday())
+    emp = query_one("SELECT id, status FROM employees WHERE id = %s", (emp_id,))
+    if not emp or emp["status"] != "active":
+        return jsonify({"error": "Employee not found or inactive"}), 404
 
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM deliverables WHERE id = %s FOR UPDATE", (deliv_id,))
+        deliv = cur.fetchone()
+        if not deliv:
+            return jsonify({"error": "Deliverable not found"}), 404
+        try:
+            hours = d2(data.get("allocated_hours") or deliv["estimated_hours"] or 10)
+        except (InvalidOperation, ValueError, TypeError):
+            return jsonify({"error": "allocated_hours must be numeric"}), 400
+        if hours <= 0 or hours > Decimal("168"):
+            return jsonify({"error": "allocated_hours must be between 0 and 168"}), 400
         cur.execute("UPDATE assignments SET status = 'reassigned' WHERE deliverable_id = %s AND status = 'active'", (deliv_id,))
         cur.execute("UPDATE deliverables SET assigned_editor_id = %s, updated_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s", (emp_id, deliv_id))
         cur.execute(
@@ -133,5 +148,5 @@ def api_assign_editor():
             (deliv_id, emp_id, week_start, hours, g.current_user["id"]),
         )
         asgn = cur.fetchone()
-    log_audit("editor_assigned", "deliverable", deliv_id, new_data={"employee_id": emp_id, "hours": str(hours)})
+        log_audit("editor_assigned", "deliverable", deliv_id, old_data={"assigned_editor_id": deliv.get("assigned_editor_id")}, new_data={"employee_id": emp_id, "hours": str(hours), "week_start": week_start.isoformat()}, cur=cur)
     return jsonify({"ok": True, "assignment": asgn}), 201

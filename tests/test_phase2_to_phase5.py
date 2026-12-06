@@ -111,7 +111,7 @@ def test_website_visual_canvas_publish_rollback_and_host_isolation(client):
 
 def test_vast_provider_library_and_live_oauth2_gateway_flow(app, client):
     assert len(PROVIDER_CATALOG) >= 35
-    csrf = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     integ_page = client.get("/integrations")
     assert integ_page.status_code == 200
     assert "HubSpot CRM" in integ_page.get_data(as_text=True)
