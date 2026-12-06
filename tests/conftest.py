@@ -117,7 +117,7 @@ def runtime_db_url(test_db_url: str) -> str:
     role = os.environ.get("TEST_RUNTIME_DB_USER", "sz_runtime_test")
     password = os.environ.get("TEST_RUNTIME_DB_PASSWORD", "Runtime-Test-Pass-0123456789")
     result = subprocess.run(
-        [psql, test_db_url, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql")],
+        [psql, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql"), test_db_url],
         env={**os.environ, "APP_DB_USER": role, "APP_DB_PASSWORD": password},
         capture_output=True,
         text=True,

@@ -90,7 +90,7 @@ def test_e01_e06_dml_role_script_grants_dml_but_not_ddl_or_history_deletes(scrat
     role, password = "sz_app_e_test_role", "TestRolePassw0rd-ok"
     admin = _swap_db(dsn, ADMIN_DSN_DB)
     env = {**os.environ, "APP_DB_PASSWORD": password, "APP_DB_USER": role}
-    cmd = ["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql")]
+    cmd = ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql"), dsn]
     try:
         for _ in range(2):  # idempotent
             subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)

@@ -215,7 +215,7 @@ def test_r_e_04_application_statements_work_as_the_dml_role(migrated_db, test_db
     dsn = migrated_db
     role, password = "sz_e2_runtime_role", "E2-Runtime-Role-Pass-0123"
     env = {**os.environ, "APP_DB_USER": role, "APP_DB_PASSWORD": password}
-    subprocess.run(["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql")], env=env, check=True, capture_output=True, text=True)
+    subprocess.run(["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql"), dsn], env=env, check=True, capture_output=True, text=True)
     parsed = urlparse(dsn)
     app_dsn = urlunparse(parsed._replace(netloc=f"{role}:{quote(password)}@{parsed.hostname}:{parsed.port or 5432}"))
     try:
@@ -496,7 +496,7 @@ def test_r_e_14_revoke_list_follows_the_delete_guard_triggers(migrated_db, test_
         conn.execute("CREATE TABLE sz_plain_table (id SERIAL PRIMARY KEY, note TEXT)")
         conn.execute("CREATE TRIGGER trg_sz_future_ledger_no_delete BEFORE DELETE ON sz_future_ledger FOR EACH ROW EXECUTE FUNCTION forbid_financial_row_delete()")
     try:
-        subprocess.run(["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql")], env=env, check=True, capture_output=True, text=True)
+        subprocess.run(["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql"), dsn], env=env, check=True, capture_output=True, text=True)
         with psycopg.connect(dsn) as conn:
             guarded = [r[0] for r in conn.execute(
                 "SELECT c.relname FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid WHERE NOT g.tgisinternal AND g.tgname LIKE 'trg\\_%\\_no\\_delete'"

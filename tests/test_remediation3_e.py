@@ -68,7 +68,7 @@ def test_r3_e_01_fx_save_and_privileged_functions_work_only_as_the_runtime_role(
         run_seed(dsn, allow_demo=True)
         env = {**os.environ, "APP_DB_USER": role, "APP_DB_PASSWORD": password}
         subprocess.run(
-            ["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql")],
+            ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(ROOT / "scripts" / "setup_dml_role.sql"), dsn],
             env=env, check=True, capture_output=True, text=True,
         )
         with psycopg.connect(dsn, autocommit=True) as owner:

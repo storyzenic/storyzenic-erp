@@ -1249,7 +1249,7 @@ def test_r_b_28_031_is_idempotent_and_runtime_role_cannot_touch_counters_or_fx(_
         pytest.skip("psql client not installed")
     role, password = "sz_app_b2_test_role", "B2RolePassw0rd-ok"
     env = {**os.environ, "APP_DB_PASSWORD": password, "APP_DB_USER": role}
-    cmd = ["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", "scripts/setup_dml_role.sql"]
+    cmd = ["psql", "-v", "ON_ERROR_STOP=1", "-q", "-f", "scripts/setup_dml_role.sql", dsn]
     try:
         for _ in range(2):
             subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
