@@ -26,7 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends dnsutils \
     && useradd --system --gid appuser --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin appuser
 
 FROM base AS test
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client bash \
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client bash git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=test-deps /opt/venv /opt/venv
 COPY . .
