@@ -12,10 +12,10 @@
   <button class="sz-tab" data-tab="bonuses">Bonuses &amp; Deductions</button>
   <button class="sz-tab" data-tab="payslips">Payslip Archive ({{ payslips | length }})</button>
   {% if current_user.designation_code in ['owner', 'accounts'] %}
-  <button class="br-btn" style="margin-left:auto;" type="button" onclick="window.szOpenModuleSettings('payroll')">Settings</button>
-  <button class="br-btn" onclick="document.getElementById('prof-modal').classList.add('open')">+ Pay Profile</button>
-  <button class="br-btn" onclick="document.getElementById('item-modal').classList.add('open')">+ Bonus / Deduction</button>
-  <button class="br-btn br-btn-primary" onclick="runPayroll()">Run Monthly Payroll</button>
+  <button class="br-btn" style="margin-left:auto;" type="button" data-click="window.szOpenModuleSettings('payroll')">Settings</button>
+  <button class="br-btn" data-modal-open="prof-modal">+ Pay Profile</button>
+  <button class="br-btn" data-modal-open="item-modal">+ Bonus / Deduction</button>
+  <button class="br-btn br-btn-primary" data-click="runPayroll()">Run Monthly Payroll</button>
   {% endif %}
 </div>
 
@@ -36,9 +36,9 @@
           <td>
             {% if current_user.designation_code in ['owner', 'accounts'] %}
               {% if i.status == 'pending' and i.creator_id != current_user.id %}
-              <button class="br-btn br-btn-success" onclick="approveItem({{ i.id }})">Approve</button>
+              <button class="br-btn br-btn-success" data-click="approveItem({{ i.id }})">Approve</button>
               {% elif i.status == 'approved' %}
-              <button class="br-btn br-btn-primary" onclick="payItem({{ i.id }})">Pay</button>
+              <button class="br-btn br-btn-primary" data-click="payItem({{ i.id }})">Pay</button>
               {% endif %}
             {% endif %}
           </td>
@@ -66,10 +66,10 @@
           <td>
             {% if current_user.designation_code in ['owner', 'accounts'] and r.status == 'finalized' %}
               {% if not r.approved_by and r.created_by != current_user.id %}
-              <button class="br-btn br-btn-success" onclick="approveRun({{ r.id }})">Approve</button>
+              <button class="br-btn br-btn-success" data-click="approveRun({{ r.id }})">Approve</button>
               {% endif %}
               {% if r.approved_by or r.created_by != current_user.id %}
-              <button class="br-btn br-btn-primary" onclick="disburseRun({{ r.id }})">Disburse</button>
+              <button class="br-btn br-btn-primary" data-click="disburseRun({{ r.id }})">Disburse</button>
               {% else %}
               <span style="font-size:11px;color:var(--text-muted);">Awaiting dual-control approval</span>
               {% endif %}
@@ -159,7 +159,7 @@
       <div class="sz-field"><label>Effective From</label><input class="br-input" name="effective_from" type="date"></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Reason</label><input class="br-input" name="reason" required placeholder="Annual appraisal / contract change" aria-label="Annual appraisal / contract change"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('prof-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="prof-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Submit Profile Change</button>
       </div>
     </form>
@@ -178,7 +178,7 @@
       <div class="sz-field"><label>Currency</label><select class="br-select" name="currency"><option>BDT</option><option>USD</option></select></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Description</label><input class="br-input" name="description" required></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('item-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="item-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Submit for Dual-Control</button>
       </div>
     </form>
@@ -187,7 +187,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-tab').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-tab').forEach(function (b) { b.classList.remove('active'); });

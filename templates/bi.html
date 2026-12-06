@@ -15,14 +15,14 @@
     <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">Reporting in <strong>{{ currency }}</strong> (1 USD = {{ analytics.usd_rate }} BDT) · Over-servicing alert threshold: {{ analytics.burn_threshold | int }}%</div>
   </div>
   <form method="GET" action="/bi" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-    <select class="br-select" name="range" aria-label="Date range" style="width:auto;" onchange="this.form.submit()">
+    <select class="br-select" name="range" aria-label="Date range" style="width:auto;" data-change="szSubmitForm(this)">
       <option value="7d" {{ 'selected' if date_range == '7d' }}>Last 7 Days</option>
       <option value="30d" {{ 'selected' if date_range == '30d' }}>Last 30 Days</option>
       <option value="90d" {{ 'selected' if date_range == '90d' }}>Last 90 Days</option>
       <option value="ytd" {{ 'selected' if date_range == 'ytd' }}>Year to Date</option>
       <option value="all" {{ 'selected' if date_range == 'all' }}>All Time</option>
     </select>
-    <select class="br-select" name="currency" aria-label="Reporting currency" style="width:auto;" onchange="this.form.submit()">
+    <select class="br-select" name="currency" aria-label="Reporting currency" style="width:auto;" data-change="szSubmitForm(this)">
       <option value="BDT" {{ 'selected' if currency == 'BDT' }}>BDT (Functional)</option>
       <option value="USD" {{ 'selected' if currency == 'USD' }}>USD (Reporting)</option>
     </select>
@@ -182,7 +182,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 (function () {
   var profit = {{ analytics.client_profitability | tojson }};
   var forecast = {{ analytics.bookings_vs_earned | tojson }};

@@ -2,30 +2,49 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timedelta
-from decimal import Decimal
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+import hashlib
 from pathlib import Path
 import re
 import secrets
 import uuid
+from urllib.parse import urlparse
 
-from flask import Blueprint, Response, abort, g, jsonify, render_template, request
+from flask import Blueprint, Response, abort, current_app, g, jsonify, render_template, request
 from psycopg.types.json import Jsonb
+from werkzeug.utils import secure_filename
 
+from app.adapters import get_connection_raw
 from app.audit import log_audit, push_notification
+from app.auth import recent_auth_ok
 from app.automation_engine import (
     SUPPORTED_ACTIONS,
     SUPPORTED_TRIGGERS,
     process_pending_automation_runs,
 )
-from app.blueprints.accounting import post_balanced_journal
+from app.blueprints.accounting import (
+    MissingFXRateError,
+    fx_audit_meta,
+    next_document_number,
+    post_balanced_journal,
+    resolve_fx_rate,
+)
+from app.crm_journey import lead_in_scope
 from app.db import db_cursor, query_all, query_one
+from app.entity_access import can_access_entity
 from app.pdf_engine import build_invoice_pdf, build_payslip_pdf, build_proposal_pdf
 from app.rbac import has_permission, require_login, require_module
+from app.safe_input import bounded_int, clean_email, clean_text, json_body, register_input_error_handlers
+from app.site_urls import app_base_url
 from app.settings_engine import get_setting
 from app.utils import d2, d4, today_dhaka, utc_now
 
+MAX_PDF_ROWS = 200
+_PDF_HITS: dict[int, list[float]] = {}
+
 enterprise_bp = Blueprint("enterprise", __name__)
+register_input_error_handlers(enterprise_bp)
 
 CHATTER_ENTITIES = ("lead", "proposal", "client", "contract", "project", "deliverable", "invoice", "vendor", "support_ticket")
 ACTIVITY_TYPES = ("call", "email", "meeting", "follow_up", "qc_review")
@@ -60,6 +79,13 @@ def _check_chatter_access(entity_type: str, action: str = "view") -> bool:
     return has_permission(user, mod, action)
 
 
+def _entity_row_allowed(entity_type: str, entity_id: int):
+    """403 response when the row is outside the caller's lead-ownership / editor-assignment scope."""
+    if not can_access_entity(g.current_user, entity_type, entity_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope"}), 403
+    return None
+
+
 @enterprise_bp.route("/api/chatter/<entity_type>/<int:entity_id>", methods=["GET"])
 @require_login
 def api_get_chatter(entity_type: str, entity_id: int):
@@ -69,6 +95,9 @@ def api_get_chatter(entity_type: str, entity_id: int):
         return jsonify({"error": "Invalid entity_type"}), 400
     if not _check_chatter_access(entity_type, "view"):
         return jsonify({"error": "Forbidden: missing module access for chatter"}), 403
+    denied = _entity_row_allowed(entity_type, entity_id)
+    if denied:
+        return denied
     messages = query_all(
         """
         SELECT cm.*, u.full_name AS author_name, d.name AS author_role
@@ -102,19 +131,33 @@ def api_post_chatter_message(entity_type: str, entity_id: int):
         return jsonify({"error": "Clients cannot post internal chatter"}), 403
     if entity_type not in CHATTER_ENTITIES:
         return jsonify({"error": "Invalid entity_type"}), 400
-    if not _check_chatter_access(entity_type, "view"):
-        return jsonify({"error": "Forbidden: missing module access for chatter"}), 403
+    if not _check_chatter_access(entity_type, "edit"):
+        return jsonify({"error": "Forbidden: posting requires edit access to the entity's module"}), 403
+    denied = _entity_row_allowed(entity_type, entity_id)
+    if denied:
+        return denied
 
     data = request.get_json(silent=True) or {}
     body = (data.get("body") or "").strip()
     if not body:
         return jsonify({"error": "Message body is required"}), 400
+    if len(body) > 4000:
+        return jsonify({"error": "Message body is limited to 4000 characters"}), 400
 
     # Resolve @mentions against active internal users (username before @ or handle match)
     tokens = {t.lower() for t in re.findall(r"@([a-zA-Z0-9._-]+)", body)}
     mentioned_ids: list[int] = []
     if tokens:
-        users = query_all("SELECT id, email, full_name FROM users WHERE status = 'active'")
+        token_list = sorted(tokens)[:20]
+        users = query_all(
+            """
+            SELECT id, email, full_name FROM users
+            WHERE status = 'active'
+              AND (lower(split_part(email, '@', 1)) = ANY(%s)
+                   OR regexp_replace(lower(full_name), '[^a-z0-9]', '', 'g') = ANY(%s))
+            """,
+            (token_list, token_list),
+        )
         for u in users:
             local = (u["email"].split("@")[0] or "").lower()
             slug_name = re.sub(r"[^a-z0-9]", "", (u["full_name"] or "").lower())
@@ -132,6 +175,7 @@ def api_post_chatter_message(entity_type: str, entity_id: int):
             (entity_type, entity_id, g.current_user["id"], msg_type, body, mentioned_ids),
         )
         msg = cur.fetchone()
+        log_audit("chatter_message_posted", entity_type, entity_id, new_data={"message_id": msg["id"], "mentions": mentioned_ids}, cur=cur)
 
     for uid in mentioned_ids:
         push_notification(
@@ -141,7 +185,6 @@ def api_post_chatter_message(entity_type: str, entity_id: int):
             severity="info",
             user_id=uid,
         )
-    log_audit("chatter_message_posted", entity_type, entity_id, new_data={"message_id": msg["id"], "mentions": mentioned_ids})
     return jsonify({"ok": True, "message": msg}), 201
 
 
@@ -154,6 +197,9 @@ def api_create_activity(entity_type: str, entity_id: int):
         return jsonify({"error": "Invalid entity_type"}), 400
     if not _check_chatter_access(entity_type, "edit"):
         return jsonify({"error": "Forbidden: missing module access for activity"}), 403
+    denied = _entity_row_allowed(entity_type, entity_id)
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     atype = data.get("activity_type", "follow_up")
     if atype not in ACTIVITY_TYPES:
@@ -182,7 +228,7 @@ def api_create_activity(entity_type: str, entity_id: int):
             ),
         )
         act = cur.fetchone()
-    log_audit("activity_scheduled", entity_type, entity_id, new_data={"activity_id": act["id"], "type": atype, "summary": summary})
+        log_audit("activity_scheduled", entity_type, entity_id, new_data={"activity_id": act["id"], "type": atype, "summary": summary}, cur=cur)
     return jsonify({"ok": True, "activity": act}), 201
 
 
@@ -196,6 +242,9 @@ def api_mark_activity_done(activity_id: int):
         return jsonify({"error": "Activity not found"}), 404
     if not _check_chatter_access(act["entity_type"], "edit"):
         return jsonify({"error": "Forbidden: missing module access for activity"}), 403
+    denied = _entity_row_allowed(act["entity_type"], act["entity_id"])
+    if denied:
+        return denied
     now = utc_now()
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -251,6 +300,14 @@ def api_create_automation_rule():
 
     cond = data.get("condition_json") or {}
     acfg = data.get("action_config_json") or {}
+    warning = ""
+    if act == "webhook_post":
+        hook_url = str((acfg or {}).get("url") or "").strip()
+        parsed_hook = urlparse(hook_url)
+        if parsed_hook.scheme not in ("http", "https") or not parsed_hook.hostname or parsed_hook.username or parsed_hook.password:
+            return jsonify({"error": "webhook_post requires action_config_json.url as an http(s) URL without credentials"}), 400
+        if not (acfg or {}).get("live_http"):
+            warning = "webhook_post without live_http=true only records an event; nothing is delivered"
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -262,7 +319,10 @@ def api_create_automation_rule():
         )
         rule = cur.fetchone()
     log_audit("automation_rule_created", "automation_rule", rule["id"], new_data={"name": name, "trigger": trig, "action": act})
-    return jsonify({"ok": True, "rule": rule}), 201
+    resp = {"ok": True, "rule": rule}
+    if warning:
+        resp["warning"] = warning
+    return jsonify(resp), 201
 
 
 @enterprise_bp.route("/api/automations/rules/<int:rule_id>/toggle", methods=["POST"])
@@ -289,11 +349,43 @@ def api_run_due_automations():
 # ---------------------------------------------------------------------------
 # 3. Branded Print & PDF Engine (Proposals, Invoices, Payslips)
 # ---------------------------------------------------------------------------
+def _pdf_allowed() -> bool:
+    """Small per-process sliding-window throttle for PDF generation (edge rate limiting belongs in Caddy)."""
+    if current_app.config.get("DISABLE_IP_RATE_LIMIT"):
+        return True
+    import time
+
+    uid = int(g.current_user["id"])
+    now = time.monotonic()
+    hits = [t for t in _PDF_HITS.get(uid, []) if now - t < 60]
+    if len(hits) >= 20:
+        _PDF_HITS[uid] = hits
+        return False
+    hits.append(now)
+    _PDF_HITS[uid] = hits
+    return True
+
+
+def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
+    safe = secure_filename(filename) or "document.pdf"
+    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'inline; filename="{safe}"'})
+
+
+CLIENT_VISIBLE_INVOICE_STATUSES = ("sent", "partial", "paid")
+
+
 def _can_view_invoice(inv: dict) -> bool:
     u = g.current_user
     if has_permission(u, "accounting", "view"):
         return True
-    return u["designation_code"] == "client" and u.get("client_id") == inv["client_id"] and inv["status"] != "voided"
+    return u["designation_code"] == "client" and u.get("client_id") == inv["client_id"] and inv["status"] in CLIENT_VISIBLE_INVOICE_STATUSES
+
+
+def _client_safe_credit_notes(credit_notes: list[dict]) -> list[dict]:
+    """Internal credit-note reasons and refund references are never shown to portal clients."""
+    if g.current_user["designation_code"] != "client":
+        return credit_notes
+    return [{**cn, "reason": "Credit note", "refund_reference": ""} for cn in credit_notes]
 
 
 def _can_view_payslip(ps: dict) -> bool:
@@ -313,9 +405,10 @@ def print_invoice_html(invoice_id: int):
     if not _can_view_invoice(inv):
         abort(403)
     client_rec = query_one("SELECT * FROM clients WHERE id = %s", (inv["client_id"],)) or {}
-    lines = query_all("SELECT * FROM invoice_lines WHERE invoice_id = %s ORDER BY id", (invoice_id,))
-    payments = query_all("SELECT * FROM payments WHERE invoice_id = %s AND status = 'posted' ORDER BY id", (invoice_id,))
-    return render_template("print_document.html", doc_type="Invoice", invoice=inv, client_rec=client_rec, lines=lines, payments=payments)
+    lines = query_all("SELECT * FROM invoice_lines WHERE invoice_id = %s ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS))
+    payments = query_all("SELECT * FROM payments WHERE invoice_id = %s AND status = 'posted' ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS))
+    credit_notes = _client_safe_credit_notes(query_all("SELECT * FROM credit_notes WHERE invoice_id = %s ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS)))
+    return render_template("print_document.html", doc_type="Invoice", invoice=inv, client_rec=client_rec, lines=lines, payments=payments, credit_notes=credit_notes)
 
 
 @enterprise_bp.route("/pdf/invoice/<int:invoice_id>.pdf")
@@ -327,10 +420,13 @@ def download_invoice_pdf(invoice_id: int):
     if not _can_view_invoice(inv):
         abort(403)
     client_rec = query_one("SELECT * FROM clients WHERE id = %s", (inv["client_id"],)) or {}
-    lines = query_all("SELECT * FROM invoice_lines WHERE invoice_id = %s ORDER BY id", (invoice_id,))
-    payments = query_all("SELECT * FROM payments WHERE invoice_id = %s AND status = 'posted' ORDER BY id", (invoice_id,))
-    pdf_bytes = build_invoice_pdf(inv, client_rec, lines, payments)
-    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'inline; filename="{inv["invoice_number"]}.pdf"'})
+    if not _pdf_allowed():
+        return jsonify({"error": "Too many PDF requests; retry in a minute"}), 429
+    lines = query_all("SELECT * FROM invoice_lines WHERE invoice_id = %s ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS))
+    payments = query_all("SELECT * FROM payments WHERE invoice_id = %s AND status = 'posted' ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS))
+    credit_notes = _client_safe_credit_notes(query_all("SELECT * FROM credit_notes WHERE invoice_id = %s ORDER BY id LIMIT %s", (invoice_id, MAX_PDF_ROWS)))
+    pdf_bytes = build_invoice_pdf(inv, client_rec, lines, payments, credit_notes)
+    return _pdf_response(pdf_bytes, f"{inv['invoice_number']}.pdf")
 
 
 @enterprise_bp.route("/print/proposal/<int:proposal_id>")
@@ -350,8 +446,11 @@ def download_proposal_pdf(proposal_id: int):
     if not prop:
         abort(404)
     lead = query_one("SELECT * FROM leads WHERE id = %s", (prop["lead_id"],)) or {}
-    pdf_bytes = build_proposal_pdf(prop, lead, prop.get("line_items_json") or [])
-    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'inline; filename="proposal-{proposal_id}.pdf"'})
+    if not _pdf_allowed():
+        return jsonify({"error": "Too many PDF requests; retry in a minute"}), 429
+    items = prop.get("line_items_json") or []
+    pdf_bytes = build_proposal_pdf(prop, lead, items[:MAX_PDF_ROWS] if isinstance(items, list) else [])
+    return _pdf_response(pdf_bytes, f"proposal-{proposal_id}.pdf")
 
 
 @enterprise_bp.route("/print/payslip/<int:payslip_id>")
@@ -377,24 +476,60 @@ def download_payslip_pdf(payslip_id: int):
         abort(403)
     emp = query_one("SELECT * FROM employees WHERE id = %s", (ps["employee_id"],)) or {}
     run = query_one("SELECT * FROM payroll_runs WHERE id = %s", (ps["payroll_run_id"],)) or {}
+    if not _pdf_allowed():
+        return jsonify({"error": "Too many PDF requests; retry in a minute"}), 429
     pdf_bytes = build_payslip_pdf(ps, emp, run)
-    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'inline; filename="payslip-{ps["month_key"]}-{ps["id"]}.pdf"'})
+    return _pdf_response(pdf_bytes, f"payslip-{ps['month_key']}-{ps['id']}.pdf")
 
 
 # ---------------------------------------------------------------------------
 # 4. Web E-Sign for Proposals & Contracts (Odoo Sign Pattern)
 # ---------------------------------------------------------------------------
+def _esign_code_hash(code: str) -> str:
+    return hashlib.sha256(b"sz-esign:" + (code or "").strip().upper().encode()).hexdigest()
+
+
+def _is_staff_mailbox(email: str) -> bool:
+    """True when the address belongs to an active non-client user (staff cannot be the signer mailbox)."""
+    addr = (email or "").strip().lower()
+    if not addr or "@" not in addr:
+        return False
+    row = query_one(
+        """
+        SELECT 1 AS x
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        WHERE lower(u.email) = %s AND u.status = 'active' AND d.code <> 'client'
+        """,
+        (addr,),
+    )
+    return row is not None
+
+
+def _esign_delivery_is_live(delivery: dict) -> bool:
+    if delivery.get("status") != "queued":
+        return False
+    provider = (delivery.get("provider") or "").strip()
+    if not provider:
+        return False
+    conn = get_connection_raw(provider)
+    return bool(conn and conn["is_enabled"] and not conn["sandbox_mode"])
+
+
 @enterprise_bp.route("/api/esign/create", methods=["POST"])
 @require_login
 def api_create_esign():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     etype = data.get("entity_type")
-    eid = data.get("entity_id")
+    eid = bounded_int(data.get("entity_id"), 1, 2_147_483_647)
     if etype == "proposal":
         if not has_permission(g.current_user, "crm", "edit"):
             return jsonify({"error": "Forbidden"}), 403
-        prop = query_one("SELECT p.*, l.lead_name, l.brand_name, l.contact_email FROM proposals p JOIN leads l ON l.id = p.lead_id WHERE p.id = %s", (eid,))
-        if not prop:
+        prop = query_one(
+            "SELECT p.*, l.lead_name, l.brand_name, l.contact_email, l.owner_id FROM proposals p JOIN leads l ON l.id = p.lead_id WHERE p.id = %s",
+            (eid,),
+        )
+        if not prop or not lead_in_scope(g.current_user, {"owner_id": prop["owner_id"]}):
             return jsonify({"error": "Proposal not found"}), 404
         title = prop["title"]
         rec_name = prop["lead_name"]
@@ -448,20 +583,64 @@ def api_create_esign():
     else:
         return jsonify({"error": "entity_type must be proposal or contract"}), 400
 
+    canonical_email = clean_email(rec_email) or ""
+    override_email = clean_email(data.get("recipient_email")) if data.get("recipient_email") else ""
+    if override_email is None:
+        return jsonify({"error": "recipient_email must be a single valid e-mail address"}), 400
+    if override_email and override_email.lower() != (canonical_email or "").lower():
+        if g.current_user.get("designation_code") != "owner" or not recent_auth_ok():
+            return jsonify({"error": "recipient_email must match the address already stored on the lead or client"}), 403
+        recipient_email = override_email
+    else:
+        recipient_email = override_email or canonical_email
+    if recipient_email and _is_staff_mailbox(recipient_email):
+        return jsonify({"error": "The signing mailbox cannot belong to a staff account"}), 403
+    recipient_name = clean_text(data.get("recipient_name"), 120, keep_newlines=False) or rec_name
     token = secrets.token_urlsafe(24)
+    mailbox_code = secrets.token_hex(3).upper()
+    code_hash = _esign_code_hash(mailbox_code)
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
             INSERT INTO esign_requests
-                (entity_type, entity_id, token, title, recipient_name, recipient_email, snapshot_json, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                (entity_type, entity_id, token, title, recipient_name, recipient_email, snapshot_json, created_by, sign_code_hash)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (etype, int(eid), token, title, data.get("recipient_name") or rec_name, data.get("recipient_email") or rec_email, Jsonb(snap), g.current_user["id"]),
+            (etype, eid, token, title, recipient_name, recipient_email, Jsonb(snap), g.current_user["id"], code_hash),
         )
         req_row = cur.fetchone()
-    log_audit("esign_link_created", etype, eid, new_data={"esign_id": req_row["id"], "token_prefix": token[:8]})
-    return jsonify({"ok": True, "esign": req_row, "sign_url": f"/sign/{token}"}), 201
+    link = f"{app_base_url()}/sign/{token}"
+    delivery = {"sent": False, "status": "no_recipient_email"}
+    if recipient_email:
+        from app.adapters import NotificationAdapter
+
+        delivery = NotificationAdapter.send_email(
+            recipient_email,
+            f"Please review and sign: {title}"[:200],
+            (
+                f"Hello {recipient_name or 'there'},\n\n"
+                f"Please review and sign the document using this private link:\n{link}\n\n"
+                f"Mailbox code: {mailbox_code}\n\n"
+                "Enter that code on the signing page. The link expires in 14 days."
+            ),
+            idempotency_key=f"esign:{req_row['id']}",
+        )
+    reveal_link = g.current_user.get("designation_code") in ("owner", "accounts")
+    live_delivery = _esign_delivery_is_live(delivery)
+    log_audit(
+        "esign_link_created",
+        etype,
+        eid,
+        new_data={"esign_id": req_row["id"], "token_prefix": token[:8], "delivery": delivery.get("status"), "link_revealed": reveal_link, "mailbox_bound": bool(recipient_email)},
+    )
+    public_esign = {k: v for k, v in req_row.items() if k not in ("token", "sign_code_hash")}
+    payload = {"ok": True, "esign": public_esign, "delivery": delivery.get("status")}
+    if reveal_link:
+        payload["sign_url"] = f"/sign/{token}"
+        if not live_delivery:
+            payload["mailbox_code"] = mailbox_code
+    return jsonify(payload), 201
 
 
 @enterprise_bp.route("/sign/<token>", methods=["GET", "POST"])
@@ -482,17 +661,32 @@ def public_esign(token: str):
         action = (request.form.get("decision") or "").strip().lower()
         if action not in ("signed", "declined"):
             return render_template("esign_public.html", esign=req_row, error="Invalid e-signature decision."), 400
-        signer_name = (request.form.get("signer_name") or "").strip()
-        sig_note = (request.form.get("signature_note") or "").strip()
+        signer_name = (request.form.get("signer_name") or "").strip()[:120]
+        sig_note = (request.form.get("signature_note") or "").strip()[:1000]
         if action == "signed" and not signer_name:
             return render_template("esign_public.html", esign=req_row, error="Please enter your full legal name to sign."), 400
+
+        viewer = getattr(g, "current_user", None)
+        if viewer and viewer.get("designation_code") != "client":
+            return render_template("esign_public.html", esign=req_row, error="Staff accounts cannot sign on behalf of a client. Ask the client to open the link."), 403
+        creator = query_one("SELECT full_name FROM users WHERE id = %s", (req_row.get("created_by"),)) if req_row.get("created_by") else None
+        if action == "signed" and creator and signer_name.strip().lower() == (creator["full_name"] or "").strip().lower():
+            return render_template("esign_public.html", esign=req_row, error="The sender cannot sign their own request."), 403
+        if action == "signed" and _is_staff_mailbox(req_row.get("recipient_email") or ""):
+            return render_template("esign_public.html", esign=req_row, error="This request is bound to a staff mailbox and cannot be signed."), 403
+        bound_hash = (req_row.get("sign_code_hash") or "").strip()
+        if action == "signed" and bound_hash:
+            supplied = (request.form.get("mailbox_code") or "").strip()
+            if not supplied or not secrets.compare_digest(_esign_code_hash(supplied), bound_hash):
+                return render_template("esign_public.html", esign=req_row, error="Enter the mailbox code that was sent to the signing address."), 400
 
         new_status = action
         # Trust remote_addr resolved by ProxyFix when TRUST_PROXY=1 (never spoofable raw X-Forwarded-For)
         client_ip = (request.remote_addr or "").strip()[:64]
         ua = (request.headers.get("User-Agent") or "")[:300]
         now = utc_now()
-        import hashlib as _hashlib, json as _json
+        import hashlib as _hashlib
+        import json as _json
         doc_hash = _hashlib.sha256(
             _json.dumps(
                 {
@@ -517,7 +711,8 @@ def public_esign(token: str):
                     signer_user_agent = %s,
                     signature_note = %s,
                     snapshot_json = COALESCE(snapshot_json, '{}'::jsonb) || %s,
-                    signed_at = %s
+                    signed_at = %s,
+                    sign_code_verified_at = CASE WHEN %s = 'signed' AND sign_code_hash <> '' THEN %s ELSE sign_code_verified_at END
                 WHERE id = %s AND status = 'pending'
                 RETURNING *
                 """,
@@ -529,12 +724,35 @@ def public_esign(token: str):
                     sig_note,
                     Jsonb({"document_sha256": doc_hash}),
                     now,
+                    new_status,
+                    now,
                     req_row["id"],
                 ),
             )
             req_row = cur.fetchone()
-            if new_status == "signed" and req_row["entity_type"] == "proposal":
-                cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+            if req_row is None:
+                current = query_one("SELECT * FROM esign_requests WHERE token = %s", (token,)) or {}
+                return render_template("esign_public.html", esign=current, error="This signature link was already finalized."), 409
+            if req_row["entity_type"] == "proposal":
+                if new_status == "signed":
+                    cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+                elif new_status == "declined":
+                    cur.execute("UPDATE proposals SET status = 'declined' WHERE id = %s AND status IN ('draft', 'sent')", (req_row["entity_id"],))
+                cur.execute("SELECT lead_id FROM proposals WHERE id = %s", (req_row["entity_id"],))
+                prop_meta = cur.fetchone()
+                if prop_meta:
+                    from app.crm_journey import recompute_lead_score, record_touchpoint
+
+                    record_touchpoint(
+                        prop_meta["lead_id"],
+                        None,
+                        f"esign_{new_status}",
+                        f"Proposal E-Sign {new_status.title()}",
+                        f"Signer: {signer_name or req_row['recipient_name']}",
+                        {"esign_id": req_row["id"], "proposal_id": req_row["entity_id"]},
+                        cur=cur,
+                    )
+                    recompute_lead_score(prop_meta["lead_id"], cur=cur)
             elif new_status == "signed" and req_row["entity_type"] == "contract":
                 cur.execute("UPDATE contracts SET status = 'active' WHERE id = %s AND status = 'paused'", (req_row["entity_id"],))
             cur.execute(
@@ -544,14 +762,14 @@ def public_esign(token: str):
                 """,
                 (req_row["entity_type"], req_row["entity_id"], f"Client e-sign {new_status} by {signer_name} ({client_ip}, sha256={doc_hash[:12]})"),
             )
-
-        log_audit(
-            f"esign_{new_status}",
-            req_row["entity_type"],
-            req_row["entity_id"],
-            new_data={"esign_id": req_row["id"], "signer_name": signer_name, "ip": client_ip, "document_sha256": doc_hash},
-            source="esign",
-        )
+            log_audit(
+                f"esign_{new_status}",
+                req_row["entity_type"],
+                req_row["entity_id"],
+                new_data={"esign_id": req_row["id"], "signer_name": signer_name, "ip": client_ip, "document_sha256": doc_hash},
+                source="esign",
+                cur=cur,
+            )
         push_notification(
             title=f"E-Sign {new_status.title()}: {req_row['title']}",
             body=f"Signed by {signer_name} ({client_ip})",
@@ -577,12 +795,14 @@ def helpdesk_home():
         LEFT JOIN deliverables d ON d.id = st.deliverable_id
         LEFT JOIN users u ON u.id = st.assigned_to
         ORDER BY (st.status IN ('open','in_progress')) DESC, st.id DESC
+        LIMIT 300
         """
     )
     clients = query_all("SELECT id, company_name FROM clients ORDER BY company_name")
     deliverables = query_all("SELECT id, title, client_id FROM deliverables ORDER BY id DESC LIMIT 100")
     staff = query_all("SELECT u.id, u.full_name FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.status = 'active' AND d.code <> 'client' ORDER BY u.full_name")
-    replies = query_all("SELECT tr.* FROM ticket_replies tr ORDER BY tr.created_at ASC")
+    ticket_ids = [t["id"] for t in tickets]
+    replies = query_all("SELECT tr.* FROM ticket_replies tr WHERE tr.ticket_id = ANY(%s) ORDER BY tr.created_at ASC", (ticket_ids,)) if ticket_ids else []
     replies_by_ticket: dict[int, list[dict]] = {}
     for rp in replies:
         replies_by_ticket.setdefault(rp["ticket_id"], []).append(rp)
@@ -617,15 +837,33 @@ def api_create_ticket():
     if not subject or not description:
         return jsonify({"error": "subject and description required"}), 400
 
+    deliverable_id = data.get("deliverable_id") or None
+    assigned_to = None if u["designation_code"] == "client" else (data.get("assigned_to") or None)
+    try:
+        if deliverable_id is not None:
+            deliverable_id = int(deliverable_id)
+            if not query_one("SELECT id FROM deliverables WHERE id = %s AND client_id = %s", (deliverable_id, client_id)):
+                return jsonify({"error": "deliverable_id does not belong to this client"}), 400
+        if assigned_to is not None:
+            assigned_to = int(assigned_to)
+            if not query_one(
+                "SELECT u.id FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active' AND d.code <> 'client'",
+                (assigned_to,),
+            ):
+                return jsonify({"error": "assigned_to must be an active staff user"}), 400
+    except (TypeError, ValueError):
+        return jsonify({"error": "deliverable_id and assigned_to must be integers"}), 400
+    subject, description = subject[:200], description[:5000]
+
     priority = data.get("priority", "normal")
     if priority not in ("low", "normal", "high", "urgent"):
         priority = "normal"
     sla_map = get_setting("helpdesk", "priority_slas_hours", {"urgent": 4, "high": 12, "normal": 24, "low": 48})
     sla_hours = int((sla_map or {}).get(priority, 24))
-    code = f"TKT-{uuid.uuid4().hex[:6].upper()}"
     now = utc_now()
 
     with db_cursor(commit=True) as cur:
+        code = f"TKT-{next_document_number(cur, 'support_ticket'):06d}"
         cur.execute(
             """
             INSERT INTO support_tickets
@@ -633,7 +871,7 @@ def api_create_ticket():
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open', %s, %s)
             RETURNING *
             """,
-            (code, client_id, data.get("deliverable_id") or None, subject, description, priority, sla_hours, now + timedelta(hours=sla_hours), data.get("assigned_to") or None, u["id"]),
+            (code, client_id, deliverable_id, subject, description, priority, sla_hours, now + timedelta(hours=sla_hours), assigned_to, u["id"]),
         )
         tkt = cur.fetchone()
     log_audit("ticket_created", "support_ticket", tkt["id"], new_data={"ticket_code": code, "priority": priority})
@@ -894,28 +1132,42 @@ def leave_calendar():
 def api_request_shift_swap():
     data = request.get_json(silent=True) or {}
     emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
-    req_id = data.get("requester_id") or (emp["id"] if emp else None)
-    if not req_id or not data.get("swap_date"):
+    manager = has_permission(g.current_user, "attendance", "approve")
+    try:
+        req_id = int(data.get("requester_id") or (emp["id"] if emp else 0))
+        swap_date = date.fromisoformat(str(data.get("swap_date") or ""))
+        swap_end = date.fromisoformat(str(data["swap_end_date"])) if data.get("swap_end_date") else swap_date
+    except (TypeError, ValueError):
+        return jsonify({"error": "requester_id and a valid swap_date (YYYY-MM-DD) are required"}), 400
+    if not req_id:
         return jsonify({"error": "requester_id and swap_date required"}), 400
+    if not manager and (not emp or emp["id"] != req_id):
+        return jsonify({"error": "You can only request a shift swap for yourself"}), 403
+    if not query_one("SELECT id FROM employees WHERE id = %s", (req_id,)):
+        return jsonify({"error": "Employee not found"}), 404
+    today = today_dhaka()
+    if swap_date < today - timedelta(days=31) or swap_date > today + timedelta(days=90) or swap_end < swap_date or (swap_end - swap_date).days > 30:
+        return jsonify({"error": "swap dates must be within -31/+90 days of today and span at most 31 days"}), 400
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
             INSERT INTO shift_swap_requests
-                (requester_id, target_employee_id, swap_date, target_shift_id, reason, creator_user_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+                (requester_id, target_employee_id, swap_date, swap_end_date, target_shift_id, reason, creator_user_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
             (
                 req_id,
                 data.get("target_employee_id") or None,
-                data["swap_date"],
+                swap_date,
+                swap_end,
                 data.get("target_shift_id") or None,
-                (data.get("reason") or "").strip(),
+                (data.get("reason") or "").strip()[:500],
                 g.current_user["id"],
             ),
         )
         row = cur.fetchone()
-    log_audit("shift_swap_requested", "shift_swap", row["id"], new_data={"swap_date": str(data["swap_date"])})
+        log_audit("shift_swap_requested", "shift_swap", row["id"], new_data={"swap_date": swap_date.isoformat(), "swap_end_date": swap_end.isoformat()}, cur=cur)
     return jsonify({"ok": True, "shift_swap": row}), 201
 
 
@@ -947,6 +1199,13 @@ def api_decide_shift_swap(swap_id: int):
         if not updated:
             return jsonify({"error": "Shift swap already decided or dual-control conflict"}), 409
         if decision == "approved" and updated.get("target_employee_id"):
+            swap_start = updated["swap_date"]
+            swap_end = updated.get("swap_end_date") or swap_start
+            cur.execute(
+                "SELECT shift_id FROM shift_assignments WHERE employee_id = %s AND effective_from <= %s ORDER BY effective_from DESC LIMIT 1",
+                (updated["requester_id"], swap_start),
+            )
+            prev_sh = cur.fetchone()
             cur.execute(
                 "SELECT shift_id FROM shift_assignments WHERE employee_id = %s ORDER BY effective_from DESC LIMIT 1",
                 (updated["target_employee_id"],),
@@ -954,10 +1213,15 @@ def api_decide_shift_swap(swap_id: int):
             tgt_sh = cur.fetchone()
             if tgt_sh:
                 cur.execute(
-                    "INSERT INTO shift_assignments (employee_id, shift_id, effective_from) VALUES (%s, %s, %s)",
-                    (updated["requester_id"], tgt_sh["shift_id"], updated["swap_date"]),
+                    "INSERT INTO shift_assignments (employee_id, shift_id, effective_from, effective_to) VALUES (%s, %s, %s, %s)",
+                    (updated["requester_id"], tgt_sh["shift_id"], swap_start, swap_end),
                 )
-    log_audit(f"shift_swap_{decision}", "shift_swap", swap_id)
+                if prev_sh:
+                    cur.execute(
+                        "INSERT INTO shift_assignments (employee_id, shift_id, effective_from) VALUES (%s, %s, %s)",
+                        (updated["requester_id"], prev_sh["shift_id"], swap_end + timedelta(days=1)),
+                    )
+        log_audit(f"shift_swap_{decision}", "shift_swap", swap_id, cur=cur)
     return jsonify({"ok": True, "shift_swap": updated})
 
 
@@ -967,7 +1231,7 @@ def api_decide_shift_swap(swap_id: int):
 @enterprise_bp.route("/vendors")
 @require_module("vendors", "view")
 def vendors_home():
-    vendors = query_all("SELECT * FROM vendors ORDER BY id DESC")
+    vendors = query_all("SELECT * FROM vendors ORDER BY id DESC LIMIT 500")
     pos = query_all(
         """
         SELECT po.*, v.name AS vendor_name, v.vendor_type, p.title AS project_title
@@ -975,9 +1239,10 @@ def vendors_home():
         JOIN vendors v ON v.id = po.vendor_id
         LEFT JOIN projects p ON p.id = po.project_id
         ORDER BY po.id DESC
+        LIMIT 500
         """
     )
-    projects = query_all("SELECT id, title FROM projects ORDER BY id DESC")
+    projects = query_all("SELECT id, title FROM projects ORDER BY id DESC LIMIT 300")
     return render_template("vendors.html", vendors=vendors, purchase_orders=pos, projects=projects)
 
 
@@ -1012,7 +1277,7 @@ def api_create_vendor():
             ),
         )
         v = cur.fetchone()
-    log_audit("vendor_created", "vendor", v["id"], new_data={"vendor_code": code, "name": name})
+        log_audit("vendor_created", "vendor", v["id"], new_data={"vendor_code": code, "name": name}, cur=cur)
     return jsonify({"ok": True, "vendor": v}), 201
 
 
@@ -1020,16 +1285,31 @@ def api_create_vendor():
 @require_module("vendors", "create")
 def api_create_po():
     data = request.get_json(silent=True) or {}
-    vendor_id = data.get("vendor_id")
-    if not query_one("SELECT id FROM vendors WHERE id = %s", (vendor_id,)):
+    try:
+        vendor_id = int(data.get("vendor_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "vendor_id must be an integer"}), 400
+    vendor = query_one("SELECT id, currency FROM vendors WHERE id = %s", (vendor_id,))
+    if not vendor:
         return jsonify({"error": "Vendor not found"}), 404
-    desc = (data.get("description") or "").strip()
-    amt = d2(data.get("amount", 0))
+    desc = (data.get("description") or "").strip()[:500]
+    try:
+        amt = d2(data.get("amount", 0))
+        ait_pct = d2(data.get("ait_tds_percent", 0))
+        project_id = int(data["project_id"]) if data.get("project_id") else None
+        expected_date = date.fromisoformat(str(data["expected_date"])) if data.get("expected_date") else None
+    except (InvalidOperation, ValueError, TypeError):
+        return jsonify({"error": "Invalid amount, ait_tds_percent, project_id or expected_date"}), 400
     if not desc or amt <= Decimal("0.00"):
         return jsonify({"error": "description and positive amount required"}), 400
-    from app.blueprints.accounting import MissingFXRateError, resolve_fx_rate
+    if ait_pct < Decimal("0.00") or ait_pct > Decimal("100.00"):
+        return jsonify({"error": "ait_tds_percent must be between 0 and 100"}), 400
+    if project_id is not None and not query_one("SELECT id FROM projects WHERE id = %s", (project_id,)):
+        return jsonify({"error": "Project not found"}), 404
 
-    curr = (data.get("currency") or "BDT").strip().upper()
+    curr = (data.get("currency") or vendor.get("currency") or "BDT").strip().upper()
+    if vendor.get("currency") and curr != vendor["currency"]:
+        return jsonify({"error": f"PO currency {curr} does not match vendor currency {vendor['currency']}"}), 400
     try:
         fx_rate = resolve_fx_rate(curr, override_rate=data.get("fx_rate_to_bdt"))
     except MissingFXRateError as exc:
@@ -1037,86 +1317,160 @@ def api_create_po():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     amt_bdt = d2(amt * fx_rate)
-    po_num = f"PO-{date.today().strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
     with db_cursor(commit=True) as cur:
+        po_num = f"PO-{today_dhaka().strftime('%Y%m')}-{next_document_number(cur, 'purchase_order'):06d}"
         cur.execute(
             """
             INSERT INTO purchase_orders
-                (po_number, vendor_id, project_id, description, currency, amount, fx_rate_to_bdt, amount_bdt, expected_date, status, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'draft', %s)
+                (po_number, vendor_id, project_id, description, currency, amount, fx_rate_to_bdt, amount_bdt, expected_date, status, created_by, ait_tds_percent)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'draft', %s, %s)
             RETURNING *
             """,
-            (po_num, vendor_id, data.get("project_id") or None, desc, curr, amt, fx_rate, amt_bdt, data.get("expected_date") or None, g.current_user["id"]),
+            (po_num, vendor_id, project_id, desc, curr, amt, fx_rate, amt_bdt, expected_date, g.current_user["id"], ait_pct),
         )
         po = cur.fetchone()
-    log_audit("po_created", "purchase_order", po["id"], new_data={"po_number": po_num, "amount_bdt": str(amt_bdt)})
+        audit_new = {"po_number": po_num, "amount_bdt": str(amt_bdt), "ait_tds_percent": str(ait_pct)}
+        audit_new.update(fx_audit_meta(curr, data.get("fx_rate_to_bdt"), fx_rate, None, cur))
+        log_audit("po_created", "purchase_order", po["id"], new_data=audit_new, cur=cur)
     return jsonify({"ok": True, "purchase_order": po}), 201
+
+
+def _po_accounts() -> tuple[dict | None, dict | None, dict | None]:
+    """Expense (5400), accounts payable (2010) and TDS payable (2200); no silent fallback to payroll accounts."""
+    return (
+        query_one("SELECT id FROM accounts WHERE code = '5400'"),
+        query_one("SELECT id FROM accounts WHERE code = '2010'"),
+        query_one("SELECT id FROM accounts WHERE code = '2200'"),
+    )
 
 
 @enterprise_bp.route("/vendors/api/purchase-orders/<int:po_id>/post-bill", methods=["POST"])
 @require_module("vendors", "approve")
 def api_post_po_bill(po_id: int):
-    po = query_one("SELECT po.*, v.name AS vendor_name FROM purchase_orders po JOIN vendors v ON v.id = po.vendor_id WHERE po.id = %s", (po_id,))
-    if not po:
-        return jsonify({"error": "Purchase order not found"}), 404
-    if po["status"] in ("billed", "paid", "voided"):
-        return jsonify({"error": f"Cannot post bill from status {po['status']}"}), 409
-    if po.get("created_by") == g.current_user["id"]:
-        return jsonify({"error": "Dual-control violation: PO creator cannot approve and post bill for their own purchase order"}), 403
-
-    exp_acc = query_one("SELECT id FROM accounts WHERE code = '5400'") or query_one("SELECT id FROM accounts WHERE code = '5000'")
-    ap_acc = query_one("SELECT id FROM accounts WHERE code = '2010'") or query_one("SELECT id FROM accounts WHERE code = '2100'")
-    amt_bdt = d2(po["amount_bdt"])
+    exp_acc, ap_acc, tds_acc = _po_accounts()
+    if not exp_acc or not ap_acc:
+        return jsonify({"error": "Chart of accounts is missing expense (5400) or accounts payable (2010); vendor bills are never posted to payroll accounts"}), 409
 
     with db_cursor(commit=True) as cur:
-        cur.execute("SELECT status FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,))
-        po_lk = cur.fetchone()
-        if not po_lk or po_lk["status"] in ("billed", "paid", "voided"):
-            return jsonify({"error": "Purchase order already processed"}), 409
+        cur.execute(
+            "SELECT po.*, v.name AS vendor_name FROM purchase_orders po JOIN vendors v ON v.id = po.vendor_id WHERE po.id = %s FOR UPDATE OF po",
+            (po_id,),
+        )
+        po = cur.fetchone()
+        if not po:
+            return jsonify({"error": "Purchase order not found"}), 404
+        if po["status"] in ("billed", "paid", "voided"):
+            return jsonify({"error": f"Cannot post bill from status {po['status']}"}), 409
+        if po.get("created_by") == g.current_user["id"]:
+            return jsonify({"error": "Dual-control violation: PO creator cannot approve and post bill for their own purchase order"}), 403
+
+        amt_bdt = d2(po["amount_bdt"])
+        ait_pct = d2(po.get("ait_tds_percent") or 0)
+        ait_fx = d2(po["amount"] * ait_pct / Decimal("100.00")) if ait_pct > 0 else Decimal("0.00")
+        ait_bdt = min(d2(ait_fx * d4(po["fx_rate_to_bdt"])), amt_bdt) if ait_fx > 0 else Decimal("0.00")
+        if ait_bdt > Decimal("0.00") and not tds_acc:
+            return jsonify({"error": "Chart of accounts is missing tax payable account 2200 for vendor AIT/TDS"}), 409
+        net_bdt = d2(amt_bdt - ait_bdt)
+        net_fx = d2(po["amount"] - ait_fx)
+        lines = [
+            {"account_id": exp_acc["id"], "debit_bdt": amt_bdt, "credit_bdt": 0, "currency": po["currency"], "amount_fx": po["amount"], "fx_rate": po["fx_rate_to_bdt"], "memo": po["description"]},
+            {"account_id": ap_acc["id"], "debit_bdt": 0, "credit_bdt": net_bdt, "currency": po["currency"], "amount_fx": net_fx, "fx_rate": po["fx_rate_to_bdt"], "memo": f"AP {po['vendor_name']}"},
+        ]
+        if ait_bdt > Decimal("0.00"):
+            lines.append({"account_id": tds_acc["id"], "debit_bdt": 0, "credit_bdt": ait_bdt, "currency": po["currency"], "amount_fx": ait_fx, "fx_rate": po["fx_rate_to_bdt"], "memo": f"AIT/TDS {ait_pct}% {po['po_number']}"})
+        je_id = post_balanced_journal(cur, today_dhaka(), "purchase_order", po_id, f"PO Bill {po['po_number']} ({po['vendor_name']})", lines, g.current_user["id"])
+        cur.execute(
+            """
+            INSERT INTO expenses (expense_date, category, description, currency, amount, fx_rate_to_bdt, amount_bdt, project_id, status, creator_id, approver_id, journal_entry_id)
+            VALUES (%s, 'vendor_po', %s, %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
+            RETURNING id
+            """,
+            (today_dhaka(), f"{po['vendor_name']} - {po['po_number']}: {po['description']}", po["currency"], po["amount"], po["fx_rate_to_bdt"], amt_bdt, po["project_id"], po["created_by"] or g.current_user["id"], g.current_user["id"], je_id),
+        )
+        exp_id = cur.fetchone()["id"]
+        cur.execute(
+            "UPDATE purchase_orders SET status = 'billed', expense_id = %s, journal_entry_id = %s, approved_by = %s, ait_tds_bdt = %s WHERE id = %s RETURNING *",
+            (exp_id, je_id, g.current_user["id"], ait_bdt, po_id),
+        )
+        updated = cur.fetchone()
+        log_audit("po_billed", "purchase_order", po_id, new_data={"expense_id": exp_id, "journal_entry_id": je_id, "ait_tds_bdt": str(ait_bdt), "net_payable_bdt": str(net_bdt)}, cur=cur)
+    return jsonify({"ok": True, "purchase_order": updated, "expense_id": exp_id, "journal_entry_id": je_id})
+
+
+@enterprise_bp.route("/vendors/api/purchase-orders/<int:po_id>/pay", methods=["POST"])
+@require_module("vendors", "approve")
+def api_pay_po_bill(po_id: int):
+    """Settle a posted vendor bill: DR 2010 Accounts Payable (net of AIT/TDS) / CR cash or bank."""
+    data = request.get_json(silent=True) or {}
+    cash_code = str(data.get("account_code") or "1010").strip()
+    if cash_code not in ("1010", "1020", "1030"):
+        return jsonify({"error": "account_code must be 1010, 1020 or 1030"}), 400
+    reference = (data.get("reference") or "").strip()[:120]
+    if not reference:
+        return jsonify({"error": "A bank / wallet payment reference is required"}), 400
+    cash_acc = query_one("SELECT id FROM accounts WHERE code = %s AND account_type = 'ASSET'", (cash_code,))
+    ap_acc = query_one("SELECT id FROM accounts WHERE code = '2010'")
+    if not cash_acc or not ap_acc:
+        return jsonify({"error": "Chart of accounts is missing the cash or accounts payable (2010) account"}), 409
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT po.*, v.name AS vendor_name FROM purchase_orders po JOIN vendors v ON v.id = po.vendor_id WHERE po.id = %s FOR UPDATE OF po", (po_id,))
+        po = cur.fetchone()
+        if not po:
+            return jsonify({"error": "Purchase order not found"}), 404
+        if po["status"] != "billed":
+            return jsonify({"error": f"Only billed purchase orders can be paid (status is {po['status']})"}), 409
+        if po.get("created_by") == g.current_user["id"]:
+            return jsonify({"error": "Dual-control violation: the PO creator cannot pay their own purchase order"}), 403
+        if po.get("approved_by") == g.current_user["id"]:
+            return jsonify({"error": "Dual-control violation: the user who approved and billed this purchase order cannot also pay it"}), 403
+        net_bdt = d2(d2(po["amount_bdt"]) - d2(po.get("ait_tds_bdt") or 0))
+        ait_fx = d2(po["amount"] * d2(po.get("ait_tds_percent") or 0) / Decimal("100.00"))
+        net_fx = d2(po["amount"] - ait_fx)
         je_id = post_balanced_journal(
             cur,
-            date.today(),
-            "purchase_order",
+            today_dhaka(),
+            "purchase_order_payment",
             po_id,
-            f"PO Bill {po['po_number']} ({po['vendor_name']})",
+            f"Pay vendor bill {po['po_number']} ({po['vendor_name']}) ref {reference}",
             [
-                {"account_id": exp_acc["id"], "debit_bdt": amt_bdt, "credit_bdt": 0, "currency": po["currency"], "amount_fx": po["amount"], "fx_rate": po["fx_rate_to_bdt"], "memo": po["description"]},
-                {"account_id": ap_acc["id"], "debit_bdt": 0, "credit_bdt": amt_bdt, "currency": po["currency"], "amount_fx": po["amount"], "fx_rate": po["fx_rate_to_bdt"], "memo": f"AP {po['vendor_name']}"},
+                {"account_id": ap_acc["id"], "debit_bdt": net_bdt, "credit_bdt": 0, "currency": po["currency"], "amount_fx": net_fx, "fx_rate": po["fx_rate_to_bdt"], "memo": f"Settle AP {po['po_number']}"},
+                {"account_id": cash_acc["id"], "debit_bdt": 0, "credit_bdt": net_bdt, "currency": po["currency"], "amount_fx": net_fx, "fx_rate": po["fx_rate_to_bdt"], "memo": f"Vendor payment {reference}"},
             ],
             g.current_user["id"],
         )
         cur.execute(
             """
-            INSERT INTO expenses (expense_date, category, description, currency, amount, fx_rate_to_bdt, amount_bdt, project_id, status, creator_id, approver_id, journal_entry_id)
-            VALUES (CURRENT_DATE, 'vendor_po', %s, %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
-            RETURNING id
+            UPDATE purchase_orders SET status = 'paid', payment_journal_entry_id = %s, paid_by = %s, paid_at = (NOW() AT TIME ZONE 'UTC')
+            WHERE id = %s RETURNING *
             """,
-            (f"{po['vendor_name']} - {po['po_number']}: {po['description']}", po["currency"], po["amount"], po["fx_rate_to_bdt"], amt_bdt, po["project_id"], po["created_by"] or g.current_user["id"], g.current_user["id"], je_id),
-        )
-        exp_id = cur.fetchone()["id"]
-        cur.execute(
-            "UPDATE purchase_orders SET status = 'billed', expense_id = %s, journal_entry_id = %s, approved_by = %s WHERE id = %s RETURNING *",
-            (exp_id, je_id, g.current_user["id"], po_id),
+            (je_id, g.current_user["id"], po_id),
         )
         updated = cur.fetchone()
-    log_audit("po_billed", "purchase_order", po_id, new_data={"expense_id": exp_id, "journal_entry_id": je_id})
-    return jsonify({"ok": True, "purchase_order": updated, "expense_id": exp_id, "journal_entry_id": je_id})
+        if po["expense_id"]:
+            cur.execute("UPDATE expenses SET status = 'paid', paid_by = %s, paid_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s", (g.current_user["id"], po["expense_id"]))
+        log_audit("po_paid", "purchase_order", po_id, new_data={"journal_entry_id": je_id, "net_bdt": str(net_bdt), "reference": reference}, cur=cur)
+    return jsonify({"ok": True, "purchase_order": updated, "journal_entry_id": je_id})
 
 
 @enterprise_bp.route("/vendors/api/purchase-orders/<int:po_id>/void", methods=["POST"])
 @require_module("vendors", "approve")
 def api_void_po(po_id: int):
-    po = query_one("SELECT * FROM purchase_orders WHERE id = %s", (po_id,))
-    if not po:
-        return jsonify({"error": "Purchase order not found"}), 404
-    if po["status"] == "voided":
-        return jsonify({"ok": True, "status": "voided"})
+    data = request.get_json(silent=True) or {}
+    reason = (data.get("reason") or "").strip()[:500]
+    if not reason:
+        return jsonify({"error": "A void reason is required"}), 400
 
     with db_cursor(commit=True) as cur:
-        cur.execute("SELECT status FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,))
-        po_lk = cur.fetchone()
-        if not po_lk or po_lk["status"] == "voided":
+        cur.execute("SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,))
+        po = cur.fetchone()
+        if not po:
+            return jsonify({"error": "Purchase order not found"}), 404
+        if po["status"] == "voided":
             return jsonify({"ok": True, "status": "voided"})
+        if po["status"] == "paid":
+            return jsonify({"error": "A paid purchase order cannot be voided; reverse the vendor payment first"}), 409
+        if po["journal_entry_id"] and po.get("created_by") == g.current_user["id"]:
+            return jsonify({"error": "Dual-control violation: the creator cannot void their own billed purchase order"}), 403
         if po["journal_entry_id"]:
             cur.execute("SELECT * FROM journal_lines WHERE journal_entry_id = %s", (po["journal_entry_id"],))
             orig = cur.fetchall()
@@ -1133,12 +1487,18 @@ def api_void_po(po_id: int):
                     }
                     for l in orig
                 ]
-                post_balanced_journal(cur, date.today(), "purchase_order_void", po_id, f"Void {po['po_number']}", rev, g.current_user["id"])
+                post_balanced_journal(
+                    cur, today_dhaka(), "purchase_order_void", po_id, f"Void {po['po_number']}: {reason}", rev,
+                    g.current_user["id"], reversed_entry_id=po["journal_entry_id"],
+                )
         if po["expense_id"]:
             cur.execute("UPDATE expenses SET status = 'voided' WHERE id = %s", (po["expense_id"],))
-        cur.execute("UPDATE purchase_orders SET status = 'voided' WHERE id = %s RETURNING *", (po_id,))
+        cur.execute(
+            "UPDATE purchase_orders SET status = 'voided', void_reason = %s, voided_by = %s WHERE id = %s RETURNING *",
+            (reason, g.current_user["id"], po_id),
+        )
         updated = cur.fetchone()
-    log_audit("po_voided", "purchase_order", po_id)
+        log_audit("po_voided", "purchase_order", po_id, old_data={"status": po["status"]}, new_data={"status": "voided", "reason": reason}, cur=cur)
     return jsonify({"ok": True, "purchase_order": updated})
 
 
@@ -1171,7 +1531,7 @@ def api_create_leave_request():
             (emp_id, leave_date, leave_type, (data.get("reason") or "").strip()),
         )
         row = cur.fetchone()
-    log_audit("leave_requested", "leave_request", row["id"], new_data={"employee_id": emp_id, "leave_date": leave_date, "leave_type": leave_type})
+        log_audit("leave_requested", "leave_request", row["id"], new_data={"employee_id": emp_id, "leave_date": leave_date, "leave_type": leave_type}, cur=cur)
     return jsonify({"ok": True, "leave_request": row}), 201
 
 
@@ -1183,6 +1543,7 @@ def api_decide_leave_request(leave_id: int):
     if decision not in ("approved", "rejected"):
         return jsonify({"error": "decision must be approved or rejected"}), 400
     now = utc_now()
+    approver_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM leave_requests WHERE id = %s FOR UPDATE", (leave_id,))
         lr = cur.fetchone()
@@ -1190,6 +1551,16 @@ def api_decide_leave_request(leave_id: int):
             return jsonify({"error": "Leave request not found"}), 404
         if lr["status"] != "pending":
             return jsonify({"error": f"Leave request already {lr['status']}"}), 409
+        if approver_emp and approver_emp["id"] == lr["employee_id"]:
+            return jsonify({"error": "Dual-control violation: you cannot decide your own leave request"}), 403
+        if decision == "approved":
+            cur.execute(
+                "SELECT locked_by_payroll FROM attendance_days WHERE employee_id = %s AND work_date = %s",
+                (lr["employee_id"], lr["leave_date"]),
+            )
+            day = cur.fetchone()
+            if day and day["locked_by_payroll"]:
+                return jsonify({"error": "Attendance for that day is locked by a finalized payroll run"}), 409
         cur.execute(
             "UPDATE leave_requests SET status = %s, approved_by = %s, decided_at = %s WHERE id = %s RETURNING *",
             (decision, g.current_user["id"], now, leave_id),
@@ -1205,7 +1576,7 @@ def api_decide_leave_request(leave_id: int):
                 """,
                 (lr["employee_id"], lr["leave_date"]),
             )
-    log_audit(f"leave_{decision}", "leave_request", leave_id)
+        log_audit(f"leave_{decision}", "leave_request", leave_id, cur=cur)
     return jsonify({"ok": True, "leave_request": updated})
 
 
@@ -1213,20 +1584,32 @@ def api_decide_leave_request(leave_id: int):
 @require_module("attendance", "approve")
 def api_create_holiday():
     data = request.get_json(silent=True) or {}
-    hdate = (data.get("holiday_date") or "").strip()
-    name = (data.get("name") or "").strip()
-    if not hdate or not name:
+    name = (data.get("name") or "").strip()[:120]
+    try:
+        hdate = date.fromisoformat((data.get("holiday_date") or "").strip())
+    except ValueError:
+        return jsonify({"error": "holiday_date must be YYYY-MM-DD"}), 400
+    if not name:
         return jsonify({"error": "holiday_date and name are required"}), 400
+    today = today_dhaka()
+    if hdate < today - timedelta(days=60) or hdate > today + timedelta(days=800):
+        return jsonify({"error": "holiday_date must be within the last 60 days or the next ~2 years"}), 400
     with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO holidays (holiday_date, name)
-            VALUES (%s, %s)
-            ON CONFLICT (holiday_date) DO UPDATE SET name = EXCLUDED.name
-            RETURNING *
-            """,
-            (hdate, name),
-        )
+        cur.execute("SELECT * FROM holidays WHERE holiday_date = %s FOR UPDATE", (hdate,))
+        existing = cur.fetchone()
+        if existing:
+            if existing["name"] == name:
+                return jsonify({"ok": True, "holiday": existing}), 200
+            if not data.get("overwrite"):
+                return jsonify({"error": f"A holiday already exists on {hdate}: '{existing['name']}'. Pass overwrite=true to rename it."}), 409
+            cur.execute("UPDATE holidays SET name = %s WHERE id = %s RETURNING *", (name, existing["id"]))
+        else:
+            cur.execute("INSERT INTO holidays (holiday_date, name) VALUES (%s, %s) RETURNING *", (hdate, name))
         row = cur.fetchone()
-    log_audit("holiday_created", "holiday", row["id"], new_data={"holiday_date": hdate, "name": name})
+        log_audit(
+            "holiday_created" if not existing else "holiday_renamed", "holiday", row["id"],
+            old_data={"name": existing["name"]} if existing else None,
+            new_data={"holiday_date": hdate.isoformat(), "name": name},
+            cur=cur,
+        )
     return jsonify({"ok": True, "holiday": row}), 201

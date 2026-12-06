@@ -1,0 +1,138 @@
+# Changelog
+
+All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
+
+## [Unreleased] - Round 3 areas A3 to D3 (2026-12-05)
+
+Third-round follow-up. Migrations `035` to `038`. Area E is the next section. Tests: `tests/test_remediation3_{a,b,c,d}.py`.
+
+### A3 — authentication, settings, vault (`035_a3_auth_round3.sql`)
+- A password change no longer refreshes step-up for an MFA account unless the request includes a current, unused TOTP or recovery code. The proof is `auth_sessions.step_up_at` plus `totp_proven`; a cookie timestamp alone is not enough. The JSON field is `step_up`.
+- Settings approvals (`system_setting`, `module_settings`) are one pending request per key fingerprint. A second user with a different value gets HTTP 409. Each user may hold at most 8 pending settings requests (`SETTINGS_PENDING_CAP`).
+- `production.allowed_link_domains` is dual-controlled. An empty list denies every asset and brief URL. Link checks resolve the host and reject non-global answers, lookup failures and rebinding suffixes.
+- A Fernet key whose decoded bytes are low-entropy is refused at boot and in preflight. `scripts/reencrypt_vault.py --apply` binds TOTP blobs to `uid` and re-encrypts `enc:v1:` values in `approvals.payload_json`.
+- Preflight requires https `APP_BASE_URL` and `PUBLIC_SITE_URL` even when `APP_DOMAIN` is unset. `SharedFailureThrottle` fails closed when `rate_limit_events` cannot be read or written.
+
+### B3 — accounting and payroll (`036_b3_accounting_round3.sql`)
+- New subscriptions stay unpayable until a second person approves the terms. The payment account must be 1010, 1020 or 1030. Existing rows stay payable. A renewal above the expense threshold returns 202.
+- The 24-hour expense cap no longer skips a caller-supplied category. Renewals are `source = subscription_renewal` and are judged against the creator's non-voided spend.
+- FX max-age applies to backdated documents. Pending FX rates are one per currency and date and are rechecked when approved. Payroll accrual journals use month end and that day's rate.
+- Slab TDS stacks one-off pay across the Bangladesh fiscal year and withholds only the incremental tax. Cash-collected and FX reports include cash refunds. Monthly earned revenue subtracts credit notes on the credit-note date.
+- TDS remittances dedupe on the challan and use the 24-hour cap. Open-month payroll is Owner-only and locks placeholder `payroll_hold` days. A payee cannot disburse their own run. Advance and loan recoveries credit 1300 only for `kind` `staff_advance` or `staff_loan`, and only up to that account's posted net debit.
+
+### C3 — attendance and calendar (`037_c3_attendance_calendar_round3.sql`)
+- Ingest responses include `rejected_indices` and `locked_days_skipped`. `rejected_details` is capped at 1000, not 20.
+- A feed toggle that omits `is_active` does not re-enable a paused feed or clear its backoff.
+- Device registration and badge mapping need a recent password proof (403 `reauth_required`). The first mapping on an API-registered device returns 202 unless punches already tie that badge to the target employee. Token issue and rotation notify the owner.
+- Punches older than the previous sync (or older than 24 hours on a first sync) store drift 0 and `drift_unknown`. The Windows installer writes `ZK_ALLOWED_PORTS` when `-DevicePort` is not 4370. Unread info/warn notifications expire on `NOTIFICATION_RETENTION_DAYS`.
+
+### D3 — CRM, e-sign, website, integrations (`038_d3_crm_mcp_round3.sql`)
+- New e-sign links store a mailbox-code hash and require that code. The recipient must be the stored lead or client address unless the Owner has a recent login. Staff mailboxes are rejected. Legacy links with an empty hash still sign without a code.
+- A BD conversion without a verified mailbox-bound signature inserts the contract as `paused`. Owner/accounts conversion is unchanged. The BD deposit invoice stays `draft`.
+- Settings, projects, creators, services and testimonials require `website.approve`. Omitted settings keys stay as stored. A project with no status is inserted as `draft`.
+- Sequences created without `crm.approve` are inactive. Live sequence runs need `crm.approve`. `dry_run` counts due steps or previews a campaign and does not send, claim the campaign, or insert deliveries.
+- `email_unverified` defaults to TRUE. Framer and MCP leads are unverified until consent. Import is the consent action. Final-delivery links stay off the portal until `client_approved_at`.
+- Telegram sandbox and a disabled bot return the code and say it was not sent; a live bot omits the code (502 on a failed send, no code in the body). Frame.io style rules are inserted `pending`. A failed Slack action rolls back its idempotency row. Live SMTP uses a 5 second DNS timeout and a 30 second send deadline.
+
+## [Unreleased] - Round 3 area E (2026-12-05)
+
+Infrastructure follow-up. Migration `039_e3_infra_round3.sql`. Tests: `tests/test_remediation3_e.py`.
+
+- FX-rate `POST` no longer row-locks `fx_rates` (the runtime role has no `UPDATE`; `SELECT … FOR UPDATE` was returning 500). It uses `pg_advisory_xact_lock` and a plain `SELECT`.
+- `EXECUTE` on `sz_next_document_number` and `sz_fx_correct_rate` is revoked from `PUBLIC` and granted to the runtime role by `db-roles`. Re-run `db-roles` after this migration. The counter function accepts only `invoice`, `journal_entry`, `credit_note`, `purchase_order` and `support_ticket`.
+- An empty migration checksum fails the runner unless `MIGRATE_ALLOW_CHECKSUM_DRIFT=1`. A database that applied the earlier text of `025` keeps that digest; `039` inserts the missing audit and notification rows.
+- `BACKUP_ALLOW_PLAINTEXT=1` is ignored when the compose filename contains `prod` or `BACKUP_ENV=production`. `FLASK_ENV` in the application `.env` is not a production signal. `restore_test.sh` requires `COMPOSE_FILE`.
+- `sync_agent/requirements.lock` pins `future==1.0.0` so `pip install --require-hashes` succeeds. CI installs that lock in a fresh venv.
+- `ZKTECO_PULSE_ALLOW_HTTP_KEY` is pinned to `0` on `app`/`worker` and rejected by preflight.
+- The Docker `test` image contains the files the suite reads; CI runs `pytest -q` in it. Coverage is branch coverage of the repo tree, including `scripts/` and `gunicorn.conf.py` (gate stays 70%). `TEST_SHUFFLE_SEED` is not set in CI: seed `3` fails five order-coupled tests on the shared database.
+
+## [Unreleased] - Round 2: second independent audit (2026-12-05)
+
+A fresh audit of the remediated code produced 141 findings (0 Critical, 5 High, 38 Medium, 94 Low, 4 Info): 112 fixed, 28 mitigated with a documented remainder
+([security/SECURITY_MODEL.md](security/SECURITY_MODEL.md) sections 14 and 16), 1 `wont-fix` (R-C-37, the plaintext K40 protocol is a device-firmware limit). Migrations `030` to `034` are new;
+tests live in `tests/test_remediation2_{a,b,c,d,e}.py`.
+
+| Area | Scope | Findings | Fixed | Mitigated | Wont-fix | Migration |
+| :--- | :--- | :-- | :-- | :-- | :-- | :--- |
+| A2 | Authentication, authorisation, CSP, vault | 24 | 19 | 5 | 0 | `030_a2_auth_round2.sql` |
+| B2 | Accounting, payroll, approvals, FX | 37 | 31 | 6 | 0 | `031_b2_accounting_round2.sql` |
+| C2 | Attendance, sync agent, calendar, worker | 38 | 30 | 7 | 1 | `032_c2_attendance_calendar_round2.sql` |
+| D2 | CRM, e-mail, e-sign, website, MCP, integrations | 22 | 15 | 7 | 0 | `033_d2_crm_mcp_round2.sql` |
+| E2 | Infrastructure, CI, scripts, docs | 20 | 17 | 3 | 0 | `034_e2_infra_cleanup.sql` (plus a hardening edit of `025`) |
+
+### Breaking changes (details and upgrade steps: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) section 5.7)
+- **A2:** the nine control settings (thresholds, FX tolerances, payment channels, payout ceiling blocks, revision overage lock) are approval-gated for everyone and need an Owner on one side; privileged admin actions need a fresh password/TOTP proof (`STEP_UP_MAX_AGE_MINUTES`, `POST /api/auth/reauth`); `POST /api/auth/mfa/setup` always needs `current_password` and, after an admin MFA reset, the one-time `enrolment_code`; approval decisions need `<entity module>.approve`; **CSP `script-src-attr 'none'`: inline `on*=` handlers were replaced by `data-click`/... (`static/js/csp-actions.js`)**; strict start-up checks https URLs and key entropy; external links are https-only; clients no longer see draft invoices.
+- **B2:** FX rate lookups fail (422) when the latest rate is older than `fx_rate_max_age_days` (default 14); invoices need lines or a total, no future issue date; payroll for the open month needs `allow_open_month=true`; deductions credit 5000 (not 1300) unless advance/loan; credit-note and expense splitting is judged cumulatively; PO bill/pay separation; TDS remittance register with approval above the threshold; approvals can be cancelled and expire; idempotency keys are per user.
+- **C2:** per-device badge resolution (legacy badges frozen into `device_user_map`); K40 ports must be in `ZK_ALLOWED_PORTS` (default 4370); the pulse webhook requires the signed timestamp in production (`ZKTECO_PULSE_REQUIRE_TIMESTAMP`); Outlook/Google connections must be re-authorised; the Windows agent installer copies the agent to `%ProgramData%` (re-run it on every attendance PC); calendar feeds refuse `http://`; a worker step beyond 900 s exits the process; the register page shows the last 30 days.
+- **D2:** only `crm.approve` holders send live campaigns; website-contact leads need consent confirmation before marketing; e-sign links are e-mailed (not returned to BD); contract creation is owner/accounts only and contract-term changes need approval; `website.approve` for publish/rollback/bridge; MCP tool text is wrapped as untrusted, agent style-memory rules are `pending` until approved; Slack actions need `SLACK_TEAM_ID` in production; editing a live connection needs owner + password.
+- **E2:** `ACME_EMAIL` is required by the prod compose; `backup.sh` refuses to run without encryption or `COMPOSE_FILE`; preflight rejects dev-only flags, bad host lists and non-https URLs; Caddy no longer writes `Cache-Control`; `sz-deploy` needs a root-owned checkout; migration `025` was hardened before its first release.
+
+### Added
+- **Env vars:** `STEP_UP_MAX_AGE_MINUTES`, `MFA_RECOVERY_PEPPER`, `INTEGRATION_ENCRYPTION_SALT`, `INTEGRATION_ENCRYPTION_DROP_LEGACY`, `ATTENDANCE_MAX_PUNCH_AGE_DAYS`, `ZK_ALLOWED_PORTS`, `ZKTECO_PULSE_ALLOW_HTTP_KEY`, `WORKER_STEP_HARD_TIMEOUT_SECONDS`, `WORKER_STEP_MAX_FAILING_SECONDS`, `DEVICE_COMM_KEY_FILE`, `DEVICE_TRANSPORT`, `ACME_EMAIL`, `BACKUP_ALLOW_PLAINTEXT` (host file), `TEST_RUNTIME_DB_ROLE`, `TEST_SHUFFLE_SEED`; all in `.env.example`/`backup.env.example`.
+- **Scripts and CI:** `scripts/reencrypt_vault.py`; CI job `dml-role-suite` (whole suite as the runtime DB role); `docker-compose.ratelimit.yml` and a digest-pinned `Dockerfile.caddy`; `ci/tools/Dockerfile` (Dependabot mirror of the CI tool images); `sync_agent/requirements.lock` audited in CI; `.gitattributes`; a self-contained Docker `test` target.
+- **API:** `POST /accounting/api/subscriptions[/<id>/edit]`, `POST /admin/api/approvals/<id>/cancel`, `GET /admin/api/approvals?limit=&offset=`, `POST /admin/api/users/<id>/clear-login-throttle`, `POST /api/auth/reauth`, `POST /crm/api/leads/<id>/confirm-consent`, `POST /clients/api/style-memory/<id>/review`.
+
+### Fixed (area E2)
+- R-E-01 owner DB credentials blanked for `app`/`worker`; R-E-02 bandit baseline/annotations and CI steps that no longer skip each other; R-E-03 fail-closed backups; R-E-04 runtime-role CI coverage; R-E-05/R-E-19 migration `025` data-dependent abort, `pg_temp` helper, audited auto-rejects and migration `034`; R-E-06 Caddy cache header; R-E-07 token routes verified against the URL map; R-E-08 `sz-deploy`; R-E-09 preflight checks; R-E-10 dev flags pinned and ignored in production; R-E-11/R-E-13 runbook, SOP and drill fixes; R-E-12 rate-limit zone paths and pinned build; R-E-14 catalog-driven REVOKE list; R-E-15 date-independent payroll test; R-E-16 test image; R-E-17 `seed.py` token output; R-E-18 supply-chain scope; R-E-20 operational nits. Docs pass: stale notes below corrected, and `device_user_map` mapped to the `attendance` approval module.
+
+## [Unreleased] - Security and quality remediation, round 1 (2026-12-05)
+
+Closes 212 audit findings across five areas (1 Critical, 12 High, 91 Medium, 108 Low): 165 fixed, 47 mitigated with a documented remainder
+(see [security/SECURITY_MODEL.md](security/SECURITY_MODEL.md) section 14), none left unaddressed. Migrations `024` to `033` are new; the test suite grew with
+`tests/test_remediation_{a,b,c,d,e}.py` (run `pytest -q` for the current size).
+
+| Area | Scope | Findings | Fixed | Mitigated | Migration |
+| :--- | :--- | :-- | :-- | :-- | :--- |
+| A | Authentication, authorisation, sessions, CSRF, headers, crypto | 20 | 17 | 3 | `024_a_auth_hardening.sql` |
+| B | Accounting, payroll, enterprise, approvals, PDF, BI, assets | 45 | 35 | 10 | `025_b_accounting_integrity.sql` |
+| C | Attendance, K40 sync agent, calendar, worker, automation | 50 | 41 | 9 | `026_c_attendance_calendar.sql` |
+| D | CRM, production, website, integrations, MCP | 41 | 35 | 6 | `027_d_crm_mcp.sql` |
+| E | Infrastructure, CI, DevSecOps, quality, docs | 56 | 37 | 19 | `028_db_integrity_hardening.sql`, `029_indexes_and_bootstrap_cleanup.sql` |
+
+### Added
+- **A (auth):** server-side session registry `auth_sessions` with 12 h absolute and 60 min idle expiry and revocation on logout/password/MFA change; mandatory TOTP enrolment for Owner, Accounts, PM (`REQUIRE_MFA_DESIGNATIONS`); 10 single-use MFA recovery codes; Owner-only MFA reset; trusted-device cookie for throttle bypass; per-request CSP nonce; dashboard/layout validation; `get_json_object()` helper; owner/accounts-only audited approval payload endpoint.
+- **A (crypto):** vault v2 (scrypt-stretched passphrase keys, per-purpose HKDF subkeys `integration_creds`/`totp`/`bank_pii`); bank details inside approval payloads are always encrypted and scrubbed after the decision.
+- **B (accounting):** gapless `document_counters`; dual-control flows for credit notes/cash refunds, expenses above threshold (`approve-pay`/`reject`), FX rate corrections, payroll run voids (`void-request`), contract commercial terms, purchase-order payment (`/pay`) and voids; `POST /payroll/api/tds/remit`; append-only `fx_rates`; closed-period and money-immutability triggers; module settings for FX tolerance and approval thresholds; paginated ledger; BI `fx_warnings`.
+- **C (attendance/calendar):** `device_user_map` (per-device badge mapping), encrypted device comm keys and calendar feed URLs, per-device watermarks and incremental pulls, worker retention (`INTEGRATION_EVENT_RETENTION_DAYS`, `NOTIFICATION_RETENTION_DAYS`, `RAW_PUNCH_RETENTION_DAYS`) and provider calendar sync interval, feed revoke endpoint, pause/resume for feeds, queue HMAC sidecar and lock for the sync agent, ACL-restricted token file.
+- **D (CRM/MCP):** `rate_limit_events`, `proposal_conversions`, `email_suppressions`; MCP token expiry, CIDR allow-lists, scopes, rate limits, password step-up; campaign batching and daily cap; Telegram one-time verification; `production.allowed_link_domains` enforcement; shared validators (`app/safe_input.py`, `app/rate_limit.py`, `app/site_urls.py`).
+- **E (infra):** one-shot `migrate` and `db-roles` services and the least-privilege runtime role (`scripts/setup_dml_role.sql`); `scripts/preflight_env.py`; hash-locked dependencies (`requirements*.lock`); multi-stage Dockerfile with a `test` target; hardened prod compose (read-only roots, `cap_drop: ALL`); gated CI (ruff, bandit baseline, pip-audit, coverage, hadolint, Trivy, shellcheck, gitleaks, compose/Caddy validation); Dependabot; `Dockerfile.caddy` and an optional rate-limit snippet; central JSON logging (`app/logging_config.py`); host-only `backup.env`; key-escrow, restore-drill and rollback runbook; route-level CSRF/anonymous-access test sweeps; 84+ infrastructure tests.
+- **Docs:** README refresh, `docs/MIGRATION_GUIDE.md`, `docs/OPERATIONS_MANUAL_STEPS.md`, `docs/security/SECURITY_MODEL.md`, `docs/security/SQL_REVIEW.md`, this changelog, a complete `.env.example`.
+
+### Changed (breaking: see the migration guide)
+- **A:** everyone is signed out once at deploy; financial settings (`tax_withholding_percent`, `payout_budget_ceiling_percent`, tax slabs, payout ceiling, festival bonus, VAT %, default currency, invoice prefix) now return HTTP 202 and need a second approver; `POST /settings/api/<module>` needs Owner or `<module>.approve`; strict start-up requires strong secrets unless explicit dev mode; `SESSION_COOKIE_SECURE` forced on; `script-src` has no `'unsafe-inline'` (inline scripts need nonces); Owner no longer passes `portal`, `client` passes only `portal`; stricter settings validation (400 instead of silent acceptance); `create_admin.py` forces a password change.
+- **B:** new document-number formats; FX rate and invoice validation (mandatory rate, +-5 % override window, positive lines); credit notes/expenses/PO voids/contract terms need approval above thresholds; payroll runs need `allow_future_month` for future months, fail whole on missing FX, lock attendance; TDS withheld on single payouts; BI revenue is net of VAT and nets credit notes (CSV numbers no longer prefixed with `'`); chatter posting needs `edit`.
+- **C:** `raw_punches.punch_time_utc` is the uncorrected device time (corrected time in `corrected_time_utc`); device API returns `has_comm_key`, never the key; device addresses/names/tokens validated; push/webhook caps, HTTPS requirement, device-identification rules; no auto-mapping of badges; calendar management restricted to owner/pm or `integrations.edit`; naive times are `Asia/Dhaka`; tokenised ICS feed expires after 90 days; sync agent requires explicit token, IP and https; `install_windows_task.ps1` needs `-ErpUrl`/`-DeviceIp`; worker heartbeat only from a healthy single leader.
+- **D:** BD conversion creates a draft invoice that Accounts issues; BD users scoped to own/unassigned leads; manual `won`/`deposit_paid` rejected; campaigns send once and unsubscribe is GET-confirm + POST; all MCP tokens expire 90 days after migration `027` and default to read-only tools; integration config whitelists and live-mode step-up; Frame.io/Slack need dedicated signing secrets; asset links https-only on an allow-listed host list; wiki heading ids are `sop-<slug>`; `APP_BASE_URL`/`PUBLIC_SITE_URL` mandatory real https URLs in production.
+- **E:** production app/worker run as `APP_DB_USER` (`APP_DB_PASSWORD` required); checksum drift in migrations is an error; `DELETE`/`TRUNCATE` on financial history blocked for every role and issued-invoice/posted-payment money frozen; migration `029` removes invented bootstrap FX rates (enter real rates); static assets fingerprinted; Caddy no longer owns CSP/X-Frame-Options; dev compose has no Caddy and seeding is explicit; `seed.py` refuses production and random per-run passwords.
+
+### Fixed
+- **A:** login throttling flooding and bypass (A-01, A-06), stale/copied sessions (A-02), approvals leaking bank data (A-03), unvalidated system settings (A-04, A-14), missing MFA enforcement (A-05), calendar/dashboard/custom-field IDOR and SLA leakage (A-08, A-09), reauth throttling (A-10), CSRF token comparison and prefix matching (A-11), vault KDF (A-13), audit atomicity (A-15), caching of session pages (A-16), role-matrix cross grants (A-17), portal brief limits (A-18), 500 errors on bad JSON (A-19), PII in error logs (A-20).
+- **B:** payroll partial-failure and missing FX (B-01), void with credit notes/payments (B-02), FX integrity and approvals (B-03, B-11, B-06), gateway fee cap (B-05), idempotency races (B-07), per-line FX consistency (B-08), audit-in-transaction (B-09), rounding (B-10), credit-note VAT split (B-12), period handling (B-14, B-32), payroll void/reversal (B-16), deduction carry-forward (B-17), profile proration (B-18), payroll visibility (B-19, B-20), contract/retainer integrity (B-21), vendor bill/pay with AIT/TDS (B-22), BI definitions (B-23), attendance lock (B-24), PO void rules (B-27), gapless numbering and Dhaka dates (B-28), error mapping (B-29), money CHECKs (B-30), ledger/list pagination (B-35), VAT and prefix validation (B-36), PDF content (B-37), allocation and chatter validation (B-41, B-42), approval dedupe and expiry (B-43), payout items (B-44).
+- **C:** device command injection (C-01, C-11), inline-handler and `javascript:` XSS (C-02, C-03), Pulse bridge SSRF and key leakage (C-04), feed URL exposure (C-05), payroll-locked punch corrections (C-06), agent queue loss (C-07, C-34), token salt (C-08), shift timezone and drift handling (C-13, C-14, C-16), badge mapping (C-17, C-18, C-49), mock endpoints (C-19), attendance scoping (C-20), comm key storage (C-21), correction validation (C-22), calendar authz, parsing, pagination, reconciliation and OAuth backoff (C-23 to C-31, C-33, C-35, C-36, C-46, C-50), installer privileges (C-32), absent materialisation (C-37), late automations (C-39), UTC timestamps (C-44).
+- **D:** `javascript:` channel URLs and e-mail header injection (D-01, D-10), proposal input and conversion races (D-02, D-03), MCP expiry, rate limits, draft-only edits and prompt-injection hardening (D-04 to D-07), integration test side effects and config injection (D-08, D-09), campaign double-send and suppression (D-11, D-12), website section validation (D-13, D-21), BD scoping (D-15), overage dual control (D-16), webhook hardening (D-17), Markdown sanitising (D-23), SSRF and response caps (D-24, D-26), outbox claiming (D-27), stage/idempotency rules (D-30, D-31), unsubscribe prefetch safety (D-41), hardcoded domains (D-35).
+- **E:** shared DB owner role in production (E-01), placeholder secrets (E-02), dev/prod compose separation (E-03, E-04, E-55), bootstrap FX rates (E-05), DB guards and dual-control NULL bypass (E-06, E-07, E-08), migration checksum and runner locks (E-09, E-39), release/rollback runbook (E-10), backup consistency and permissions (E-11, E-40, E-41, E-42), CI hardening (E-12, E-14, E-16), SSH hardening and deploy wrapper (E-21, E-22), hardening script (E-43), test DB safety and fixture restore (E-24, E-25), test coverage gaps (E-26, E-27), sync agent defaults (E-45), `.dockerignore`/`.gitignore` (E-46), worker heartbeat (E-51), silent exceptions (E-52), admin CLI audit (E-54), secret scanning (E-56).
+
+### Security
+- Residual risks of the mitigated findings are catalogued with owners in [security/SECURITY_MODEL.md](security/SECURITY_MODEL.md) section 14. Highlights: `style-src` `'unsafe-inline'` (inline handlers and `script-src-attr` were closed in round 2), tokens in URL paths, edge rate limiting needs the optional Caddy build or Cloudflare, K40 protocol is plaintext (VLAN + comm key), `pyzk` unmaintained, tax-slab policy unspecified, single-approver AR credits below the threshold.
+- All dynamic-SQL sites flagged by `S608` (41 after round 2) were reviewed and are safe: [security/SQL_REVIEW.md](security/SQL_REVIEW.md).
+
+### Removed
+- Environment variables `MIGRATE_STRICT_CHECKSUM`, `APP_TIMEZONE`, `DEFAULT_SHIFT_START`, `DEFAULT_SHIFT_END`, `DEFAULT_WEEKLY_HOLIDAY` (never read), `TESTING` as a process variable; `DATABASE_URL` and backup secrets from `.env.example`.
+- `SECRET_KEY` decryption fallback outside dev mode; OAuth `client_secret` as webhook HMAC key; `comm_key` in device API responses; hardcoded K40 IP skip (replaced by `ZK_WORKER_SKIP_IPS`); fixed default sync-agent token and IP; auto-mapping of device users; invented bootstrap FX rates; `invoice_number_seq` usage.
+
+### Documentation review notes
+Differences found between the per-area notes and the merged code while writing these documents (docs follow the code):
+- Passphrase-style encryption keys are stretched with **scrypt** (area A); area D's notes mention PBKDF2, which is not in the merged code.
+- Static assets are fingerprinted with a **content hash** of `static/css|js` for `.css`/`.js` URLs only (not `mtime`), and unversioned static files use `max-age=3600, must-revalidate` (area E's notes say mtime and 300 s). `DECISIONS.md` ADR-010 was corrected.
+- `/admin/api/settings` always queues financial keys for approval, including for the Owner (area B's residual "Owner can still change directly" no longer applies).
+- `purge_expired_operational_rows` does not delete `integration_events` (area E's notes); `cleanup_retention` and `run_retention_cleanup` did, so round 1 pruned `integration_events` and `webhook_idempotency_events` by two jobs with the shorter window winning. **Resolved in round 2:** one window per table (`RETENTION_INTEGRATION_EVENTS_DAYS`, legacy `INTEGRATION_EVENT_RETENTION_DAYS`, default 90; `RETENTION_WEBHOOK_EVENTS_DAYS`, legacy `RETENTION_WEBHOOK_DAYS`, default 30).
+- `REQUIRE_MFA_DESIGNATIONS` set to an empty string disables the requirement; leave it unset to get the default.
+- Round 1: `ALLOWED_APP_HOSTS` was not derived from `APP_DOMAIN`, was not checked by `scripts/preflight_env.py` and defaulted to `app.storyzenic.com`. **Resolved in round 2:** unset, it defaults to the host of `APP_BASE_URL`; when set, preflight requires it to contain `APP_DOMAIN`.
+- `device_user_map` approvals were not in `APPROVAL_ENTITY_MODULE`, so visibility/decision checks used module `admin`. **Resolved in round 2:** mapped to `attendance` (a test covers every entity type).
+- `create_admin.py` forces a password change for every new Owner (not only `--from-env`); `DEPLOY_VPS.md` was corrected.
+- The round-1 `.bandit-baseline.json` predated the merge and made the CI step fail. **Resolved in round 2:** all B608/B104/B704 sites carry justified `# nosec` comments; the baseline is regenerated and empty.
+- Owner and financial settings: the Owner can **not** change financial settings directly (always 202 + approval); `REQUIRE_MFA_DESIGNATIONS` set to an empty string disables the requirement (documented in `.env.example`, README and the migration guide).
+
+## Earlier history
+Phase logs (stages 1 to 4, expansion phases, industrial-grade hardening) are in [../PROGRESS.md](../PROGRESS.md); decisions in [../DECISIONS.md](../DECISIONS.md); the original audit reports are summarised in [audit/REAUDIT_VERIFICATION_REPORT.md](audit/REAUDIT_VERIFICATION_REPORT.md) (superseded).

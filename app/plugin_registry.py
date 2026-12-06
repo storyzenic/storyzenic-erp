@@ -12,7 +12,7 @@ from app.db import db_cursor, query_all, query_one
 
 def _handler_sla_digest(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     rows = query_all(
-        "SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery'"
+        "SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' ORDER BY id DESC LIMIT 500"
     )
     record_integration_event("plugin:sla_digest_webhook", "digest", {"at_risk_count": len(rows)}, status="sent")
     return {"at_risk_count": len(rows), "deliverables": [{"id": r["id"], "title": r["title"], "sla_status": r["sla_status"]} for r in rows[:20]]}
@@ -20,7 +20,7 @@ def _handler_sla_digest(config: dict[str, Any], payload: dict[str, Any]) -> dict
 
 def _handler_lead_tagger(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     threshold = float(config.get("vip_budget_threshold", 3000))
-    rows = query_all("SELECT id, lead_name, estimated_budget FROM leads WHERE stage NOT IN ('won', 'lost')")
+    rows = query_all("SELECT id, lead_name, estimated_budget FROM leads WHERE stage NOT IN ('won', 'lost') ORDER BY id DESC LIMIT 5000")
     vip_ids = [r["id"] for r in rows if float(r["estimated_budget"] or 0) >= threshold]
     return {"checked": len(rows), "vip_lead_ids": vip_ids, "threshold": threshold}
 
@@ -33,6 +33,8 @@ def _handler_retainer_summary(config: dict[str, Any], payload: dict[str, Any]) -
         JOIN clients cl ON cl.id = c.client_id
         JOIN contract_versions cv ON cv.contract_id = c.id AND cv.version_number = c.current_version
         WHERE c.status = 'active'
+        ORDER BY c.id DESC
+        LIMIT 500
         """
     )
     return {"active_contracts": len(rows), "summary": [dict(r) for r in rows]}
@@ -57,7 +59,25 @@ ALLOWLISTED_HANDLERS: dict[str, dict[str, Any]] = {
 }
 
 
+MAX_PLUGIN_INPUT_BYTES = 16 * 1024
+
+
+def _bounded_plugin_input(payload: Any) -> dict[str, Any]:
+    """Keep stored plugin input small: oversized or non-object payloads are replaced by a marker."""
+    import json
+
+    if not isinstance(payload, dict):
+        return {}
+    try:
+        if len(json.dumps(payload, default=str)) > MAX_PLUGIN_INPUT_BYTES:
+            return {"_truncated": True, "keys": sorted(str(k) for k in payload)[:50]}
+    except (TypeError, ValueError):
+        return {"_unserialisable": True}
+    return payload
+
+
 def execute_plugin(plugin_id: int, actor_id: int | None, input_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    input_payload = _bounded_plugin_input(input_payload)
     plugin = query_one("SELECT * FROM custom_plugins WHERE id = %s", (plugin_id,))
     if not plugin:
         raise ValueError("Plugin not found")

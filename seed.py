@@ -1,8 +1,10 @@
 """Idempotent seed script for StoryZenic Digital ERP."""
 from __future__ import annotations
 
-import hashlib
+import logging
 import os
+import secrets
+from urllib.parse import urlparse
 from datetime import date, timedelta
 
 import psycopg
@@ -14,6 +16,12 @@ from werkzeug.security import generate_password_hash
 from migrate import get_database_url
 
 load_dotenv()
+
+logger = logging.getLogger("storyzenic.seed")
+
+PROTECTED_ENV_MODES = frozenset({"prod", "production", "staging", "stage"})
+LOCAL_DB_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "postgres", "db"})
+_TRUTHY = ("1", "true", "yes")
 
 MODULES = [
     # (key, title, group, route, icon, sort_order)
@@ -56,6 +64,7 @@ ROLE_MATRIX = {
     },
     "pm": {
         "calendar": (True, True, True, True),
+        "crm": (True, False, False, False),
         "clients": (True, True, True, True),
         "production": (True, True, True, True),
         "capacity": (True, True, True, True),
@@ -87,14 +96,28 @@ ROLE_MATRIX = {
 }
 
 
-def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
-    import time as _time
-    env_mode = (os.environ.get("FLASK_ENV") or os.environ.get("ENV") or "").strip().lower()
-    if env_mode == "production":
+def assert_seed_target_allowed(dsn: str | None = None) -> None:
+    """Demo data (public accounts) must never reach a protected environment or a remote database host."""
+    for var in ("FLASK_ENV", "ENV"):
+        mode = (os.environ.get(var) or "").strip().lower()
+        if mode in PROTECTED_ENV_MODES:
+            raise RuntimeError(
+                f"Refusing to run demo seed.py in a protected environment ({var}={mode}). "
+                "Use `python migrate.py` + `python scripts/create_admin.py` instead."
+            )
+    host = (urlparse(dsn or get_database_url()).hostname or "").lower()
+    if host and host not in LOCAL_DB_HOSTS and os.environ.get("ALLOW_SEED_HOST", "0").strip().lower() not in _TRUTHY:
         raise RuntimeError(
-            "Refusing to run demo seed.py in production (FLASK_ENV=production). "
-            "Use `python migrate.py` + `python scripts/create_admin.py` instead."
+            f"Refusing to seed demo data into non-local database host '{host}'. Set ALLOW_SEED_HOST=1 to override."
         )
+
+
+def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_passwords: bool | None = None) -> None:
+    import time as _time
+    assert_seed_target_allowed(database_url)
+    if fixed_passwords is None:
+        fixed_passwords = allow_demo or os.environ.get("SEED_FIXED_PASSWORDS", "0").strip().lower() in _TRUTHY
+    issued_credentials: list[tuple[str, str]] = []
     if not allow_demo and os.environ.get("SEED_DEMO", "0").strip().lower() not in ("1", "true", "yes"):
         raise RuntimeError(
             "seed.py creates demo accounts and sample data. Pass SEED_DEMO=1 for local dev/demo environments, "
@@ -228,6 +251,9 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
                 if existing:
                     user_ids[email] = existing["id"]
                 else:
+                    if not fixed_passwords:
+                        raw_pw = secrets.token_urlsafe(12)
+                        issued_credentials.append((email, raw_pw))
                     cur.execute(
                         """
                         INSERT INTO users (email, password_hash, full_name, designation_id, client_id)
@@ -306,16 +332,24 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
                 )
 
             # 8. Simulated ZKTeco K40 Device
-            token_salt = os.environ.get("DEVICE_PUSH_SHARED_SALT", "dev-salt")
-            dev_token_hash = hashlib.sha256(f"{token_salt}:dev-k40-token-2026".encode()).hexdigest()
+            from app.blueprints.attendance import hash_device_token
+
+            if fixed_passwords:
+                seed_device_token = "dev-k40-token-2026"  # noqa: S105 - published demo credential
+            else:
+                seed_device_token = os.environ.get("SEED_DEVICE_TOKEN") or ("szk40_" + secrets.token_urlsafe(32))
+            dev_token_hash = hash_device_token(seed_device_token)
             cur.execute(
                 """
                 INSERT INTO devices (name, ip_address, port, comm_key, timezone, transport, api_token_hash, last_record_count, status)
                 VALUES ('K40 Office Main (Simulated)', '192.168.1.201', 4370, 0, 'Asia/Dhaka', 'tcp', %s, 0, 'online')
                 ON CONFLICT (name) DO NOTHING
+                RETURNING id
                 """,
                 (dev_token_hash,),
             )
+            if cur.fetchone() is not None and not fixed_passwords:
+                issued_credentials.append(("K40 device token", seed_device_token))
 
             # 9. Packages & Contracts & Production Deliverables
             packages_seed = [
@@ -398,10 +432,10 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
             if cur.fetchone()["c"] == 0:
                 cur.execute(
                     """
-                    INSERT INTO leads (lead_name, brand_name, contact_email, creator_channel_url, source, service_interest, estimated_budget, currency, stage, owner_id, next_action, next_action_due, notes)
+                    INSERT INTO leads (lead_name, brand_name, contact_email, creator_channel_url, source, service_interest, estimated_budget, currency, stage, owner_id, next_action, next_action_due, notes, email_unverified)
                     VALUES
-                        ('Marcus Chen', 'Quant Alpha Media', 'marcus@quantalpha.example', 'https://youtube.com/@quantalpha', 'Framer Website Form', '4x Monthly Documentary Edits', 3600.00, 'USD', 'proposal', %s, 'Follow up on proposal', CURRENT_DATE + 2, 'Wants fast 48h turnaround'),
-                        ('Elena Vance', 'Apex SaaS Studios', 'elena@apexsaas.example', 'https://youtube.com/@apexsaas', 'Referral', 'Launch Video + Shorts', 2400.00, 'USD', 'discovery', %s, 'Discovery call', CURRENT_DATE + 1, 'Referred by Financially Powerful')
+                        ('Marcus Chen', 'Quant Alpha Media', 'marcus@quantalpha.example', 'https://youtube.com/@quantalpha', 'Framer Website Form', '4x Monthly Documentary Edits', 3600.00, 'USD', 'proposal', %s, 'Follow up on proposal', CURRENT_DATE + 2, 'Wants fast 48h turnaround', TRUE),
+                        ('Elena Vance', 'Apex SaaS Studios', 'elena@apexsaas.example', 'https://youtube.com/@apexsaas', 'Referral', 'Launch Video + Shorts', 2400.00, 'USD', 'discovery', %s, 'Discovery call', CURRENT_DATE + 1, 'Referred by Financially Powerful', FALSE)
                     """,
                     (user_ids["bd@storyzenic.com"], user_ids["bd@storyzenic.com"]),
                 )
@@ -726,16 +760,24 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False) -> None:
                     )
 
             conn.commit()
-    try:
-        from app.blueprints.enterprise import sync_sops_to_wiki
-        sync_sops_to_wiki()
-    except Exception:
-        pass
-    try:
-        from app.settings_engine import seed_default_module_settings
-        seed_default_module_settings()
-    except Exception:
-        pass
+    from app import create_app
+
+    seed_app = create_app({"DATABASE_URL": dsn, "TESTING": True})
+    with seed_app.app_context():
+        try:
+            from app.blueprints.enterprise import sync_sops_to_wiki
+            sync_sops_to_wiki()
+        except Exception:
+            logger.warning("SOP wiki sync failed during seed", exc_info=True)
+        try:
+            from app.settings_engine import seed_default_module_settings
+            seed_default_module_settings()
+        except Exception:
+            logger.warning("Default module settings seed failed", exc_info=True)
+    if issued_credentials:
+        print("Demo credentials generated for this run (shown once, store them now):")
+        for label, secret in issued_credentials:
+            print(f"  {label}: {secret}")
     print("Seed completed successfully.")
 
 

@@ -3,15 +3,23 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from flask import Blueprint, g, jsonify, render_template, request
+from flask import Blueprint, g, jsonify, render_template
 
 from app.audit import log_audit, push_notification
-from app.blueprints.production import _maybe_generate_editor_pay_item
 from app.db import db_cursor, query_all, query_one
 from app.rbac import require_module
-from app.utils import d2, is_valid_external_link, utc_now
+from app.safe_input import bounded_int, clean_text, register_input_error_handlers
+from app.settings_engine import get_setting
+from app.utils import get_json_object, is_valid_external_link, utc_now
 
 portal_bp = Blueprint("portal", __name__)
+register_input_error_handlers(portal_bp)
+
+TITLE_MAX = 200
+BRIEF_NOTES_MAX = 5000
+COMMENT_MAX = 2000
+DECISION_NOTES_MAX = 2000
+BRIEFS_PER_HOUR = 20
 
 
 def _client_scope() -> dict:
@@ -61,6 +69,7 @@ def index():
         FROM asset_links al
         JOIN deliverables d ON d.id = al.deliverable_id
         WHERE d.client_id = %s AND al.link_kind <> 'working_project'
+          AND (al.link_kind <> 'final_delivery' OR d.client_approved_at IS NOT NULL)
         ORDER BY al.created_at DESC
         """,
         (cid,),
@@ -73,7 +82,7 @@ def index():
         """
         SELECT id, invoice_number, milestone_type, currency, total_amount, issue_date, due_date, status
         FROM invoices
-        WHERE client_id = %s AND status <> 'voided'
+        WHERE client_id = %s AND status IN ('sent', 'partial', 'paid')
         ORDER BY id DESC
         """,
         (cid,),
@@ -136,17 +145,37 @@ def api_submit_brief():
     cl = _client_scope()
     if not cl:
         return jsonify({"error": "No client scope"}), 403
-    data = request.get_json(silent=True) or {}
-    proj = query_one("SELECT * FROM projects WHERE id = %s AND client_id = %s", (data.get("project_id"), cl["id"]))
+    if not get_setting("portal", "allow_brief_submissions", True):
+        return jsonify({"error": "Brief submissions are currently disabled. Please contact your producer."}), 403
+    data = get_json_object()
+    try:
+        project_id = bounded_int(data.get("project_id"), 1, 2_147_483_647)
+    except ValueError:
+        return jsonify({"error": "Project not found for your account"}), 404
+    proj = query_one("SELECT * FROM projects WHERE id = %s AND client_id = %s", (project_id, cl["id"]))
     if not proj:
         return jsonify({"error": "Project not found for your account"}), 404
-    title = (data.get("title") or "").strip()
-    footage_url = (data.get("raw_footage_url") or "").strip()
-    if not title or not is_valid_external_link(footage_url):
-        return jsonify({"error": "Title and valid http/https raw_footage_url required"}), 400
+    title = clean_text(data.get("title"), TITLE_MAX + 1, keep_newlines=False)
+    footage_url = clean_text(data.get("raw_footage_url"), 2049, keep_newlines=False)
+    brief_notes = clean_text(data.get("brief_notes"), BRIEF_NOTES_MAX + 1)
+    allowed_domains = get_setting("production", "allowed_link_domains", None)
+    if not isinstance(allowed_domains, list):
+        allowed_domains = []
+    if not title or not is_valid_external_link(footage_url, allowed_domains):
+        return jsonify({"error": "Title and a valid https raw_footage_url on an allowed domain are required"}), 400
+    if len(title) > TITLE_MAX or len(brief_notes) > BRIEF_NOTES_MAX:
+        return jsonify({"error": f"title is limited to {TITLE_MAX} characters and brief_notes to {BRIEF_NOTES_MAX}"}), 400
 
     now = utc_now()
+    brief_key = f"brief|{g.current_user['id']}"
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (brief_key,))
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > NOW() - INTERVAL '1 hour'",
+            (brief_key,),
+        )
+        if int(cur.fetchone()["c"]) >= BRIEFS_PER_HOUR:
+            return jsonify({"error": "Too many briefs submitted recently. Please try again later."}), 429
         if proj["contract_id"]:
             cur.execute(
                 """
@@ -169,9 +198,10 @@ def api_submit_brief():
             VALUES (%s, %s, %s, 'footage_received', 48, %s, %s, 'on_track', %s)
             RETURNING id
             """,
-            (proj["id"], cl["id"], title, now, now + timedelta(hours=48), (data.get("brief_notes") or "").strip()),
+            (proj["id"], cl["id"], title, now, now + timedelta(hours=48), brief_notes),
         )
         did = cur.fetchone()["id"]
+        cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (brief_key,))
         cur.execute(
             "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, 'raw_footage', 'raw', %s, 'Submitted via Client Portal', %s)",
             (did, footage_url, g.current_user["id"]),
@@ -205,11 +235,13 @@ def api_client_decision(deliv_id: int):
     if deliv["stage"] != "client_review":
         return jsonify({"error": f"Deliverable is in '{deliv['stage']}' stage; client decision is only allowed during 'client_review'."}), 409
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_object()
     decision = data.get("decision")
-    notes = (data.get("notes") or "").strip()
+    notes = clean_text(data.get("notes"), DECISION_NOTES_MAX + 1)
     if decision not in ("approve", "revision"):
         return jsonify({"error": "decision must be 'approve' or 'revision'"}), 400
+    if len(notes) > DECISION_NOTES_MAX:
+        return jsonify({"error": f"notes are limited to {DECISION_NOTES_MAX} characters"}), 400
 
     target_stage = "final_delivery" if decision == "approve" else "revisions"
     payload, code = execute_stage_transition(
@@ -250,12 +282,14 @@ def api_portal_add_review_comment(deliv_id: int):
     deliv = query_one("SELECT id, title FROM deliverables WHERE id = %s AND client_id = %s", (deliv_id, cl["id"]))
     if not deliv:
         return jsonify({"error": "Deliverable not found"}), 404
-    data = request.get_json(silent=True) or {}
-    body = (data.get("body") or "").strip()
+    data = get_json_object()
+    body = clean_text(data.get("body"), COMMENT_MAX + 1)
     if not body:
         return jsonify({"error": "Comment body required"}), 400
-    tc_sec, tc_lbl = parse_timecode_sec(data.get("timecode") or "00:00")
-    cat = data.get("category", "cut")
+    if len(body) > COMMENT_MAX:
+        return jsonify({"error": f"Comment is limited to {COMMENT_MAX} characters"}), 400
+    tc_sec, tc_lbl = parse_timecode_sec(clean_text(data.get("timecode") or "00:00", 20, keep_newlines=False))
+    cat = clean_text(data.get("category") or "cut", 20, keep_newlines=False)
     if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
         cat = "general"
     with db_cursor(commit=True) as cur:

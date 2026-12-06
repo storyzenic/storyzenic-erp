@@ -5,6 +5,16 @@
 {% block back_url %}/{% endblock %}
 
 {% block content %}
+{% macro pager(key, cur, tot) %}
+{% if tot > 1 %}
+{% set q = {'page': page, 'pay_page': pay_page, 'exp_page': exp_page, 'proj_page': proj_page, 'je_page': je_page, 'per_page': per_page} %}
+<div style="display:flex;gap:6px;align-items:center;font-size:12px;margin:8px 0;">
+  {% if cur > 1 %}{% set _ = q.update({key: cur - 1}) %}<a class="br-btn" href="/accounting?{{ q | urlencode }}">Prev</a>{% endif %}
+  <span>Page {{ cur }} / {{ tot }}</span>
+  {% if cur < tot %}{% set _ = q.update({key: cur + 1}) %}<a class="br-btn" href="/accounting?{{ q | urlencode }}">Next</a>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}
 <div class="sz-tabs">
   <button class="sz-tab active" data-tab="overview">Overview &amp; Cashflow</button>
   <button class="sz-tab" data-tab="invoices">Invoices ({{ total_invoices | default(invoices | length) }})</button>
@@ -21,9 +31,9 @@
     {% if page < total_pages %}<a class="br-btn" href="/accounting?page={{ page + 1 }}&amp;per_page={{ per_page }}">Next</a>{% endif %}
   </div>
   {% endif %}
-  <button class="br-btn" style="margin-left:auto;" type="button" onclick="window.szOpenModuleSettings('accounting')">Settings</button>
+  <button class="br-btn" style="margin-left:auto;" type="button" data-click="window.szOpenModuleSettings('accounting')">Settings</button>
   <a class="br-btn" href="/accounting/subscriptions">Subscriptions →</a>
-  <button class="br-btn br-btn-primary" onclick="document.getElementById('inv-modal').classList.add('open')">+ New Invoice</button>
+  <button class="br-btn br-btn-primary" data-modal-open="inv-modal">+ New Invoice</button>
 </div>
 
 <div class="sz-panel active" id="tab-overview">
@@ -38,7 +48,7 @@
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <a class="br-btn" href="/bi">Open Deep Financial BI</a>
       <a class="br-btn" href="/vendors">Vendors &amp; Accounts Payable →</a>
-      <button class="br-btn" type="button" onclick="closeFiscalPeriod()">Lock Fiscal Period</button>
+      <button class="br-btn" type="button" data-click="closeFiscalPeriod()">Lock Fiscal Period</button>
     </div>
   </div>
 </div>
@@ -62,10 +72,13 @@
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/print/invoice/{{ inv.id }}" target="_blank">Print</a>
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/pdf/invoice/{{ inv.id }}.pdf" target="_blank">PDF</a>
               <button class="br-btn" style="padding:4px 8px;font-size:11px;" data-sz-chatter="1" data-entity="invoice" data-id="{{ inv.id }}" data-label="{{ inv.invoice_number }}">Chatter</button>
-              {% if inv.status in ['draft', 'sent', 'partial'] %}
+              {% if inv.status == 'draft' %}
+              <button class="br-btn br-btn-primary" type="button" style="padding:4px 8px;font-size:11px;" data-click="issueDraft({{ inv.id }})">Issue</button>
+              <button class="br-btn br-btn-danger" type="button" data-click="requestVoid({{ inv.id }})">Void</button>
+              {% elif inv.status in ['sent', 'partial'] %}
               <button class="br-btn br-btn-primary" data-action="open-settle" data-id="{{ inv.id }}" data-inv-number="{{ inv.invoice_number }}" data-currency="{{ inv.currency }}" data-remaining="{{ inv.total_amount - inv.paid_fx - (inv.credited_fx or 0) }}" data-fx="{{ inv.fx_rate_to_bdt }}">Settle</button>
-              <button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" onclick="issueCreditNote({{ inv.id }}, '{{ inv.currency }}')">Credit Note</button>
-              <button class="br-btn br-btn-danger" onclick="requestVoid({{ inv.id }})">Void</button>
+              <button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" data-click='issueCreditNote({{ inv.id }}, {{ inv.currency|tojson }})'>Credit Note</button>
+              <button class="br-btn br-btn-danger" data-click="requestVoid({{ inv.id }})">Void</button>
               {% elif inv.status == 'voided' %}
               <span style="font-size:11px;color:var(--br-out);">{{ inv.void_reason }}</span>
               {% else %}
@@ -103,7 +116,7 @@
             {% if p.reconciled_at %}
             <span class="br-badge ok">{{ p.statement_ref or 'Reconciled' }}</span>
             {% else %}
-            <button class="br-btn" type="button" style="padding:3px 8px;font-size:11px;" onclick="reconcilePayment({{ p.id }})">Reconcile</button>
+            <button class="br-btn" type="button" style="padding:3px 8px;font-size:11px;" data-click="reconcilePayment({{ p.id }})">Reconcile</button>
             {% endif %}
           </td>
         </tr>
@@ -113,6 +126,7 @@
       </tbody>
     </table>
   </div>
+  {{ pager("pay_page", pay_page, pay_pages) }}
 </div>
 
 <div class="sz-panel" id="tab-trial">
@@ -161,13 +175,14 @@
       </tbody>
     </table>
   </div>
+  {{ pager("je_page", je_page, je_pages) }}
 </div>
 
 <div class="sz-panel" id="tab-expenses">
-  <div style="margin-bottom:12px;"><button class="br-btn br-btn-primary" onclick="document.getElementById('exp-modal').classList.add('open')">+ Record Expense</button></div>
+  <div style="margin-bottom:12px;"><button class="br-btn br-btn-primary" data-modal-open="exp-modal">+ Record Expense</button></div>
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Project</th><th class="sz-num">FX</th><th class="sz-num">BDT</th><th>Receipt</th></tr></thead>
+      <thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Project</th><th class="sz-num">FX</th><th class="sz-num">BDT</th><th>Status</th><th>Receipt</th></tr></thead>
       <tbody>
         {% for e in expenses %}
         <tr>
@@ -177,14 +192,16 @@
           <td>{{ e.project_title or 'Overhead' }}</td>
           <td class="sz-num">{{ e.currency }} {{ e.amount }}</td>
           <td class="sz-num"><strong>{{ e.amount_bdt }}</strong></td>
+          <td><span class="br-badge">{{ e.status }}</span>{% if e.status == 'pending' %} <button class="br-btn" type="button" style="padding:2px 8px;font-size:11px;" data-click="approveExpense({{ e.id }})">Approve &amp; Pay</button>{% endif %}</td>
           <td>{% if e.receipt_url %}<a href="{{ e.receipt_url }}" target="_blank" rel="noopener" class="br-badge accent" style="text-decoration:none;">Receipt</a>{% else %}—{% endif %}</td>
         </tr>
         {% else %}
-        <tr><td colspan="7" class="sz-empty">No expenses recorded yet.</td></tr>
+        <tr><td colspan="8" class="sz-empty">No expenses recorded yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  {{ pager("exp_page", exp_page, exp_pages) }}
 </div>
 
 <div class="sz-panel" id="tab-profit">
@@ -208,6 +225,7 @@
       </tbody>
     </table>
   </div>
+  {{ pager("proj_page", proj_page, proj_pages) }}
 </div>
 
 <div class="sz-panel" id="tab-fx">
@@ -216,8 +234,13 @@
     <form id="fx-form" class="sz-form-grid" style="margin-top:8px;">
       <div class="sz-field"><label>Currency</label><select class="br-select" name="currency"><option>USD</option><option>EUR</option><option>GBP</option></select></div>
       <div class="sz-field"><label>Rate to BDT</label><input class="br-input" name="rate_to_bdt" type="number" step="0.0001" value="120.5000" required></div>
-      <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Update Today's FX Rate</button></div>
+      <div class="sz-field"><label>Effective date (optional)</label><input class="br-input" name="effective_date" type="date"></div>
+      <div class="sz-field"><label>Reason (required for corrections, first rates and large moves)</label><input class="br-input" name="reason" maxlength="500"></div>
+      <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Update FX Rate</button></div>
     </form>
+    {% if fx_stale %}
+    <div class="br-badge warn" style="margin-top:10px;white-space:normal;">Stale FX rate (older than {{ fx_max_age_days }} days): {% for r in fx_stale %}{{ r.currency }} ({{ r.effective_date }}){% if not loop.last %}, {% endif %}{% endfor %}. New invoices in these currencies are blocked until a current rate is recorded.</div>
+    {% endif %}
     <div style="margin-top:14px;">
       {% for r in fx_rates %}<div style="padding:8px 0;border-bottom:1px solid var(--border-subtle);font-variant-numeric:tabular-nums;">1 {{ r.currency }} = <strong>{{ r.rate_to_bdt }} BDT</strong> <span style="color:var(--text-muted);font-size:12px;">({{ r.effective_date }})</span></div>{% endfor %}
     </div>
@@ -237,7 +260,7 @@
       <div class="sz-field"><label>Amount (FX)</label><input class="br-input" name="total_amount" type="number" step="0.01" required value="1500"></div>
       <div class="sz-field"><label>FX Rate to BDT (optional)</label><input class="br-input" name="fx_rate_to_bdt" type="number" step="0.0001" placeholder="Auto from latest rate" aria-label="Auto from latest rate"></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('inv-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="inv-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Issue Invoice</button>
       </div>
     </form>
@@ -255,7 +278,7 @@
       <div class="sz-field"><label>Gateway Fee (BDT)</label><input class="br-input" name="gateway_fee_bdt" type="number" step="0.01" value="0"></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Reference</label><input class="br-input" name="reference_code" placeholder="WISE-TXN-..." aria-label="WISE-TXN-..."></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('settle-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="settle-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Post Settlement &amp; FX</button>
       </div>
     </form>
@@ -273,7 +296,7 @@
       <div class="sz-field" style="grid-column:1/-1;"><label>Description</label><input class="br-input" name="description" required></div>
       <div class="sz-field" style="grid-column:1/-1;"><label>Receipt Link</label><input class="br-input" name="receipt_url" type="url" placeholder="https://drive.google.com/..." aria-label="https://drive.google.com/..."></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="document.getElementById('exp-modal').classList.remove('open')">Cancel</button>
+        <button type="button" class="br-btn" data-modal-close="exp-modal">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Post Expense</button>
       </div>
     </form>
@@ -282,7 +305,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-tab').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-tab').forEach(function (b) { b.classList.remove('active'); });
@@ -343,11 +366,41 @@ document.getElementById('exp-form').addEventListener('submit', function (e) {
 document.getElementById('fx-form').addEventListener('submit', function (e) {
   e.preventDefault();
   var body = {};
-  new FormData(e.target).forEach(function (v, k) { body[k] = v; });
+  new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
   window.szFetch('/accounting/api/fx-rates', { method: 'POST', body: JSON.stringify(body) })
-    .then(function (r) { return r.json(); })
-    .then(function (res) { if (res.ok) { window.szToast('FX rate updated'); location.reload(); } });
+    .then(function (r) { return r.json().then(function (j) { return { status: r.status, j: j }; }); })
+    .then(function (res) {
+      if (res.status === 202 && res.j.approval_required) {
+        return window.szToast('FX change submitted - pending Owner approval (not applied yet)', 'warn');
+      }
+      if (res.status >= 400 || !res.j.ok) return window.szToast(res.j.error || 'FX rate update failed', 'error');
+      window.szToast('FX rate updated');
+      location.reload();
+    });
 });
+
+function issueDraft(id) {
+  var d = prompt('Issue date (YYYY-MM-DD, leave empty for today). The invoice is re-valued at that date\'s FX rate:', '');
+  if (d === null) return;
+  var body = d ? { issue_date: d } : {};
+  window.szFetch('/accounting/api/invoices/' + id + '/issue', { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Issue failed', 'error');
+      window.szToast('Invoice issued');
+      location.reload();
+    });
+}
+
+function approveExpense(id) {
+  window.szFetch('/accounting/api/expenses/' + id + '/approve-pay', { method: 'POST', body: JSON.stringify({}) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Approval failed', 'error');
+      window.szToast('Expense approved and paid');
+      location.reload();
+    });
+}
 
 function requestVoid(id) {
   var reason = prompt('Mandatory reason to void invoice (requires Dual-Control approval):');

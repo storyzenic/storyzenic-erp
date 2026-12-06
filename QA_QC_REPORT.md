@@ -1,5 +1,11 @@
 # StoryZenic Digital ERP — Full QA / QC Report (Phases 1–6)
 
+> **Historical document:** this report describes the 2026-12-04/05 state (readiness figures such as 94/100, "118 passed, 0 skipped" and the package pins below are historical snapshots, not current facts). Current pins are in `requirements.txt`/the locks, the current suite is whatever `pytest -q` reports, and migrations `024`-`034` plus two remediation rounds are summarised in `docs/CHANGELOG.md`.
+
+> **Superseded counts:** the test totals in this report (48 / 68 / 118) are historical snapshots. The suite is now larger and CI (`.github/workflows/ci.yml`) prints the
+> authoritative pytest summary and coverage on every run; migrations `016`-`023`, `028` and `029` exist. Per-suite tables below omit several test files.
+> Remediation (2026-12-05, migrations `024`-`029`) is summarised in `docs/CHANGELOG.md`; run `pytest -q` for the current suite size instead of relying on any figure below.
+
 > **Post-Audit Hardening Update (2026-12-05, Migrations `016`–`022`):** Remediated all Critical, High, and PoC findings verified against PostgreSQL 16 (`118 passed, 0 failed, 0 skipped`, `pip-audit` 0 CVEs). Highlights: fail-closed `SECRET_KEY` regardless of `FLASK_ENV`, production core schema bootstrap in migration `022` + `scripts/create_admin.py` (`seed.py` now dev-only via `SEED_DEMO=1`), MFA setup session-hijack guard + step replay protection + verify rate-limiting, K40 UTC watermark conversion fix, DB-enforced issued-invoice JE & closed-period triggers, `TRUNCATE audit_log` prohibition trigger, draft invoice issue flow, cash-refund credit-note cap, payroll rejection propagation & deduction payout block, `Idempotency-Key` deduplication on money endpoints, PO & fiscal-period reopen dual-control, dashboard chatter RBAC filtering, and strict settings write permissions. Known lower-priority architectural backlog (e.g., splitting `enterprise.py`, adding OpenAPI docs, `SKIP LOCKED` worker scaling, and full BD AIT/TDS calculations) remains documented in the audit tracker.
 
 **Date:** 2026-12-04  

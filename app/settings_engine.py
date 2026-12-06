@@ -1,8 +1,14 @@
 """Zero-Hardcode Dynamic Module Settings & Custom Fields Engine."""
 from __future__ import annotations
 
+import logging
 import copy
+import json
+import math
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg.types.json import Jsonb
 
@@ -40,7 +46,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_turnaround_hours": {"YouTube Video": 48, "Shorts Pack": 24, "VSL": 72, "Thumbnail": 12},
         "revision_overage_lock": True,
         "sla_pause_on_client_review": True,
-        "allowed_link_domains": ["drive.google.com", "dropbox.com", "frame.io", "youtube.com", "vimeo.com"],
+        "allowed_link_domains": ["drive.google.com", "docs.google.com", "dropbox.com", "frame.io", "youtube.com", "youtu.be", "vimeo.com"],
     },
     "clients": {
         "default_payment_terms_days": 7,
@@ -53,7 +59,14 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "quote_prefix": "PROP",
         "default_currency": "USD",
         "fx_rate_source": "manual",
-        "tax_vat_percent": 0,
+        "tax_vat_percent": 0.0,
+        "max_fx_variance_percent": 10.0,
+        "fx_override_tolerance_percent": 5.0,
+        "fx_rate_max_change_percent": 10.0,
+        "fx_rate_max_age_days": 14,
+        "gateway_fee_tolerance_percent": 1.0,
+        "credit_note_approval_threshold_bdt": 50000,
+        "expense_approval_threshold_bdt": 50000,
         "payment_channels": [
             {"name": "Wise", "fee_percent": 1.2},
             {"name": "Payoneer", "fee_percent": 2.0},
@@ -72,6 +85,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         ],
         "festival_bonus_percent": 50,
         "payout_budget_ceiling_percent": 35.0,
+        "payout_ceiling_blocks": False,
         "pay_cycle_cutoff_day": 25,
     },
     "attendance": {
@@ -100,6 +114,22 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+_ADMIN_SCOPED_SETTING_MODULES = ("automations", "portal")
+
+
+def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bool:
+    """Owner, or a holder of the module's own view right (admin.view for modules without an access-matrix row)."""
+    from app.rbac import ROLE_OWNER, has_permission
+
+    if not user:
+        return False
+    if user.get("designation_code") == ROLE_OWNER:
+        return True
+    if module_key in _ADMIN_SCOPED_SETTING_MODULES:
+        return has_permission(user, "admin", "view")
+    return has_permission(user, module_key, "view")
+
+
 def seed_default_module_settings() -> None:
     with db_cursor(commit=True) as cur:
         for mod, kv in MODULE_DEFAULTS.items():
@@ -125,7 +155,7 @@ def get_module_settings(module_key: str) -> dict[str, Any]:
             else:
                 merged[r["setting_key"]] = raw
     except Exception:
-        pass
+        logging.getLogger("storyzenic.settings").warning("module settings lookup failed; using fallbacks", exc_info=True)
     return merged
 
 
@@ -136,106 +166,541 @@ def get_setting(module_key: str, setting_key: str, fallback: Any = None) -> Any:
     return fallback
 
 
+MAX_SETTING_JSON_BYTES = 20000
+_SLUG_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,11}$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+# (module, key) pairs that move money or tax: changes go through dual-control approvals.
+FINANCIAL_MODULE_SETTINGS = {
+    ("payroll", "tax_slabs_bdt"),
+    ("payroll", "payout_budget_ceiling_percent"),
+    ("payroll", "festival_bonus_percent"),
+    ("accounting", "tax_vat_percent"),
+    ("accounting", "default_currency"),
+    ("accounting", "invoice_prefix"),
+    ("accounting", "credit_note_approval_threshold_bdt"),
+    ("accounting", "expense_approval_threshold_bdt"),
+    ("accounting", "fx_override_tolerance_percent"),
+    ("accounting", "max_fx_variance_percent"),
+    ("accounting", "fx_rate_max_change_percent"),
+    ("accounting", "fx_rate_max_age_days"),
+    ("accounting", "gateway_fee_tolerance_percent"),
+    ("accounting", "payment_channels"),
+    ("payroll", "payout_ceiling_blocks"),
+    ("production", "revision_overage_lock"),
+    ("production", "allowed_link_domains"),
+}
+
+# Settings that may change immediately. Every MODULE_DEFAULTS key must be in exactly one of the two sets
+# (enforced by tests): anything that gates an approval, tolerance or ceiling belongs in FINANCIAL_MODULE_SETTINGS.
+IMMEDIATE_MODULE_SETTINGS = {
+    ("crm", "pipeline_stages"),
+    ("crm", "lead_sources"),
+    ("crm", "followup_sla_days"),
+    ("crm", "auto_assign_mode"),
+    ("production", "deliverable_stages"),
+    ("production", "sla_warning_percent"),
+    ("production", "sla_overdue_percent"),
+    ("production", "default_turnaround_hours"),
+    ("production", "sla_pause_on_client_review"),
+    ("clients", "default_payment_terms_days"),
+    ("clients", "default_rollover_rule"),
+    ("clients", "default_extra_revision_fee"),
+    ("clients", "burn_over_servicing_percent"),
+    ("accounting", "quote_prefix"),
+    ("accounting", "fx_rate_source"),
+    ("accounting", "dunning_reminder_days"),
+    ("payroll", "pay_cycle_cutoff_day"),
+    ("attendance", "weekly_holiday"),
+    ("attendance", "grace_minutes"),
+    ("attendance", "half_day_hours"),
+    ("attendance", "ot_threshold_hours"),
+    ("attendance", "ot_rounding_minutes"),
+    ("attendance", "duplicate_punch_merge_minutes"),
+    ("helpdesk", "priority_slas_hours"),
+    ("assets", "categories"),
+    ("portal", "welcome_message"),
+    ("portal", "hide_editor_names_default"),
+    ("portal", "allow_brief_submissions"),
+    ("automations", "max_retries"),
+    ("automations", "retry_backoff_minutes"),
+}
+
+
+def unclassified_module_settings() -> set[tuple[str, str]]:
+    """Registered module settings that are in neither the approval-gated nor the immediate allow-list."""
+    known = {(m, k) for m, kv in MODULE_DEFAULTS.items() for k in kv}
+    return known - FINANCIAL_MODULE_SETTINGS - IMMEDIATE_MODULE_SETTINGS
+
+# Dual-control parameters themselves: only an Owner may approve a change to them (a second `*.approve` user is not enough).
+OWNER_ONLY_MODULE_SETTINGS = frozenset({
+    ("accounting", "max_fx_variance_percent"),
+    ("accounting", "fx_override_tolerance_percent"),
+    ("accounting", "fx_rate_max_change_percent"),
+    ("accounting", "fx_rate_max_age_days"),
+    ("accounting", "gateway_fee_tolerance_percent"),
+    ("accounting", "credit_note_approval_threshold_bdt"),
+    ("accounting", "expense_approval_threshold_bdt"),
+    ("accounting", "payment_channels"),
+    ("payroll", "payout_ceiling_blocks"),
+})
+
+# Hard cap for approval thresholds: whatever is stored, code never treats a single-document threshold above this as valid.
+APPROVAL_THRESHOLD_HARD_CAP_BDT = 500_000
+
+
+def _fail(label: str, msg: str) -> None:
+    raise ValueError(f"Setting '{label}' {msg}")
+
+
+def _check_size(label: str, val: Any) -> None:
+    try:
+        size = len(json.dumps(val, default=str))
+    except (TypeError, ValueError):
+        _fail(label, "must be valid JSON.")
+    if size > MAX_SETTING_JSON_BYTES:
+        _fail(label, "is too large.")
+
+
+def _to_decimal(label: str, val: Any) -> Decimal:
+    if isinstance(val, bool):
+        _fail(label, "must be numeric.")
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        _fail(label, "must be numeric.")
+    if not d.is_finite():
+        _fail(label, "must be a finite number.")
+    return d
+
+
+def _v_num(lo: float, hi: float, integer: bool = False):
+    def check(label: str, val: Any) -> Any:
+        d = _to_decimal(label, val)
+        if integer and d != d.to_integral_value():
+            _fail(label, "must be an integer.")
+        if d < Decimal(str(lo)) or d > Decimal(str(hi)):
+            _fail(label, f"out of bounds ({lo}..{hi}).")
+        return int(d) if (integer or d == d.to_integral_value()) else float(d)
+
+    return check
+
+
+def _v_bool(label: str, val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
+        return val.strip().lower() in ("true", "1")
+    _fail(label, "must be a boolean.")
+    return False
+
+
+def _v_str(max_len: int, regex: re.Pattern | None = None, choices: tuple[str, ...] | None = None, allow_empty: bool = False):
+    def check(label: str, val: Any) -> str:
+        if not isinstance(val, str):
+            _fail(label, "must be a string.")
+        out = val.strip()
+        if not out and not allow_empty:
+            _fail(label, "must not be empty.")
+        if len(out) > max_len:
+            _fail(label, f"must be at most {max_len} characters.")
+        if any(ord(c) < 32 for c in out):
+            _fail(label, "contains control characters.")
+        if choices is not None and out not in choices:
+            _fail(label, f"must be one of: {', '.join(choices)}.")
+        if regex is not None and not regex.fullmatch(out):
+            _fail(label, "has an invalid format.")
+        return out
+
+    return check
+
+
+def _v_list(max_items: int, item_check):
+    def check(label: str, val: Any) -> list:
+        if not isinstance(val, list):
+            _fail(label, "must be a JSON array.")
+        if len(val) > max_items:
+            _fail(label, f"may contain at most {max_items} entries.")
+        return [item_check(f"{label}[{i}]", v) for i, v in enumerate(val)]
+
+    return check
+
+
+def _v_stage(with_color: bool):
+    def check(label: str, val: Any) -> dict:
+        if not isinstance(val, dict):
+            _fail(label, "must be an object.")
+        allowed = {"key", "label"} | ({"color"} if with_color else set())
+        if set(val) - allowed:
+            _fail(label, f"has unknown fields: {', '.join(sorted(set(val) - allowed))}.")
+        out = {
+            "key": _v_str(40, _SLUG_RE)(f"{label}.key", val.get("key")),
+            "label": _v_str(60)(f"{label}.label", val.get("label")),
+        }
+        if with_color and "color" in val:
+            out["color"] = _v_str(7, _HEX_COLOR_RE)(f"{label}.color", val.get("color"))
+        return out
+
+    return check
+
+
+def _unique_keys(label: str, items: list[dict]) -> list[dict]:
+    keys = [i["key"] for i in items]
+    if len(set(keys)) != len(keys):
+        _fail(label, "stage keys must be unique.")
+    return items
+
+
+def _v_stage_list(with_color: bool):
+    inner = _v_list(30, _v_stage(with_color))
+
+    def check(label: str, val: Any) -> list:
+        items = inner(label, val)
+        if not items:
+            _fail(label, "must contain at least one stage.")
+        return _unique_keys(label, items)
+
+    return check
+
+
+def _v_str_num_map(max_items: int, lo: float, hi: float, allowed_keys: tuple[str, ...] | None = None):
+    num = _v_num(lo, hi, integer=True)
+
+    def check(label: str, val: Any) -> dict:
+        if not isinstance(val, dict):
+            _fail(label, "must be a JSON object.")
+        if len(val) > max_items:
+            _fail(label, f"may contain at most {max_items} entries.")
+        out = {}
+        for k, v in val.items():
+            if allowed_keys is not None and k not in allowed_keys:
+                _fail(label, f"has unknown key '{k}'.")
+            out[_v_str(60)(f"{label} key", k)] = num(f"{label}.{k}", v)
+        return out
+
+    return check
+
+
+def _v_payment_channels(label: str, val: Any) -> list:
+    def one(lbl: str, item: Any) -> dict:
+        if not isinstance(item, dict) or set(item) - {"name", "fee_percent"}:
+            _fail(lbl, "must be an object with 'name' and 'fee_percent'.")
+        return {
+            "name": _v_str(40)(f"{lbl}.name", item.get("name")),
+            "fee_percent": _v_num(0, 10)(f"{lbl}.fee_percent", item.get("fee_percent", 0)),
+        }
+
+    return _v_list(20, one)(label, val)
+
+
+def _v_tax_slabs(label: str, val: Any) -> list:
+    if not isinstance(val, list):
+        _fail(label, "must be a JSON array.")
+    if len(val) > 20:
+        _fail(label, "may contain at most 20 slabs.")
+    cleaned = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, dict) or "percent" not in item:
+            raise ValueError(f"tax_slabs_bdt[{idx}] must be an object with 'up_to' and 'percent'.")
+        up_to = item.get("up_to")
+        if up_to is not None:
+            try:
+                up_to_num = float(up_to)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be numeric or null.") from exc
+            if not math.isfinite(up_to_num) or up_to_num < 0 or up_to_num > 1e12:
+                raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be a finite non-negative number.")
+        else:
+            up_to_num = None
+        try:
+            pct = float(item["percent"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"tax_slabs_bdt[{idx}].percent must be numeric.") from exc
+        if not math.isfinite(pct) or pct < 0 or pct > 100:
+            raise ValueError(f"tax_slabs_bdt[{idx}].percent must be between 0 and 100.")
+        cleaned.append({"up_to": up_to_num, "percent": pct})
+    return cleaned
+
+
+def _v_currency(label: str, val: Any) -> str:
+    code = _v_str(3, re.compile(r"^[A-Z]{3}$"))(label, str(val).strip().upper() if isinstance(val, str) else val)
+    if code != "BDT" and not query_one("SELECT 1 AS ok FROM fx_rates WHERE currency = %s LIMIT 1", (code,)):
+        _fail(label, f"currency '{code}' has no FX rate configured.")
+    return code
+
+
+_DOMAIN_LIST = _v_list(100, lambda lbl, v: _v_str(253, _HOST_RE)(lbl, v.strip().lower() if isinstance(v, str) else v))
+_PRIORITY_KEYS = ("urgent", "high", "normal", "low")
+
+MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
+    ("crm", "pipeline_stages"): _v_stage_list(True),
+    ("crm", "lead_sources"): _v_list(50, lambda lbl, v: _v_str(80)(lbl, v)),
+    ("crm", "followup_sla_days"): _v_num(0, 365, True),
+    ("crm", "auto_assign_mode"): _v_str(20, choices=("round_robin", "manual", "least_loaded")),
+    ("production", "deliverable_stages"): _v_stage_list(False),
+    ("production", "sla_warning_percent"): _v_num(1, 100, True),
+    ("production", "sla_overdue_percent"): _v_num(1, 500, True),
+    ("production", "default_turnaround_hours"): _v_str_num_map(50, 1, 2160),
+    ("production", "revision_overage_lock"): _v_bool,
+    ("production", "sla_pause_on_client_review"): _v_bool,
+    ("production", "allowed_link_domains"): _DOMAIN_LIST,
+    ("clients", "default_payment_terms_days"): _v_num(0, 365, True),
+    ("clients", "default_rollover_rule"): _v_str(40, _SLUG_RE),
+    ("clients", "default_extra_revision_fee"): _v_num(0, 10_000_000),
+    ("clients", "burn_over_servicing_percent"): _v_num(0, 100, True),
+    ("accounting", "invoice_prefix"): _v_str(12, _PREFIX_RE),
+    ("accounting", "quote_prefix"): _v_str(12, _PREFIX_RE),
+    ("accounting", "default_currency"): _v_currency,
+    ("accounting", "fx_rate_source"): _v_str(40, _SLUG_RE),
+    ("accounting", "tax_vat_percent"): _v_num(0, 100),
+    ("accounting", "payment_channels"): _v_payment_channels,
+    ("accounting", "max_fx_variance_percent"): _v_num(0, 20),
+    ("accounting", "fx_override_tolerance_percent"): _v_num(0, 20),
+    ("accounting", "fx_rate_max_change_percent"): _v_num(0, 20),
+    ("accounting", "fx_rate_max_age_days"): _v_num(0, 365, True),
+    ("accounting", "gateway_fee_tolerance_percent"): _v_num(0, 5),
+    ("accounting", "credit_note_approval_threshold_bdt"): _v_num(0, APPROVAL_THRESHOLD_HARD_CAP_BDT),
+    ("accounting", "expense_approval_threshold_bdt"): _v_num(0, APPROVAL_THRESHOLD_HARD_CAP_BDT),
+    ("accounting", "dunning_reminder_days"): _v_list(10, lambda lbl, v: _v_num(0, 365, True)(lbl, v)),
+    ("payroll", "tax_slabs_bdt"): _v_tax_slabs,
+    ("payroll", "festival_bonus_percent"): _v_num(0, 500),
+    ("payroll", "payout_budget_ceiling_percent"): _v_num(0, 100),
+    ("payroll", "pay_cycle_cutoff_day"): _v_num(1, 31, True),
+    ("attendance", "weekly_holiday"): _v_str(10, choices=_WEEKDAYS),
+    ("attendance", "grace_minutes"): _v_num(0, 240, True),
+    ("attendance", "half_day_hours"): _v_num(0.5, 24),
+    ("attendance", "ot_threshold_hours"): _v_num(0.5, 24),
+    ("attendance", "ot_rounding_minutes"): _v_num(0, 60, True),
+    ("attendance", "duplicate_punch_merge_minutes"): _v_num(0, 60, True),
+    ("helpdesk", "priority_slas_hours"): _v_str_num_map(4, 1, 2160, _PRIORITY_KEYS),
+    ("assets", "categories"): _v_list(50, lambda lbl, v: _v_str(60)(lbl, v)),
+    ("portal", "hide_editor_names_default"): _v_bool,
+    ("portal", "allow_brief_submissions"): _v_bool,
+    ("portal", "welcome_message"): _v_str(500, allow_empty=True),
+    ("automations", "max_retries"): _v_num(0, 10, True),
+    ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
+}
+
+
+def _generic_validator(expected: Any):
+    if isinstance(expected, bool):
+        return _v_bool
+    if isinstance(expected, int):
+        return _v_num(0, 1_000_000_000, True)
+    if isinstance(expected, float):
+        return _v_num(0, 1_000_000_000)
+    if isinstance(expected, list):
+        return lambda label, val: _generic_container(label, val, list)
+    if isinstance(expected, dict):
+        return lambda label, val: _generic_container(label, val, dict)
+    return _v_str(500, allow_empty=True)
+
+
+def _generic_container(label: str, val: Any, kind: type) -> Any:
+    if not isinstance(val, kind):
+        _fail(label, "must be a JSON array." if kind is list else "must be a JSON object.")
+    if len(val) > 100:
+        _fail(label, "has too many entries.")
+    _check_size(label, val)
+    return val
+
+
 def _validate_module_setting(module_key: str, setting_key: str, val: Any) -> Any:
-    """Validate setting key existence and schema type against MODULE_DEFAULTS."""
+    """Validate setting key existence and value against the explicit per-key spec (type, bounds, formats)."""
     defaults = MODULE_DEFAULTS.get(module_key) or {}
     if setting_key not in defaults:
         raise ValueError(f"Unknown setting '{setting_key}' for module '{module_key}'.")
-    expected = defaults[setting_key]
-    if isinstance(expected, bool):
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
-            return val.strip().lower() in ("true", "1")
-        raise ValueError(f"Setting '{module_key}.{setting_key}' must be a boolean.")
-    if isinstance(expected, int):
-        if isinstance(val, bool):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be an integer, not boolean.")
-        try:
-            iv = int(val)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be an integer.") from exc
-        if "percent" in setting_key and (iv < 0 or iv > 1000):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' percentage out of bounds (0..1000).")
-        if "days" in setting_key or "minutes" in setting_key or "day" in setting_key:
-            if iv < 0 or iv > 3650:
-                raise ValueError(f"Setting '{module_key}.{setting_key}' out of valid range.")
-        return iv
-    if isinstance(expected, float):
-        if isinstance(val, bool):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be numeric.")
-        try:
-            fv = float(val)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be numeric.") from exc
-        if "percent" in setting_key and (fv < 0 or fv > 1000):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' percentage out of bounds.")
-        return fv
-    if isinstance(expected, list):
-        if not isinstance(val, list):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be a JSON array.")
-        if module_key == "payroll" and setting_key == "tax_slabs_bdt":
-            cleaned_slabs = []
-            for idx, item in enumerate(val):
-                if not isinstance(item, dict) or "percent" not in item:
-                    raise ValueError(f"tax_slabs_bdt[{idx}] must be an object with 'up_to' and 'percent'.")
-                up_to = item.get("up_to")
-                if up_to is not None:
-                    try:
-                        up_to_num = float(up_to)
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be numeric or null.") from exc
-                    if up_to_num < 0:
-                        raise ValueError(f"tax_slabs_bdt[{idx}].up_to must be non-negative.")
-                else:
-                    up_to_num = None
-                try:
-                    pct = float(item["percent"])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"tax_slabs_bdt[{idx}].percent must be numeric.") from exc
-                if pct < 0 or pct > 100:
-                    raise ValueError(f"tax_slabs_bdt[{idx}].percent must be between 0 and 100.")
-                cleaned_slabs.append({"up_to": up_to_num, "percent": pct})
-            return cleaned_slabs
-        return val
-    if isinstance(expected, dict):
-        if not isinstance(val, dict):
-            raise ValueError(f"Setting '{module_key}.{setting_key}' must be a JSON object.")
-        return val
-    if not isinstance(val, str):
-        raise ValueError(f"Setting '{module_key}.{setting_key}' must be a string.")
-    return val.strip()
+    label = f"{module_key}.{setting_key}"
+    validator = MODULE_SETTING_SPECS.get((module_key, setting_key)) or _generic_validator(defaults[setting_key])
+    cleaned = validator(label, val)
+    _check_size(label, cleaned)
+    return cleaned
 
 
-def save_module_settings(module_key: str, updates: dict[str, Any], user_id: int | None) -> dict[str, Any]:
+def validate_module_settings(module_key: str, updates: Any) -> dict[str, Any]:
     if module_key not in MODULE_DEFAULTS:
         raise ValueError(f"Unknown module '{module_key}'.")
-    validated = {skey: _validate_module_setting(module_key, skey, val) for skey, val in updates.items()}
-    old = get_module_settings(module_key)
+    if not isinstance(updates, dict):
+        raise ValueError("Settings must be a JSON object.")
+    return {skey: _validate_module_setting(module_key, skey, val) for skey, val in updates.items()}
+
+
+def split_financial_settings(module_key: str, validated: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    immediate = {k: v for k, v in validated.items() if (module_key, k) in IMMEDIATE_MODULE_SETTINGS}
+    financial = {k: v for k, v in validated.items() if (module_key, k) not in IMMEDIATE_MODULE_SETTINGS}
+    return immediate, financial
+
+
+def write_module_settings(cur: Any, module_key: str, updates: dict[str, Any], user_id: int | None) -> dict[str, Any]:
+    """Validate, upsert and audit module settings inside the caller's transaction."""
+    validated = validate_module_settings(module_key, updates)
+    if not validated:
+        return {}
+    cur.execute(
+        "SELECT setting_key, value_json FROM module_settings WHERE module_key = %s AND setting_key = ANY(%s) FOR UPDATE",
+        (module_key, list(validated)),
+    )
+    defaults = MODULE_DEFAULTS.get(module_key, {})
+    old: dict[str, Any] = {k: defaults.get(k) for k in validated}
+    for r in cur.fetchall():
+        raw = r["value_json"]
+        old[r["setting_key"]] = raw["value"] if isinstance(raw, dict) and "value" in raw and len(raw) == 1 else raw
     now = utc_now()
-    with db_cursor(commit=True) as cur:
-        for skey, val in validated.items():
-            cur.execute(
-                """
-                INSERT INTO module_settings (module_key, setting_key, value_json, updated_by, updated_at)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (module_key, setting_key) DO UPDATE SET
-                    value_json = EXCLUDED.value_json,
-                    updated_by = EXCLUDED.updated_by,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                (module_key, skey, Jsonb({"value": val}), user_id, now),
-            )
-    new_cfg = get_module_settings(module_key)
+    for skey, val in validated.items():
+        cur.execute(
+            """
+            INSERT INTO module_settings (module_key, setting_key, value_json, updated_by, updated_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (module_key, setting_key) DO UPDATE SET
+                value_json = EXCLUDED.value_json,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (module_key, skey, Jsonb({"value": val}), user_id, now),
+        )
     log_audit(
         "module_settings_updated",
         "module_settings",
         module_key,
-        old_data={k: old.get(k) for k in validated},
+        old_data=old,
         new_data=validated,
         actor_id=user_id,
+        cur=cur,
     )
-    return new_cfg
+    return validated
+
+
+def save_module_settings(module_key: str, updates: dict[str, Any], user_id: int | None) -> dict[str, Any]:
+    validated = validate_module_settings(module_key, updates)
+    with db_cursor(commit=True) as cur:
+        write_module_settings(cur, module_key, validated, user_id)
+    return get_module_settings(module_key)
+
+
+def _v_percent_object(label: str, val: Any, field: str = "percent", extra_note: bool = False) -> dict:
+    if not isinstance(val, dict):
+        _fail(label, "must be a JSON object.")
+    allowed = {field} | ({"note"} if extra_note else set())
+    if set(val) - allowed or field not in val:
+        _fail(label, f"must contain '{field}'" + (" and optionally 'note'." if extra_note else " only."))
+    out: dict[str, Any] = {field: _v_num(0, 100)(f"{label}.{field}", val[field])}
+    if extra_note and "note" in val:
+        out["note"] = _v_str(200, allow_empty=True)(f"{label}.note", val["note"])
+    return out
+
+
+def _v_minutes_object(label: str, val: Any) -> dict:
+    if not isinstance(val, dict) or set(val) != {"minutes"}:
+        _fail(label, "must be an object with 'minutes' only.")
+    return {"minutes": _v_num(0, 60, True)(f"{label}.minutes", val["minutes"])}
+
+
+def _v_object_fields(fields: dict[str, Any]):
+    def check(label: str, val: Any) -> dict:
+        if not isinstance(val, dict):
+            _fail(label, "must be a JSON object.")
+        unknown = set(val) - set(fields)
+        if unknown:
+            _fail(label, f"has unknown fields: {', '.join(sorted(unknown))}.")
+        return {k: fields[k](f"{label}.{k}", v) for k, v in val.items()}
+
+    return check
+
+
+def _v_timezone(label: str, val: Any) -> str:
+    name = _v_str(64)(label, val)
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        _fail(label, "must be a valid IANA timezone.")
+    return name
+
+
+# key -> (validator, is_financial)
+SYSTEM_SETTING_SPECS: dict[str, tuple[Any, bool]] = {
+    "tax_withholding_percent": (lambda lbl, v: _v_percent_object(lbl, v, "percent", True), True),
+    "payout_budget_ceiling_percent": (lambda lbl, v: _v_percent_object(lbl, v, "percent"), True),
+    "duplicate_punch_merge_minutes": (_v_minutes_object, False),
+    "office_schedule": (
+        _v_object_fields(
+            {
+                "timezone": _v_timezone,
+                "shift_start": _v_str(5, _HHMM_RE),
+                "shift_end": _v_str(5, _HHMM_RE),
+                "weekly_holiday": _v_str(10, choices=_WEEKDAYS),
+                "grace_minutes": _v_num(0, 240, True),
+                "break_minutes": _v_num(0, 240, True),
+            }
+        ),
+        False,
+    ),
+    "crm_journey_config": (
+        _v_object_fields(
+            {
+                "hot_score_threshold": _v_num(0, 100, True),
+                "warm_score_threshold": _v_num(0, 100, True),
+                "auto_create_onboarding": _v_bool,
+                "default_email_provider": _v_str(40, _SLUG_RE),
+            }
+        ),
+        False,
+    ),
+    "organization_profile": (
+        _v_object_fields(
+            {k: _v_str(300, allow_empty=True) for k in (
+                "company_name", "legal_address", "primary_domain", "app_domain",
+                "timezone", "functional_currency", "reporting_currency", "invoice_footer",
+            )}
+        ),
+        False,
+    ),
+}
+
+
+def validate_system_setting(key: str, value: Any) -> Any:
+    spec = SYSTEM_SETTING_SPECS.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown system setting '{key}'.")
+    cleaned = spec[0](key, value)
+    _check_size(key, cleaned)
+    return cleaned
+
+
+def is_financial_system_setting(key: str) -> bool:
+    spec = SYSTEM_SETTING_SPECS.get(key)
+    return bool(spec and spec[1])
+
+
+def apply_system_setting(cur: Any, key: str, value: Any, user_id: int | None) -> Any:
+    """Validate, upsert and audit one system setting inside the caller's transaction."""
+    cleaned = validate_system_setting(key, value)
+    cur.execute("SELECT value_json FROM system_settings WHERE key = %s FOR UPDATE", (key,))
+    old = cur.fetchone()
+    cur.execute(
+        """
+        INSERT INTO system_settings (key, value_json, updated_by, updated_at)
+        VALUES (%s, %s, %s, (NOW() AT TIME ZONE 'UTC'))
+        ON CONFLICT (key) DO UPDATE SET
+            value_json = EXCLUDED.value_json,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (key, Jsonb(cleaned), user_id),
+    )
+    log_audit(
+        "setting_updated",
+        "system_setting",
+        key,
+        old_data=old["value_json"] if old else None,
+        new_data={"value": cleaned},
+        actor_id=user_id,
+        cur=cur,
+    )
+    return cleaned
 
 
 def get_custom_fields(entity_type: str) -> list[dict[str, Any]]:
@@ -248,6 +713,23 @@ def get_custom_fields(entity_type: str) -> list[dict[str, Any]]:
         return []
 
 
+def validate_custom_field_definition(label: str, field_key: str, options_json: Any) -> list[str]:
+    if not label or len(label) > 100 or any(ord(c) < 32 for c in label):
+        raise ValueError("Custom field label must be 1-100 printable characters.")
+    if not re.fullmatch(r"[a-z0-9_]{1,60}", field_key or ""):
+        raise ValueError("Custom field key must be 1-60 characters of a-z, 0-9 or underscore.")
+    if options_json in (None, ""):
+        return []
+    if not isinstance(options_json, list) or len(options_json) > 100:
+        raise ValueError("options_json must be an array of at most 100 strings.")
+    opts: list[str] = []
+    for opt in options_json:
+        if not isinstance(opt, str) or not opt.strip() or len(opt) > 100:
+            raise ValueError("Each option must be a non-empty string of at most 100 characters.")
+        opts.append(opt.strip())
+    return opts
+
+
 def upsert_custom_field(
     entity_type: str,
     field_key: str,
@@ -256,7 +738,13 @@ def upsert_custom_field(
     options_json: list[str] | None = None,
     is_required: bool = False,
 ) -> dict[str, Any]:
+    opts = validate_custom_field_definition(label, field_key, options_json)
     with db_cursor(commit=True) as cur:
+        cur.execute(
+            "SELECT label, field_type, options_json, is_required, is_active FROM custom_field_definitions WHERE entity_type = %s AND field_key = %s FOR UPDATE",
+            (entity_type, field_key),
+        )
+        old = cur.fetchone()
         cur.execute(
             """
             INSERT INTO custom_field_definitions (entity_type, field_key, label, field_type, options_json, is_required)
@@ -269,9 +757,38 @@ def upsert_custom_field(
                 is_active = TRUE
             RETURNING *
             """,
-            (entity_type, field_key, label, field_type, Jsonb(options_json or []), bool(is_required)),
+            (entity_type, field_key, label, field_type, Jsonb(opts), bool(is_required)),
         )
-        return cur.fetchone()
+        row = cur.fetchone()
+        log_audit(
+            "custom_field_updated" if old else "custom_field_created",
+            "custom_field_definition",
+            f"{entity_type}.{field_key}",
+            old_data=dict(old) if old else None,
+            new_data={"label": label, "field_type": field_type, "options": opts, "is_required": bool(is_required)},
+            cur=cur,
+        )
+        return row
+
+
+def toggle_custom_field(field_id: int) -> dict[str, Any] | None:
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT id, is_active FROM custom_field_definitions WHERE id = %s FOR UPDATE", (field_id,))
+        row = cur.fetchone()
+        if not row:
+            return None
+        nxt = not bool(row["is_active"])
+        cur.execute("UPDATE custom_field_definitions SET is_active = %s WHERE id = %s RETURNING *", (nxt, field_id))
+        updated = cur.fetchone()
+        log_audit(
+            "custom_field_toggled",
+            "custom_field_definition",
+            field_id,
+            old_data={"is_active": bool(row["is_active"])},
+            new_data={"is_active": nxt},
+            cur=cur,
+        )
+        return updated
 
 
 def get_custom_values(entity_type: str, entity_id: int) -> dict[str, str]:
@@ -282,6 +799,7 @@ def get_custom_values(entity_type: str, entity_id: int) -> dict[str, str]:
     return {r["field_key"]: r["value_text"] for r in rows}
 
 
+CUSTOM_VALUE_MAX_LEN = 2000
 VALID_CUSTOM_FIELD_ENTITIES = ("lead", "client", "contract", "project", "deliverable", "asset", "ticket")
 
 
@@ -311,17 +829,21 @@ def validate_custom_values(entity_type: str, values: dict[str, Any], existing: d
         if not val:
             cleaned[key] = ""
             continue
+        if len(val) > CUSTOM_VALUE_MAX_LEN:
+            raise ValueError(f"Custom field '{fdef['label']}' is limited to {CUSTOM_VALUE_MAX_LEN} characters.")
         ftype = (fdef.get("field_type") or "text").lower()
         if ftype == "number":
             try:
-                Decimal(val)
+                number = Decimal(val)
             except InvalidOperation:
-                raise ValueError(f"Custom field '{fdef['label']}' must be a valid number.")
+                raise ValueError(f"Custom field '{fdef['label']}' must be a valid number.") from None
+            if not number.is_finite():
+                raise ValueError(f"Custom field '{fdef['label']}' must be a finite number.")
         elif ftype == "date":
             try:
                 _date.fromisoformat(val)
             except ValueError:
-                raise ValueError(f"Custom field '{fdef['label']}' must be YYYY-MM-DD.")
+                raise ValueError(f"Custom field '{fdef['label']}' must be YYYY-MM-DD.") from None
         elif ftype == "url":
             if not (val.startswith("https://") or val.startswith("http://")):
                 raise ValueError(f"Custom field '{fdef['label']}' must start with http:// or https://.")
@@ -354,5 +876,15 @@ def save_custom_values(entity_type: str, entity_id: int, values: dict[str, Any])
                     updated_at = EXCLUDED.updated_at
                 """,
                 (entity_type, entity_id, str(k), v, now),
+            )
+        changed = {k: v[:200] for k, v in cleaned.items() if (existing.get(k) or "") != v}
+        if changed:
+            log_audit(
+                "custom_values_updated",
+                "custom_field_values",
+                f"{entity_type}:{entity_id}",
+                old_data={k: (existing.get(k) or "")[:200] for k in changed},
+                new_data=changed,
+                cur=cur,
             )
     return get_custom_values(entity_type, entity_id)

@@ -1,0 +1,8 @@
+# Optional Caddy build with the per-IP rate limiting plugin. Enable it with the override file:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.ratelimit.yml up -d --build
+# Base images are pinned by digest and the plugin by tag (Dependabot proposes base-image refreshes).
+FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS builder
+RUN xcaddy build --with github.com/mholt/caddy-ratelimit@v0.1.0
+
+FROM caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy

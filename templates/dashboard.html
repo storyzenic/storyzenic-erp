@@ -19,7 +19,7 @@
     {% if show_prod %}<a class="br-btn" href="/production">+ Deliverable</a>{% endif %}
     {% if show_finance %}<a class="br-btn" href="/accounting">+ Invoice</a>{% endif %}
     <a class="br-btn br-btn-primary" href="/calendar?new=1">+ Event</a>
-    <button class="br-btn" type="button" onclick="document.getElementById('cc-custom-modal').classList.add('open')">Customize Layout</button>
+    <button class="br-btn" type="button" data-modal-open="cc-custom-modal">Customize Layout</button>
   </div>
 </div>
 
@@ -47,7 +47,7 @@
   <div class="sz-metric-card">
     <div class="sz-kpi-lbl">Active Deliverables</div>
     <div class="sz-kpi-num">{{ kpis.active_deliverables }}</div>
-    <div class="sz-kpi-sub">Utilization: {{ kpis.utilization_pct }}%</div>
+    {% if show_prod %}<div class="sz-kpi-sub">Utilization: {{ kpis.utilization_pct }}%</div>{% endif %}
   </div>
   <div class="sz-metric-card">
     <div class="sz-kpi-lbl">SLA At-Risk / Overdue</div>
@@ -75,6 +75,7 @@
 
 {% if wmap.get('charts', True) %}
 <div class="sz-grid-2" style="margin-bottom:18px;">
+  {% if show_prod %}
   <div class="br-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <h2 style="margin:0;font-size:15px;">Production Stage Distribution</h2>
@@ -82,6 +83,7 @@
     </div>
     <div style="position:relative;height:230px;"><canvas id="cc-stage-chart"></canvas></div>
   </div>
+  {% endif %}
   {% if show_finance %}
   <div class="br-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -117,7 +119,7 @@
         <strong style="font-size:13px;margin-left:6px;">{{ a.summary }}</strong>
         <div style="font-size:11.5px;color:var(--text-muted);">{{ a.entity_type }} #{{ a.entity_id }} · Due {{ a.due_date }}</div>
       </div>
-      <button class="br-btn br-btn-success" style="height:28px;font-size:11.5px;" onclick="doneAct({{ a.id }})">Done</button>
+      <button class="br-btn br-btn-success" style="height:28px;font-size:11.5px;" data-click="doneAct({{ a.id }})">Done</button>
     </div>
     {% else %}
     <div class="sz-empty" style="padding:20px;">All caught up on scheduled activities.</div>
@@ -211,7 +213,7 @@
   <div class="sz-modal">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
       <h3 style="margin:0;">Customize Command Center</h3>
-      <button class="br-btn" type="button" onclick="document.getElementById('cc-custom-modal').classList.remove('open')">Close</button>
+      <button class="br-btn" type="button" data-modal-close="cc-custom-modal">Close</button>
     </div>
     <div id="cc-widget-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
       {% for w in layout.widgets %}
@@ -220,19 +222,19 @@
           <input type="checkbox" class="cc-wtog" {{ 'checked' if w.enabled }}> {{ w.label }}
         </label>
         <div style="display:flex;gap:4px;">
-          <button class="br-btn" style="height:26px;padding:0 8px;" type="button" onclick="moveWidget(this, -1)">▲</button>
-          <button class="br-btn" style="height:26px;padding:0 8px;" type="button" onclick="moveWidget(this, 1)">▼</button>
+          <button class="br-btn" style="height:26px;padding:0 8px;" type="button" data-click="moveWidget(this, -1)">▲</button>
+          <button class="br-btn" style="height:26px;padding:0 8px;" type="button" data-click="moveWidget(this, 1)">▼</button>
         </div>
       </div>
       {% endfor %}
     </div>
-    <button class="br-btn br-btn-primary" type="button" onclick="saveLayout()">Save Layout</button>
+    <button class="br-btn br-btn-primary" type="button" data-click="saveLayout()">Save Layout</button>
   </div>
 </div>
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 function doneAct(id) {
   window.szFetch('/api/activities/' + id + '/done', { method: 'POST', body: '{}' })
     .then(function () { window.szToast('Activity marked done'); location.reload(); });
@@ -254,7 +256,7 @@ function saveLayout() {
 
 (function () {
   if (typeof Chart === 'undefined') return;
-  var stageMap = {{ stage_map | tojson }};
+  var stageMap = {% if show_prod %}{{ stage_map | tojson }}{% else %}{}{% endif %};
   var revSeries = {{ rev_series | tojson }};
   var c1 = null, c2 = null;
 

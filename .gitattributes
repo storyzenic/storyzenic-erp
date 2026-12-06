@@ -1,0 +1,15 @@
+# The project is developed on Windows + WSL2 but runs on Linux: scripts, SQL and container/proxy files must keep LF
+# line endings (a CRLF shell script or Caddyfile breaks inside the container).
+*.sh text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile* text eol=lf
+Caddyfile text eol=lf
+*.caddy text eol=lf
+*.caddy.example text eol=lf
+requirements*.txt text eol=lf
+*.lock text eol=lf
+.env.example text eol=lf
+*.ps1 text eol=crlf

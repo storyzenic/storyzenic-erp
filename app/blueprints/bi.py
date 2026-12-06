@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 import io
 
 from flask import Blueprint, Response, jsonify, render_template, request
@@ -12,15 +13,24 @@ from app.rbac import require_module
 bi_bp = Blueprint("bi", __name__)
 
 
+VALID_RANGES = ("7d", "30d", "90d", "ytd", "all")
+VALID_CURRENCIES = ("BDT", "USD")
+
+
+def _bi_params() -> tuple[str, str]:
+    date_range = (request.args.get("range") or "90d").lower().strip()
+    if date_range not in VALID_RANGES:
+        date_range = "90d"
+    currency = (request.args.get("currency") or "BDT").upper().strip()
+    if currency not in VALID_CURRENCIES:
+        currency = "BDT"
+    return date_range, currency
+
+
 @bi_bp.route("/bi")
 @require_module("bi", "view")
 def bi_dashboard():
-    date_range = (request.args.get("range") or "90d").lower().strip()
-    if date_range not in ("7d", "30d", "90d", "ytd", "all"):
-        date_range = "90d"
-    currency = (request.args.get("currency") or "BDT").upper().strip()
-    if currency not in ("BDT", "USD"):
-        currency = "BDT"
+    date_range, currency = _bi_params()
 
     data = compute_bi_analytics(date_range=date_range, currency=currency)
     # Keep legacy rev_by_client shape available for backward compatibility
@@ -39,12 +49,14 @@ def bi_dashboard():
 @bi_bp.route("/bi/api/summary")
 @require_module("bi", "view")
 def bi_api_summary():
-    date_range = (request.args.get("range") or "90d").lower().strip()
-    currency = (request.args.get("currency") or "BDT").upper().strip()
+    date_range, currency = _bi_params()
     return jsonify(compute_bi_analytics(date_range=date_range, currency=currency))
 
 
 def _csv_safe(val):
+    """Neutralise spreadsheet formulas in text cells; real numbers are written unchanged so negatives stay numeric."""
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        return val
     s = "" if val is None else str(val)
     if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + s
@@ -54,9 +66,7 @@ def _csv_safe(val):
 @bi_bp.route("/bi/export.csv")
 @require_module("bi", "view")
 def bi_export_csv():
-    from app.db import query_all
-    date_range = (request.args.get("range") or "90d").lower().strip()
-    currency = (request.args.get("currency") or "BDT").upper().strip()
+    date_range, currency = _bi_params()
     data = compute_bi_analytics(date_range=date_range, currency=currency)
     curr = data["currency"]
 
@@ -81,8 +91,6 @@ def bi_export_csv():
         ])
     for st in data["stage_bottlenecks"]:
         _row(["STAGE_BOTTLENECK", st["stage"], "", "", "", "", "", "", "", f"AvgDwell={st['avg_dwell_hours']}h", f"Active={st['count']}"])
-    for cf in query_all("SELECT entity_type, entity_id, field_key, value_text FROM custom_field_values ORDER BY entity_type, entity_id LIMIT 500"):
-        _row(["CUSTOM_FIELD", f"{cf['entity_type']}#{cf['entity_id']}", "", "", "", "", "", "", "", cf["field_key"], cf["value_text"]])
 
     csv_bytes = buf.getvalue()
     return Response(

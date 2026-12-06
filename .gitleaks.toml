@@ -1,0 +1,17 @@
+title = "StoryZenic ERP gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented CI-only and demo constants (never used outside CI/dev)"
+regexes = [
+  '''ci_test_password''',
+  '''ci-test-[a-z-]*-0\d{3}''',
+  '''change-me-dev-only-[a-z-]*''',
+  '''dev-k40-token-2026''',
+]
+paths = [
+  '''requirements.*\.lock''',
+  '''^tests/test_(?:hardening_p0_p1_p2|remediation(?:2|3)?_[a-e])\.py$''',
+]

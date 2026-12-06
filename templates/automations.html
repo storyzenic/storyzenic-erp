@@ -12,7 +12,7 @@
         <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>No-Code Rule Builder</span>
         <h3 style="margin:6px 0 0;font-size:15px;">Create Automation Rule</h3>
       </div>
-      <button class="br-btn" type="button" onclick="runDue()">Run Retry Queue</button>
+      <button class="br-btn" type="button" data-click="runDue()">Run Retry Queue</button>
     </div>
     <form id="rule-form" class="sz-form-grid">
       <div class="sz-field" style="grid-column:1/-1;"><label>Rule Name</label><input class="br-input" name="name" required placeholder="Notify Slack on Final Delivery" aria-label="Notify Slack on Final Delivery"></div>
@@ -47,7 +47,7 @@
             <td><code>{{ r.trigger_event }}</code></td>
             <td><span class="br-badge accent">{{ r.action_type }}</span></td>
             <td><span class="br-badge {{ 'ok' if r.is_enabled else '' }}">{{ 'Enabled' if r.is_enabled else 'Disabled' }}</span></td>
-            <td><button class="br-btn" style="padding:4px 8px;font-size:11px;" onclick="toggleRule({{ r.id }})">Toggle</button></td>
+            <td><button class="br-btn" style="padding:4px 8px;font-size:11px;" data-click="toggleRule({{ r.id }})">Toggle</button></td>
           </tr>
           {% else %}
           <tr><td colspan="5" class="sz-empty">No automation rules yet.</td></tr>
@@ -84,7 +84,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById('rule-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;

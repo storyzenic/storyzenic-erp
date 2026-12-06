@@ -32,7 +32,7 @@ def test_markdown_wiki_renders_clean_and_sanitizes_xss(client):
 
     prev = client.post("/wiki/api/preview", headers={"X-CSRF-Token": csrf}, json={"content_md": "## Preview Heading\n- [x] Done"})
     assert prev.status_code == 200
-    assert 'id="preview-heading"' in prev.get_json()["html"]
+    assert 'id="sop-preview-heading"' in prev.get_json()["html"]
 
 
 def test_dashboard_launcher_uses_svg_icons_no_numeric_index(client):
@@ -178,7 +178,11 @@ def test_client_style_memory_webhooks_and_mcp_bridge(app, client):
         "author_name": "Client Producer",
         "comment": "Animate stat card on beat.",
     }
-    import hashlib, hmac, json as _json, os, time
+    import hashlib
+    import hmac
+    import json as _json
+    import os
+    import time
     os.environ["FRAMEIO_WEBHOOK_SECRET"] = "test-review-secret"
     os.environ["SLACK_SIGNING_SECRET"] = "test-slack-secret"
 
@@ -207,7 +211,7 @@ def test_client_style_memory_webhooks_and_mcp_bridge(app, client):
     assert sl_res.status_code == 200
     assert "at_risk_count" in sl_res.get_json()
 
-    tok_res = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf}, json={"label": "Grok Studio Bot", "user_id": owner["id"]})
+    tok_res = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf}, json={"label": "Grok Studio Bot", "user_id": owner["id"], "current_password": "StoryZenic!2026", "allowed_tools": list(__import__("app.mcp_server", fromlist=["MCP_TOOLS"]).MCP_TOOLS)})
     assert tok_res.status_code == 201
     raw_tok = tok_res.get_json()["token"]
     headers = {"Authorization": f"Bearer {raw_tok}"}

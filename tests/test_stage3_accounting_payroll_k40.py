@@ -1,10 +1,11 @@
 """Stage 3 Exit Gate Tests: Multi-currency FX Gain/Loss + Trial Balance==0, Payroll & Ceiling Guard, Mock K40 Midnight Shift."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from app.db import query_one
+from app.utils import today_dhaka
 from sync_agent.mock_k40 import generate_mock_punches, generate_night_shift_punches
 from tests.conftest import login_as
 
@@ -104,12 +105,28 @@ def test_payroll_run_payslips_and_payout_ceiling_red_flag(app, client):
     r_appr = client.post(f"/payroll/api/items/{item_id}/approve", headers={"X-CSRF-Token": csrf_owner}, json={})
     assert r_appr.status_code == 200
 
-    # Accounts runs monthly payroll for 2026-12 -> creates payslips & balanced journal
+    # Accounts runs payroll for the latest closed month that has no active run (date-independent).
+    # The open current month needs an Owner and locks attendance placeholders, which would block later punch tests.
+    with app.app_context():
+        month_row = query_one(
+            """
+            SELECT to_char(m, 'YYYY-MM') AS month_key
+            FROM generate_series(%s::date, %s::date, interval '1 month') AS m
+            WHERE NOT EXISTS (
+                SELECT 1 FROM payroll_runs pr
+                WHERE pr.month_key = to_char(m, 'YYYY-MM') AND pr.status <> 'voided'
+            )
+            ORDER BY m DESC
+            LIMIT 1
+            """,
+            (date(2026, 2, 1), today_dhaka().replace(day=1) - timedelta(days=1)),
+        )
+    assert month_row is not None
     csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
     r_run = client.post(
         "/payroll/api/runs",
         headers={"X-CSRF-Token": csrf_acc},
-        json={"month_key": "2026-12"},
+        json={"month_key": month_row["month_key"]},
     )
     assert r_run.status_code == 201
     run_data = r_run.get_json()["payroll_run"]

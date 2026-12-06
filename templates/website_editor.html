@@ -7,15 +7,15 @@
 {% block content %}
 <div class="br-card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-    <button class="br-btn br-btn-primary" type="button" onclick="setViewport('100%')">Desktop</button>
-    <button class="br-btn" type="button" onclick="setViewport('768px')">Tablet</button>
-    <button class="br-btn" type="button" onclick="setViewport('390px')">Mobile</button>
+    <button class="br-btn br-btn-primary" type="button" data-click="setViewport('100%')">Desktop</button>
+    <button class="br-btn" type="button" data-click="setViewport('768px')">Tablet</button>
+    <button class="br-btn" type="button" data-click="setViewport('390px')">Mobile</button>
     <a class="br-btn" href="/site" target="_blank">Open Live /site</a>
   </div>
   <div style="display:flex;gap:8px;align-items:center;">
     <input class="br-input" id="pub-note" aria-label="Publish revision note" placeholder="Publish note..." style="width:180px;">
-    <button class="br-btn" type="button" onclick="saveDraft()">Save Draft</button>
-    <button class="br-btn br-btn-primary" type="button" onclick="publishLive()">Publish Live</button>
+    <button class="br-btn" type="button" data-click="saveDraft()">Save Draft</button>
+    <button class="br-btn br-btn-primary" type="button" data-click="publishLive()">Publish Live</button>
   </div>
 </div>
 
@@ -34,15 +34,15 @@
         <div class="br-card sec-row" draggable="true" data-sid="{{ s.id }}" data-stype="{{ s.type }}" style="padding:10px;background:var(--bg-canvas);cursor:grab;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
             <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;">
-              <input type="checkbox" class="sec-en" {{ 'checked' if s.enabled }} onchange="pushLivePreview()"> {{ s.type | title }}
+              <input type="checkbox" class="sec-en" {{ 'checked' if s.enabled }} data-change="pushLivePreview()"> {{ s.type | title }}
             </label>
             <div style="display:flex;gap:4px;">
-              <button class="br-btn" style="height:24px;padding:0 7px;" type="button" onclick="moveSec(this,-1)">▲</button>
-              <button class="br-btn" style="height:24px;padding:0 7px;" type="button" onclick="moveSec(this,1)">▼</button>
+              <button class="br-btn" style="height:24px;padding:0 7px;" type="button" data-click="moveSec(this,-1)">▲</button>
+              <button class="br-btn" style="height:24px;padding:0 7px;" type="button" data-click="moveSec(this,1)">▼</button>
             </div>
           </div>
-          <input class="br-input sec-title" aria-label="{{ s.type }} title" value="{{ s.title }}" oninput="pushLivePreview()" style="margin-bottom:6px;">
-          <input class="br-input sec-sub" aria-label="{{ s.type }} subtitle" value="{{ s.subtitle }}" oninput="pushLivePreview()">
+          <input class="br-input sec-title" aria-label="{{ s.type }} title" value="{{ s.title }}" data-input="pushLivePreview()" style="margin-bottom:6px;">
+          <input class="br-input sec-sub" aria-label="{{ s.type }} subtitle" value="{{ s.subtitle }}" data-input="pushLivePreview()">
         </div>
         {% endfor %}
       </div>
@@ -50,15 +50,15 @@
 
     <div class="sz-panel" id="tab-style">
       <div style="display:flex;flex-direction:column;gap:10px;">
-        <div class="sz-field"><label>Hero Eyebrow</label><input class="br-input" id="st-eyebrow" value="{{ settings.hero_eyebrow }}" oninput="pushLivePreview()"></div>
-        <div class="sz-field"><label>Announcement Banner</label><input class="br-input" id="st-banner" value="{{ settings.announcement_banner }}" oninput="pushLivePreview()"></div>
-        <div class="sz-field"><label>Default Theme</label><select class="br-input" id="st-theme" onchange="pushLivePreview()"><option value="dark" {{ 'selected' if settings.default_theme == 'dark' }}>Dark</option><option value="light" {{ 'selected' if settings.default_theme == 'light' }}>Light</option></select></div>
-        <div class="sz-field"><label>Canvas Background Hex</label><input class="br-input" type="color" id="st-bg" value="{{ settings.style_json.bg_canvas }}" oninput="pushLivePreview()"></div>
-        <div class="sz-field"><label>Surface Card Hex</label><input class="br-input" type="color" id="st-surf" value="{{ settings.style_json.bg_surface }}" oninput="pushLivePreview()"></div>
-        <div class="sz-field"><label>StoryZenic Accent Yellow Hex</label><input class="br-input" type="color" id="st-yel" value="{{ settings.style_json.accent_yellow }}" oninput="pushLivePreview()"></div>
-        <div class="sz-field"><label>Border Radius (<span id="lbl-rad">{{ settings.style_json.radius_px }}</span>px)</label><input type="range" min="4" max="28" id="st-rad" value="{{ settings.style_json.radius_px }}" oninput="document.getElementById('lbl-rad').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Typography Scale (<span id="lbl-ts">{{ settings.style_json.type_scale }}</span>x)</label><input type="range" min="0.85" max="1.25" step="0.05" id="st-ts" value="{{ settings.style_json.type_scale }}" oninput="document.getElementById('lbl-ts').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Glassmorphism Blur (<span id="lbl-blur">{{ settings.style_json.glass_blur_px }}</span>px)</label><input type="range" min="0" max="24" id="st-blur" value="{{ settings.style_json.glass_blur_px }}" oninput="document.getElementById('lbl-blur').textContent=this.value;pushLivePreview()"></div>
+        <div class="sz-field"><label>Hero Eyebrow</label><input class="br-input" id="st-eyebrow" value="{{ settings.hero_eyebrow }}" data-input="pushLivePreview()"></div>
+        <div class="sz-field"><label>Announcement Banner</label><input class="br-input" id="st-banner" value="{{ settings.announcement_banner }}" data-input="pushLivePreview()"></div>
+        <div class="sz-field"><label>Default Theme</label><select class="br-input" id="st-theme" data-change="pushLivePreview()"><option value="dark" {{ 'selected' if settings.default_theme == 'dark' }}>Dark</option><option value="light" {{ 'selected' if settings.default_theme == 'light' }}>Light</option></select></div>
+        <div class="sz-field"><label>Canvas Background Hex</label><input class="br-input" type="color" id="st-bg" value="{{ settings.style_json.bg_canvas }}" data-input="pushLivePreview()"></div>
+        <div class="sz-field"><label>Surface Card Hex</label><input class="br-input" type="color" id="st-surf" value="{{ settings.style_json.bg_surface }}" data-input="pushLivePreview()"></div>
+        <div class="sz-field"><label>StoryZenic Accent Yellow Hex</label><input class="br-input" type="color" id="st-yel" value="{{ settings.style_json.accent_yellow }}" data-input="pushLivePreview()"></div>
+        <div class="sz-field"><label>Border Radius (<span id="lbl-rad">{{ settings.style_json.radius_px }}</span>px)</label><input type="range" min="4" max="28" id="st-rad" value="{{ settings.style_json.radius_px }}" data-input="szSetText('lbl-rad', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Typography Scale (<span id="lbl-ts">{{ settings.style_json.type_scale }}</span>x)</label><input type="range" min="0.85" max="1.25" step="0.05" id="st-ts" value="{{ settings.style_json.type_scale }}" data-input="szSetText('lbl-ts', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Glassmorphism Blur (<span id="lbl-blur">{{ settings.style_json.glass_blur_px }}</span>px)</label><input type="range" min="0" max="24" id="st-blur" value="{{ settings.style_json.glass_blur_px }}" data-input="szSetText('lbl-blur', this.value); pushLivePreview()"></div>
       </div>
     </div>
 
@@ -66,26 +66,26 @@
       <div style="display:flex;flex-direction:column;gap:10px;">
         <div class="sz-field">
           <label>Scroll Reveal Preset</label>
-          <select class="br-input" id="an-preset" onchange="pushLivePreview()">
+          <select class="br-input" id="an-preset" data-change="pushLivePreview()">
             {% for p in ['fade-up', 'slide-in', 'scale-reveal', 'stagger-children', 'none'] %}
             <option value="{{ p }}" {{ 'selected' if settings.animation_json.reveal_preset == p }}>{{ p }}</option>
             {% endfor %}
           </select>
         </div>
-        <div class="sz-field"><label>Duration (<span id="lbl-dur">{{ settings.animation_json.duration_ms }}</span>ms)</label><input type="range" min="150" max="1200" step="30" id="an-dur" value="{{ settings.animation_json.duration_ms }}" oninput="document.getElementById('lbl-dur').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Delay (<span id="lbl-del">{{ settings.animation_json.delay_ms }}</span>ms)</label><input type="range" min="0" max="400" step="20" id="an-del" value="{{ settings.animation_json.delay_ms }}" oninput="document.getElementById('lbl-del').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Stagger Interval (<span id="lbl-stag">{{ settings.animation_json.stagger_ms }}</span>ms)</label><input type="range" min="0" max="200" step="10" id="an-stag" value="{{ settings.animation_json.stagger_ms }}" oninput="document.getElementById('lbl-stag').textContent=this.value;pushLivePreview()"></div>
+        <div class="sz-field"><label>Duration (<span id="lbl-dur">{{ settings.animation_json.duration_ms }}</span>ms)</label><input type="range" min="150" max="1200" step="30" id="an-dur" value="{{ settings.animation_json.duration_ms }}" data-input="szSetText('lbl-dur', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Delay (<span id="lbl-del">{{ settings.animation_json.delay_ms }}</span>ms)</label><input type="range" min="0" max="400" step="20" id="an-del" value="{{ settings.animation_json.delay_ms }}" data-input="szSetText('lbl-del', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Stagger Interval (<span id="lbl-stag">{{ settings.animation_json.stagger_ms }}</span>ms)</label><input type="range" min="0" max="200" step="10" id="an-stag" value="{{ settings.animation_json.stagger_ms }}" data-input="szSetText('lbl-stag', this.value); pushLivePreview()"></div>
         <div class="sz-field">
           <label>Cubic-Bezier Easing</label>
-          <select class="br-input" id="an-ease" onchange="pushLivePreview()">
+          <select class="br-input" id="an-ease" data-change="pushLivePreview()">
             <option value="cubic-bezier(0.16, 1, 0.3, 1)">Studio Quint (0.16, 1, 0.3, 1)</option>
             <option value="cubic-bezier(0.22, 1, 0.36, 1)">Smooth Out (0.22, 1, 0.36, 1)</option>
             <option value="ease-out">Ease Out</option>
           </select>
         </div>
-        <div class="sz-field"><label>Studio Sunray Glow Intensity (<span id="lbl-glow">{{ settings.animation_json.glow_intensity }}</span>)</label><input type="range" min="0" max="1" step="0.05" id="an-glow" value="{{ settings.animation_json.glow_intensity }}" oninput="document.getElementById('lbl-glow').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Gradient Angle (<span id="lbl-ang">{{ settings.animation_json.gradient_angle }}</span>deg)</label><input type="range" min="0" max="360" step="15" id="an-ang" value="{{ settings.animation_json.gradient_angle }}" oninput="document.getElementById('lbl-ang').textContent=this.value;pushLivePreview()"></div>
-        <div class="sz-field"><label>Parallax &amp; Hover Lift (<span id="lbl-par">{{ settings.animation_json.parallax_strength }}</span>)</label><input type="range" min="0" max="24" step="2" id="an-par" value="{{ settings.animation_json.parallax_strength }}" oninput="document.getElementById('lbl-par').textContent=this.value;pushLivePreview()"></div>
+        <div class="sz-field"><label>Studio Sunray Glow Intensity (<span id="lbl-glow">{{ settings.animation_json.glow_intensity }}</span>)</label><input type="range" min="0" max="1" step="0.05" id="an-glow" value="{{ settings.animation_json.glow_intensity }}" data-input="szSetText('lbl-glow', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Gradient Angle (<span id="lbl-ang">{{ settings.animation_json.gradient_angle }}</span>deg)</label><input type="range" min="0" max="360" step="15" id="an-ang" value="{{ settings.animation_json.gradient_angle }}" data-input="szSetText('lbl-ang', this.value); pushLivePreview()"></div>
+        <div class="sz-field"><label>Parallax &amp; Hover Lift (<span id="lbl-par">{{ settings.animation_json.parallax_strength }}</span>)</label><input type="range" min="0" max="24" step="2" id="an-par" value="{{ settings.animation_json.parallax_strength }}" data-input="szSetText('lbl-par', this.value); pushLivePreview()"></div>
       </div>
     </div>
 
@@ -97,7 +97,7 @@
             <strong>v{{ rv.version_number }}</strong> · <span class="br-badge accent">{{ rv.status }}</span>
             <div style="font-size:11.5px;color:var(--text-secondary);">{{ rv.note }}</div>
           </div>
-          <button class="br-btn" style="height:28px;font-size:11.5px;" onclick="rollbackRev({{ rv.id }})">Rollback</button>
+          <button class="br-btn" style="height:28px;font-size:11.5px;" data-click="rollbackRev({{ rv.id }})">Rollback</button>
         </div>
         {% else %}
         <div class="sz-empty">Publish a version to start revision history.</div>
@@ -113,7 +113,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-tab[data-tab]').forEach(function (t) {
   t.onclick = function () {
     document.querySelectorAll('.sz-tab[data-tab]').forEach(function (x) { x.classList.remove('active'); });

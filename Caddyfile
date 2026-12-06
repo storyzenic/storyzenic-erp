@@ -1,28 +1,45 @@
-# StoryZenic Digital ERP & Public Website — Same-Server Production Caddy Reverse Proxy
-# Both app.storyzenic.com (private ERP) and storyzenic.com (public website) terminate on app:5000,
-# where Flask enforces strict host-based route isolation.
+# StoryZenic Digital ERP & Public Website - same-server production Caddy reverse proxy.
+# APP_DOMAIN (private ERP) and PUBLIC_SITE_DOMAIN (public website) both terminate on app:5000, where Flask enforces
+# strict host-based route isolation. Domains come only from the environment (docker-compose.prod.yml requires them).
+#
+# Header ownership: Flask owns X-Frame-Options, Content-Security-Policy, Referrer-Policy and Cache-Control
+# (per-route policy). Caddy owns transport-level headers, written with `defer` so exactly one copy is sent. The
+# "?"-prefixed headers are only a fallback for responses Flask did not secure (never replace Flask's stricter policy).
 
-(security_headers) {
+{
+	email {$ACME_EMAIL}
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
+}
+
+(transport_headers) {
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
-		X-Frame-Options "SAMEORIGIN"
-		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
-		Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; font-src 'self' https://fonts.gstatic.com data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; frame-ancestors 'self';"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-site"
+		?X-Frame-Options "SAMEORIGIN"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; font-src 'self' https://fonts.gstatic.com data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self';"
 		-Server
+		-X-Powered-By
 	}
 }
 
-(static_cache) {
-	@static path /static/*
-	header @static Cache-Control "public, max-age=31536000, immutable"
-}
-
-{$APP_DOMAIN:app.storyzenic.com} {
+# Optional per-IP rate limiting: build the image from Dockerfile.caddy (caddy-ratelimit plugin) and place a
+# *.caddy snippet in ./caddy/conf.d (see caddy/conf.d/ratelimit.caddy.example). Nothing is loaded by default.
+(site_common) {
 	encode zstd gzip
-	import security_headers
-	import static_cache
+	import transport_headers
+	import /etc/caddy/conf.d/*.caddy
 
 	request_body {
 		max_size 2MB
@@ -33,22 +50,14 @@
 		health_interval 30s
 		header_up X-Forwarded-Proto {scheme}
 		header_up X-Real-IP {remote_host}
+		header_up X-Request-ID {http.request.uuid}
 	}
 }
 
-{$PUBLIC_SITE_DOMAIN:storyzenic.com}, www.{$PUBLIC_SITE_DOMAIN:storyzenic.com} {
-	encode zstd gzip
-	import security_headers
-	import static_cache
+{$APP_DOMAIN} {
+	import site_common
+}
 
-	request_body {
-		max_size 2MB
-	}
-
-	reverse_proxy app:5000 {
-		health_uri /healthz
-		health_interval 30s
-		header_up X-Forwarded-Proto {scheme}
-		header_up X-Real-IP {remote_host}
-	}
+{$PUBLIC_SITE_DOMAIN}, www.{$PUBLIC_SITE_DOMAIN} {
+	import site_common
 }

@@ -7,17 +7,23 @@
 {% block content %}
 <div class="sz-tabs" style="margin-bottom:14px;">
   <button class="sz-tab active" data-tab="register">Daily Attendance Register ({{ days | length }})</button>
-  <button class="sz-tab" data-tab="devices">ZKTeco K40 Devices ({{ devices | length }})</button>
+  {% if can_edit_devices %}<button class="sz-tab" data-tab="devices">ZKTeco K40 Devices ({{ devices | length }})</button>{% endif %}
   <button class="sz-tab" data-tab="corrections">Remote &amp; Corrections ({{ corrections | length }})</button>
   <button class="sz-tab" data-tab="shifts">Shifts &amp; Holiday Rules</button>
   <button class="sz-tab" data-tab="overtime">Overtime Summary</button>
   <a class="br-btn" style="margin-left:auto;" href="/leave-calendar">Leave &amp; Shift Calendar</a>
   {% if current_user.designation_code in ['owner', 'pm'] %}
-  <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('attendance')">Settings</button>
+  <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('attendance')">Settings</button>
   {% endif %}
 </div>
 
 <div class="sz-panel active" id="tab-register">
+  <form method="get" action="/attendance" style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:10px;">
+    <div class="sz-field"><label for="att-from">From</label><input class="br-input" id="att-from" type="date" name="from" value="{{ range_from }}"></div>
+    <div class="sz-field"><label for="att-to">To</label><input class="br-input" id="att-to" type="date" name="to" value="{{ range_to }}"></div>
+    <button class="br-btn" type="submit">Filter</button>
+    <span style="font-size:12px;color:var(--text-secondary);">{{ total_days }} day record(s) in range</span>
+  </form>
   <div class="br-table-wrap">
     <table class="br-table">
       <thead><tr><th>Date</th><th>Employee</th><th>Shift</th><th>First In (Dhaka)</th><th>Last Out (Dhaka)</th><th class="sz-num">Worked</th><th class="sz-num">Late</th><th class="sz-num">OT</th><th>Status</th></tr></thead>
@@ -35,21 +41,27 @@
           <td><span class="br-badge {% if d.status == 'present' %}ok{% elif d.status == 'late' %}warn{% elif d.status == 'absent' %}bad{% else %}accent{% endif %}">{{ d.status.upper() }}</span></td>
         </tr>
         {% else %}
-        <tr><td colspan="9" class="sz-empty">No attendance days computed yet. Open ZKTeco K40 Devices tab to run Sync.</td></tr>
+        <tr><td colspan="9" class="sz-empty">No attendance days in this range. Open ZKTeco K40 Devices tab to run Sync.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
+  {% if page > 1 or total_days > page * page_size %}
+  <div style="display:flex;gap:10px;align-items:center;margin-top:10px;">
+    {% if page > 1 %}<a class="br-btn" href="/attendance?from={{ range_from }}&to={{ range_to }}&page={{ page - 1 }}">&larr; Newer</a>{% endif %}
+    <span style="font-size:12px;color:var(--text-secondary);">Page {{ page }}</span>
+    {% if total_days > page * page_size %}<a class="br-btn" href="/attendance?from={{ range_from }}&to={{ range_to }}&page={{ page + 1 }}">Older &rarr;</a>{% endif %}
+  </div>
+  {% endif %}
 </div>
 
+{% if can_edit_devices %}
 <div class="sz-panel" id="tab-devices">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
     <div style="font-size:12.5px;color:var(--text-secondary);">
       Direct LAN Sync (<code>pyzk TCP/UDP :4370</code>) &amp; ZKTeco-Pulse Webhook (<code>POST /api/v1/webhooks/zkteco-pulse</code>)
     </div>
-    {% if current_user.designation_code in ['owner', 'pm'] %}
-    <button class="br-btn br-btn-primary" type="button" onclick="openDeviceModal()">+ Register / Edit K40 Device</button>
-    {% endif %}
+    <button class="br-btn br-btn-primary" type="button" data-action="open-device-modal">+ Register / Edit K40 Device</button>
   </div>
   <div class="sz-grid-3" style="margin-bottom:18px;">
     {% for dev in devices %}
@@ -66,57 +78,68 @@
         {% if dev.pulse_bridge_url %}<br>Pulse Bridge: <code>{{ dev.pulse_bridge_url }}</code>{% endif %}
         {% if dev.last_error %}<br><span style="color:#f87171;">Last Error: {{ dev.last_error }}</span>{% endif %}
       </div>
-      {% if current_user.designation_code in ['owner', 'pm'] %}
       <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">
-        <button class="br-btn" type="button" onclick="testK40Device({{ dev.id }})">Test Connection</button>
-        <button class="br-btn br-btn-primary" type="button" onclick="liveK40Sync({{ dev.id }})">Live Pull Now</button>
+        <button class="br-btn" type="button" data-action="test-device" data-device-id="{{ dev.id }}">Test Connection</button>
+        <button class="br-btn br-btn-primary" type="button" data-action="live-sync" data-device-id="{{ dev.id }}">Live Pull Now</button>
         {% if dev.pulse_bridge_url %}
-        <button class="br-btn" type="button" onclick="syncPulseBridge({{ dev.id }})">Pull Pulse</button>
+        <button class="br-btn" type="button" data-action="sync-pulse" data-device-id="{{ dev.id }}">Pull Pulse</button>
         {% endif %}
-        <button class="br-btn" type="button" onclick="editDevice({{ dev.id }}, '{{ dev.name | e }}', '{{ dev.ip_address | e }}', {{ dev.port }}, {{ dev.comm_key or 0 }}, '{{ dev.transport }}', '{{ dev.timezone | e }}', '{{ (dev.pulse_bridge_url or '') | e }}')">Edit</button>
-        <button class="br-btn" type="button" onclick="runMockSync()">Simulate</button>
+        <button class="br-btn" type="button" data-action="edit-device" data-device='{{ {"id": dev.id, "name": dev.name, "ip_address": dev.ip_address, "port": dev.port, "transport": dev.transport, "timezone": dev.timezone, "pulse_bridge_url": dev.pulse_bridge_url or "", "has_comm_key": dev.has_comm_key} | tojson }}'>Edit</button>
+        {% if mock_enabled %}<button class="br-btn" type="button" data-action="mock-sync">Simulate</button>{% endif %}
       </div>
-      {% endif %}
     </div>
     {% endfor %}
   </div>
-  {% if current_user.designation_code in ['owner', 'pm'] %}
   <div class="sz-modal-backdrop" id="k40-device-modal">
     <div class="sz-modal">
       <h3 style="margin-top:0;" id="k40-modal-title">Register ZKTeco K40 Terminal</h3>
       <form id="k40-device-form" class="sz-form-grid">
         <input type="hidden" name="id" id="k40-id">
-        <div class="sz-field" style="grid-column:1/-1;"><label>Device Name *</label><input class="br-input" name="name" id="k40-name" required placeholder="K40 Studio Entrance"></div>
-        <div class="sz-field"><label>IP Address *</label><input class="br-input" name="ip_address" id="k40-ip" required placeholder="192.168.0.70"></div>
-        <div class="sz-field"><label>Port *</label><input class="br-input" name="port" id="k40-port" type="number" value="4370" required></div>
-        <div class="sz-field"><label>Comm Key</label><input class="br-input" name="comm_key" id="k40-key" type="number" value="0"></div>
-        <div class="sz-field"><label>Transport</label><select class="br-select" name="transport" id="k40-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
-        <div class="sz-field"><label>Timezone</label><input class="br-input" name="timezone" id="k40-tz" value="Asia/Dhaka"></div>
-        <div class="sz-field"><label>ZKTeco-Pulse URL (Optional)</label><input class="br-input" name="pulse_bridge_url" id="k40-pulse" placeholder="http://127.0.0.1:8080"></div>
-        <div class="sz-field" style="grid-column:1/-1;"><label>Device Token (leave blank on edit to keep existing)</label><input class="br-input" name="device_token" id="k40-tok" placeholder="Auto-generated if empty"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="k40-name">Device Name *</label><input class="br-input" name="name" id="k40-name" required placeholder="K40 Studio Entrance"></div>
+        <div class="sz-field"><label for="k40-ip">IP Address *</label><input class="br-input" name="ip_address" id="k40-ip" required placeholder="192.168.0.70"></div>
+        <div class="sz-field"><label for="k40-port">Port *</label><input class="br-input" name="port" id="k40-port" type="number" value="4370" required></div>
+        <div class="sz-field"><label for="k40-key">Comm Key</label><input class="br-input" name="comm_key" id="k40-key" type="number" min="0" max="999999" placeholder="Leave blank to keep existing"></div>
+        <div class="sz-field"><label for="k40-transport">Transport</label><select class="br-select" name="transport" id="k40-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
+        <div class="sz-field"><label for="k40-tz">Timezone</label><input class="br-input" name="timezone" id="k40-tz" value="Asia/Dhaka"></div>
+        <div class="sz-field"><label for="k40-pulse">ZKTeco-Pulse URL (Optional)</label><input class="br-input" name="pulse_bridge_url" id="k40-pulse" placeholder="http://127.0.0.1:8080"></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="k40-tok">Device Token (leave blank on edit to keep existing)</label><input class="br-input" name="device_token" id="k40-tok" placeholder="Auto-generated if empty"></div>
+        <label style="grid-column:1/-1;font-size:12.5px;display:flex;gap:6px;align-items:center;"><input type="checkbox" name="rotate_token" id="k40-rotate" value="1"> Generate a new token on save (edit only; the old token stops working)</label>
         <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-          <button type="button" class="br-btn" onclick="document.getElementById('k40-device-modal').classList.remove('open')">Cancel</button>
+          <button type="button" class="br-btn" data-modal-close="k40-device-modal">Cancel</button>
           <button type="submit" class="br-btn br-btn-primary">Save Device</button>
         </div>
       </form>
     </div>
   </div>
-  {% endif %}
-  {% if unmapped and current_user.designation_code in ['owner', 'pm', 'accounts'] %}
+  <div class="sz-modal-backdrop" id="k40-token-modal">
+    <div class="sz-modal">
+      <h3 style="margin-top:0;">Device token (shown once)</h3>
+      <p style="font-size:12.5px;color:var(--text-secondary);">Copy this token into the sync agent now. Only a hash is stored, so it cannot be shown again.</p>
+      <label class="sz-sr-only" for="k40-token-value">One-time device token</label>
+      <input class="br-input" id="k40-token-value" readonly style="font-family:monospace;width:100%;">
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+        <button type="button" class="br-btn" id="k40-token-copy">Copy</button>
+        <button type="button" class="br-btn br-btn-primary" id="k40-token-done">I have saved it</button>
+      </div>
+    </div>
+  </div>
+  {% if unmapped and is_attendance_manager %}
   <div class="br-card" style="border-color:var(--br-amber);">
     <h3 style="margin-top:0;color:var(--br-amber);">Unmapped Device User Queue ({{ unmapped | length }})</h3>
     {% for u in unmapped %}
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
-      <span>Device User ID: <strong>{{ u.device_user_id }}</strong> ({{ u.punch_count }} punches)</span>
-      <select class="br-select" id="map-emp-{{ u.device_user_id }}" style="max-width:240px;">
+      <span>{{ u.device_name }} · Device User ID: <strong>{{ u.device_user_id }}</strong> ({{ u.punch_count }} punches)</span>
+      <label class="sz-sr-only" for="map-emp-{{ u.device_id }}-{{ u.device_user_id }}">Select employee for device user {{ u.device_user_id }}</label>
+      <select class="br-select" id="map-emp-{{ u.device_id }}-{{ u.device_user_id }}" style="max-width:240px;">
         {% for e in employees %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}
       </select>
-      <button class="br-btn br-btn-primary" data-action="map-user" data-device-user-id="{{ u.device_user_id }}">Map &amp; Recompute</button>
+      <button class="br-btn br-btn-primary" data-action="map-user" data-device-user-id="{{ u.device_user_id }}" data-device-id="{{ u.device_id }}">Map &amp; Recompute</button>
     </div>
     {% endfor %}
   </div>
   {% endif %}
 </div>
+{% endif %}
 
 <div class="sz-panel" id="tab-corrections">
   <div class="sz-grid-2">
@@ -124,12 +147,20 @@
       <span class="sz-eyebrow" style="margin-bottom:8px;"><span class="sz-eyebrow-dot"></span>Submit Remote / Correction</span>
       <p style="font-size:12px;color:var(--text-secondary);margin:6px 0 10px;">Submits a Dual-Control manager-approved attendance request.</p>
       <form id="corr-form" style="display:flex;flex-direction:column;gap:8px;">
-        <select class="br-select" name="correction_type">
+        <label class="sz-sr-only" for="corr-type">Correction Type</label>
+        <select class="br-select" id="corr-type" name="correction_type">
           <option value="remote_checkin">Remote Work Check-In</option>
           <option value="missing_punch">Missing K40 Punch</option>
           <option value="time_fix">Time Correction</option>
         </select>
-        <input class="br-input" name="reason" required placeholder="Reason / work summary" aria-label="Reason / work summary">
+        <label class="sz-sr-only" for="corr-work-date">Work date (Dhaka)</label>
+        <input class="br-input" id="corr-work-date" type="date" name="work_date" aria-label="Work date (Dhaka)">
+        <label class="sz-sr-only" for="corr-in-utc">Requested in time (Dhaka)</label>
+        <input class="br-input" id="corr-in-utc" type="datetime-local" name="requested_in_utc" aria-label="Requested in time (Dhaka)">
+        <label class="sz-sr-only" for="corr-out-utc">Requested out time (Dhaka)</label>
+        <input class="br-input" id="corr-out-utc" type="datetime-local" name="requested_out_utc" aria-label="Requested out time (Dhaka)">
+        <label class="sz-sr-only" for="corr-reason">Reason / work summary</label>
+        <input class="br-input" id="corr-reason" name="reason" required placeholder="Reason / work summary" aria-label="Reason / work summary">
         <button class="br-btn br-btn-primary" type="submit">Submit Request</button>
       </form>
     </div>
@@ -185,14 +216,15 @@
 </div>
 
 <div class="sz-panel" id="tab-overtime">
+  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">Overtime totals for {{ range_from }} to {{ range_to }} (computed over the whole range, not only the visible register page).</div>
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Date</th><th>Employee</th><th class="sz-num">Worked</th><th class="sz-num">Overtime</th><th>Status</th></tr></thead>
+      <thead><tr><th>Employee</th><th class="sz-num">OT Days</th><th class="sz-num">Worked</th><th class="sz-num">Overtime</th></tr></thead>
       <tbody>
-        {% for d in days if d.ot_minutes > 0 %}
-        <tr><td>{{ d.work_date }}</td><td><strong>{{ d.full_name }}</strong></td><td class="sz-num">{{ (d.worked_minutes // 60) }}h {{ (d.worked_minutes % 60) }}m</td><td class="sz-num"><strong style="color:var(--brand-yellow);">{{ d.ot_minutes }}m</strong></td><td><span class="br-badge ok">{{ d.status.upper() }}</span></td></tr>
+        {% for o in ot_summary %}
+        <tr><td><strong>{{ o.full_name }}</strong></td><td class="sz-num">{{ o.ot_days }}</td><td class="sz-num">{{ (o.worked_minutes // 60) }}h {{ (o.worked_minutes % 60) }}m</td><td class="sz-num"><strong style="color:var(--brand-yellow);">{{ o.ot_minutes }}m</strong></td></tr>
         {% else %}
-        <tr><td colspan="5" class="sz-empty">No overtime minutes recorded in current register.</td></tr>
+        <tr><td colspan="4" class="sz-empty">No overtime minutes recorded in this range.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -201,7 +233,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 function activateAttTab(tabName) {
   var btn = document.querySelector('.sz-tab[data-tab="' + tabName + '"]');
   if (!btn) return;
@@ -232,17 +264,19 @@ function openDeviceModal() {
   document.getElementById('k40-tz').value = 'Asia/Dhaka';
   document.getElementById('k40-device-modal').classList.add('open');
 }
-function editDevice(id, name, ip, port, key, transport, tz, pulse) {
-  document.getElementById('k40-id').value = id;
+function editDevice(dev) {
+  document.getElementById('k40-id').value = dev.id;
   document.getElementById('k40-modal-title').textContent = 'Edit ZKTeco K40 Terminal';
-  document.getElementById('k40-name').value = name;
-  document.getElementById('k40-ip').value = ip;
-  document.getElementById('k40-port').value = port;
-  document.getElementById('k40-key').value = key;
-  document.getElementById('k40-transport').value = transport;
-  document.getElementById('k40-tz').value = tz;
-  document.getElementById('k40-pulse').value = pulse;
+  document.getElementById('k40-name').value = dev.name;
+  document.getElementById('k40-ip').value = dev.ip_address;
+  document.getElementById('k40-port').value = dev.port;
+  document.getElementById('k40-key').value = '';
+  document.getElementById('k40-key').placeholder = dev.has_comm_key ? 'Set (leave blank to keep)' : 'Not set';
+  document.getElementById('k40-transport').value = dev.transport;
+  document.getElementById('k40-tz').value = dev.timezone;
+  document.getElementById('k40-pulse').value = dev.pulse_bridge_url;
   document.getElementById('k40-tok').value = '';
+  document.getElementById('k40-rotate').checked = false;
   document.getElementById('k40-device-modal').classList.add('open');
 }
 var k40Form = document.getElementById('k40-device-form');
@@ -255,11 +289,35 @@ if (k40Form) {
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
         if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
-        window.szToast(res.j.device_token ? ('Saved! Token: ' + res.j.device_token) : 'Device saved');
+        if (res.j.device_token) {
+          document.getElementById('k40-device-modal').classList.remove('open');
+          document.getElementById('k40-token-value').value = res.j.device_token;
+          document.getElementById('k40-token-modal').classList.add('open');
+          document.getElementById('k40-token-value').select();
+          return;
+        }
+        window.szToast('Device saved');
         reloadOnTab('devices', 900);
       });
   });
 }
+(function () {
+  var copyBtn = document.getElementById('k40-token-copy');
+  var doneBtn = document.getElementById('k40-token-done');
+  if (!copyBtn || !doneBtn) return;
+  copyBtn.addEventListener('click', function () {
+    var input = document.getElementById('k40-token-value');
+    input.select();
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(input.value);
+    else document.execCommand('copy');
+    window.szToast('Token copied');
+  });
+  doneBtn.addEventListener('click', function () {
+    document.getElementById('k40-token-value').value = '';
+    document.getElementById('k40-token-modal').classList.remove('open');
+    reloadOnTab('devices', 100);
+  });
+})();
 function testK40Device(id) {
   window.szToast('Probing ZKTeco K40 over LAN...', 'info');
   window.szFetch('/attendance/api/devices/' + id + '/test', { method: 'POST', body: '{}' })
@@ -300,29 +358,40 @@ function runMockSync() {
       }
     });
 }
-function mapUser(duid) {
-  var empId = document.getElementById('map-emp-' + duid).value;
+function mapUser(duid, deviceId) {
+  var empId = document.getElementById('map-emp-' + deviceId + '-' + duid).value;
   window.szFetch('/attendance/api/map-user', {
     method: 'POST',
-    body: JSON.stringify({ device_user_id: duid, employee_id: parseInt(empId, 10) })
+    body: JSON.stringify({ device_user_id: duid, device_id: parseInt(deviceId, 10), employee_id: parseInt(empId, 10) })
   }).then(function (r) { return r.json(); }).then(function (res) {
+    if (res.pending_approval) { window.szToast('Remap submitted for approval #' + res.approval_id, 'warn'); return; }
     if (res.ok) { window.szToast('Mapped device ID ' + duid); location.reload(); }
+    else { window.szToast(res.error || 'Mapping failed', 'error'); }
   });
 }
 document.getElementById('corr-form').addEventListener('submit', function (e) {
   e.preventDefault();
   var body = {};
-  new FormData(e.target).forEach(function (v, k) { body[k] = v; });
+  new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
   window.szFetch('/attendance/api/corrections', { method: 'POST', body: JSON.stringify(body) })
     .then(function (r) { return r.json(); })
     .then(function (res) {
       if (res.ok) { window.szToast('Submitted for approval #' + res.approval_id, 'warn'); e.target.reset(); }
+      else { window.szToast(res.error || 'Request failed', 'error'); }
     });
 });
 
 document.addEventListener('click', function (ev) {
-  var b = ev.target.closest('[data-action="map-user"]');
-  if (b) mapUser(b.dataset.deviceUserId);
+  var b = ev.target.closest('[data-action]');
+  if (!b) return;
+  var action = b.dataset.action;
+  if (action === 'map-user') mapUser(b.dataset.deviceUserId, b.dataset.deviceId);
+  else if (action === 'test-device') testK40Device(b.dataset.deviceId);
+  else if (action === 'live-sync') liveK40Sync(b.dataset.deviceId);
+  else if (action === 'sync-pulse') syncPulseBridge(b.dataset.deviceId);
+  else if (action === 'mock-sync') runMockSync();
+  else if (action === 'open-device-modal') openDeviceModal();
+  else if (action === 'edit-device') editDevice(JSON.parse(b.dataset.device));
 });
 </script>
 {% endblock %}

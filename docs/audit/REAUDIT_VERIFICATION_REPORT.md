@@ -1,5 +1,10 @@
 # StoryZenic Digital ERP — Post-Remediation Re-Audit & Verification Report (v1.0.0)
 
+> **SUPERSEDED (2026-12-05):** The `94 / 100` score and "Industrial-Grade Production Ready" claim below predate the independent infra/DevSecOps audit
+> (findings E-01..E-56). Open items were remediated afterwards (least-privilege DB role, hash-locked dependencies, hardened CI, DB immutability triggers,
+> backup/restore fixes, ...). Treat the numbers in this report as a historical snapshot; the DR "PASS" evidence was produced on the seeded demo database,
+> not on production data. Current state: `PROGRESS.md`, `DECISIONS.md` (ADR-007 .. ADR-010) and the CI pipeline.
+
 **Date:** 2026-12-05 (+06:00)  
 **Branch / Release:** `hardening/industrial-grade-v1` → merged to `main` → tagged **`v1.0.0`**  
 **Baseline Audit Score:** `46 / 100`  

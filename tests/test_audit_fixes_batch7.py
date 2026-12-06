@@ -14,7 +14,7 @@ from tests.conftest import get_csrf_from_html, login_as
 def test_totp_mfa_setup_enable_login_challenge_and_disable(app, client):
     csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
 
-    r_setup = client.post("/api/auth/mfa/setup", headers={"X-CSRF-Token": csrf_own}, json={})
+    r_setup = client.post("/api/auth/mfa/setup", headers={"X-CSRF-Token": csrf_own}, json={"current_password": "StoryZenic!2026"})
     assert r_setup.status_code == 200
     secret = r_setup.get_json()["secret"]
     assert "otpauth://totp/" in r_setup.get_json()["otpauth_uri"]

@@ -3,13 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="{% block meta_description %}StoryZenic Digital Studio ERP workspace for creator video production, CRM, accounting, payroll, and attendance.{% endblock %}">
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
-  <script>(function(){try{var t=localStorage.getItem('sz-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" data-async-css>
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet"></noscript>
+  <script nonce="{{ csp_nonce }}">(function(){try{var t=localStorage.getItem('sz-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
   {% block extra_head %}{% endblock %}
 </head>
@@ -22,6 +24,7 @@
     {% block content %}{% endblock %}
   </main>
   <script src="{{ url_for('static', filename='js/brand.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/csp-actions.js') }}"></script>
   {% block extra_scripts %}{% endblock %}
 </body>
 </html>

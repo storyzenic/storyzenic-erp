@@ -1,0 +1,30 @@
+# Requires the Caddy build from Dockerfile.caddy (docker-compose.ratelimit.yml override).
+# Copy to ratelimit.caddy to enable (that file is git-ignored). Zones are per client IP.
+route {
+	rate_limit {
+		zone auth {
+			match {
+				path /login /mfa-verify /change-password /api/auth/*
+			}
+			key {http.request.remote.host}
+			events 20
+			window 1m
+		}
+		zone public_forms {
+			match {
+				path /api/public/v1/website/*
+			}
+			key {http.request.remote.host}
+			events 30
+			window 1m
+		}
+		zone api {
+			match {
+				path /api/v1/*
+			}
+			key {http.request.remote.host}
+			events 600
+			window 1m
+		}
+	}
+}

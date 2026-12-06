@@ -1,9 +1,6 @@
 """Phase B/C/D Exit Gate Tests: Frappe/Odoo Modules, Encrypted Integrations Hub, Plugins, MCP & Website Studio."""
 from __future__ import annotations
 
-import hmac
-import hashlib
-import json
 
 from app.automation_engine import process_pending_automation_runs
 from app.db import query_one
@@ -128,13 +125,14 @@ def test_branded_pdfs_and_web_esign_immutability(app, client):
     r_es = client.post("/api/esign/create", headers={"X-CSRF-Token": csrf}, json={"entity_type": "proposal", "entity_id": prop_id})
     assert r_es.status_code == 201
     sign_url = r_es.get_json()["sign_url"]
+    mailbox_code = r_es.get_json()["mailbox_code"]
 
     # Public client signs without ERP login
     client.get("/logout")
     pg = client.get(sign_url)
     assert pg.status_code == 200
     csrf_pub = get_csrf_from_html(pg.get_data(as_text=True))
-    signed = client.post(sign_url, data={"csrf_token": csrf_pub, "signer_name": "Jordan Blake", "signature_note": "Agreed", "decision": "signed"})
+    signed = client.post(sign_url, data={"csrf_token": csrf_pub, "signer_name": "Jordan Blake", "signature_note": "Agreed", "decision": "signed", "mailbox_code": mailbox_code})
     assert signed.status_code == 200
     assert "Jordan Blake" in signed.get_data(as_text=True)
 
@@ -214,7 +212,11 @@ def test_helpdesk_wiki_leave_calendar_and_vendors_po_journal(app, client):
     csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
     assert client.post(f"/vendors/api/purchase-orders/{po_id}/post-bill", headers={"X-CSRF-Token": csrf_acc}, json={}).status_code == 200
     csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
-    assert client.post(f"/vendors/api/purchase-orders/{po_id}/void", headers={"X-CSRF-Token": csrf_own}, json={}).status_code == 200
+    # Creator may not void their own billed PO, and a reason is mandatory (B-27)
+    assert client.post(f"/vendors/api/purchase-orders/{po_id}/void", headers={"X-CSRF-Token": csrf_own}, json={"reason": "Duplicate PO"}).status_code == 403
+    csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
+    assert client.post(f"/vendors/api/purchase-orders/{po_id}/void", headers={"X-CSRF-Token": csrf_acc}, json={}).status_code == 400
+    assert client.post(f"/vendors/api/purchase-orders/{po_id}/void", headers={"X-CSRF-Token": csrf_acc}, json={"reason": "Duplicate PO"}).status_code == 200
 
     tb = client.get("/accounting/api/trial-balance").get_json()
     assert tb["difference"] == "0.00"
@@ -264,7 +266,7 @@ def test_encrypted_integrations_hub_plugins_and_mcp_rbac(app, client):
         owner_id = query_one("SELECT id FROM users WHERE email = 'owner@storyzenic.com'")["id"]
         editor_id = query_one("SELECT id FROM users WHERE email = 'editor@storyzenic.com'")["id"]
 
-    tok_own = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf}, json={"label": "Owner Agent", "user_id": owner_id}).get_json()["token"]
+    tok_own = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf}, json={"label": "Owner Agent", "user_id": owner_id, "current_password": "StoryZenic!2026"}).get_json()["token"]
     tok_ed = client.post("/integrations/api/mcp-tokens", headers={"X-CSRF-Token": csrf}, json={"label": "Editor Agent", "user_id": editor_id}).get_json()["token"]
 
     assert client.post("/api/v1/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}).status_code == 401
@@ -317,4 +319,7 @@ def test_website_studio_cms_public_api_and_lead_conversion(client):
     csrf_bd = login_as(client, "bd@storyzenic.com", "BD!2026")
     conv = client.post(f"/website/api/submissions/{sub_id}/convert-lead", headers={"X-CSRF-Token": csrf_bd}, json={})
     assert conv.status_code == 201
-    assert client.post("/website/api/bridge/indexnow", headers={"X-CSRF-Token": csrf_bd}, json={}).status_code == 200
+    assert client.post("/website/api/bridge/indexnow", headers={"X-CSRF-Token": csrf_bd}, json={}).status_code == 403
+    client.get("/logout")
+    csrf_owner = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    assert client.post("/website/api/bridge/indexnow", headers={"X-CSRF-Token": csrf_owner}, json={}).status_code == 200

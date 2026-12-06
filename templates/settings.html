@@ -119,7 +119,7 @@
               <td>{{ cf.field_type }}</td>
               <td>{{ 'Yes' if cf.is_required else 'No' }}</td>
               <td><span class="br-badge {{ 'ok' if cf.is_active else 'bad' }}">{{ 'ACTIVE' if cf.is_active else 'DISABLED' }}</span></td>
-              <td><button class="br-btn" type="button" onclick="toggleCF({{ cf.id }})">{{ 'Disable' if cf.is_active else 'Enable' }}</button></td>
+              <td><button class="br-btn" type="button" data-click="toggleCF({{ cf.id }})">{{ 'Disable' if cf.is_active else 'Enable' }}</button></td>
             </tr>
             {% else %}
             <tr><td colspan="7" class="sz-empty">No custom fields defined yet.</td></tr>
@@ -182,7 +182,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.querySelectorAll('.sz-set-nav').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-set-nav').forEach(function (b) { b.classList.remove('current'); });

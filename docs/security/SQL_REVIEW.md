@@ -1,0 +1,101 @@
+# Dynamic SQL Review
+
+Scope: every site in `app/` that ruff's bandit rule `S608` (string-built SQL) flags, plus the other places where the executed statement is assembled or chosen at run time.
+Reproduce the list with:
+
+```bash
+ruff check --isolated --select S608 app          # 42 sites; --isolated bypasses the project-wide S608 ignore in pyproject.toml
+```
+
+`tests/test_remediation2_e.py::test_r_e_sql_review_table_matches_ruff_s608` compares the `file:line` locations in section A with that command and fails when they differ, so the table cannot drift silently.
+
+## Result
+**No unsafe SQL site was found.** All 42 flagged sites build the statement only from fixed literals, module-level constants, or fragments selected from fixed literals by program logic;
+every user-influenced value is passed as a bound `%s` parameter. Nothing user-controlled is ever interpolated into the SQL text.
+
+Round 2 (second audit) added or changed these sites relative to the 35 reviewed in round 1: the `_client_scope` fragment (`crm.py`), the consent clause and lead scope in sequence enrolment, `app/crm_journey.py` recipient selection (`CONSENT_OK_SQL`, creator visibility), the attendance register queries, and the `PAY_COST_*`/`DHAKA_TODAY_SQL` constants in `app/analytics_service.py`.
+The former latent risk (two helpers interpolating a caller-supplied table alias) is closed: `open_ar_bdt_sql(alias)` and `lead_visibility_clause(user, alias)` pass the alias through `sql_identifier()` (`app/safe_input.py`), which raises `ValueError` for anything that is not a plain identifier.
+
+Verification method: each site was read in the code as merged in this branch, the origin of every interpolated name was traced (literal, constant, or helper with literal or identifier-validated arguments), and the parameter
+order was compared with the placeholders. Date and range inputs are additionally parsed (`date.fromisoformat`, whitelisted range keys, `int()` casts) before they are bound.
+
+The project-wide `S608` ignore in `pyproject.toml` and the bandit annotations both rely on this document. Every bandit `B608` finding carries `# nosec B608  # <reason>` (the reason is a second comment; words after the test id make bandit log warnings), the committed `.bandit-baseline.json` is empty, and the CI command
+`bandit -q -r app worker.py sync_agent scripts migrate.py seed.py wsgi.py gunicorn.conf.py -ll --baseline .bandit-baseline.json` exits 0. If you add or change a site, add it to the table below, annotate it, and re-run the commands above.
+
+## A. Sites flagged by ruff `S608` (42)
+Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says how values reach the database.
+
+| # | Location | Function | Dynamic part (source) | Values | Why it is safe |
+| :-- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `app/analytics_service.py:33` | `cash_collected_bdt` (payments) | `pay_filter` | `since_date` bound via `%s` | Filter is the literal `"AND payment_date >= %s"` or `""` |
+| 2 | `app/analytics_service.py:37` | `cash_collected_bdt` (refunds) | `cn_filter` | `since_date` bound | Literal `"AND je.entry_date >= %s"` or `""` |
+| 3 | `app/analytics_service.py:51` | `open_ar_bdt_sql` | table alias `{alias}` (parameter) | none | Returns a SQL fragment; the alias goes through `sql_identifier()` (ValueError for non-identifiers) and every caller passes a literal (`"i"`, `"invoices"`). Constant SQL otherwise |
+| 4 | `app/analytics_service.py:156` | `compute_bi_analytics` (MRR) | `fx_lateral.format(ccy="cv.currency")` | none | `fx_lateral` is a module-local string literal; `ccy` is a literal column name |
+| 5 | `app/analytics_service.py:170` | `compute_bi_analytics` (revenue) | `inv_date_filter` | `since_date` bound via `%s` | Filter is either the literal `"AND i.issue_date >= %s"` or `""`, chosen from the whitelisted `date_range` (`7d`/`30d`/`90d`/`ytd`; anything else means no filter) |
+| 6 | `app/analytics_service.py:174` | `compute_bi_analytics` (credit notes) | `inv_date_filter` | `since_date` bound | Same as #5 |
+| 7 | `app/analytics_service.py:186` | `compute_bi_analytics` (bookings) | `fx_lateral.format(ccy="pr.currency")` | none | Same as #4 with a literal column |
+| 8 | `app/analytics_service.py:199` | `compute_bi_analytics` (open AR) | `open_ar_bdt_sql("i")` | none | Literal alias, constant fragment |
+| 9 | `app/analytics_service.py:208` | `compute_bi_analytics` (payouts) | `PAY_COST_SOURCES_SQL`, `pi_date_filter` (built from `PAY_COST_DATE_SQL`) | `since_dt` bound | Module-level string constants (`pi.source_type IN ('project', 'bonus')`, `COALESCE(pi.approved_at, pi.created_at)`); filter is the literal-derived fragment or `""` |
+| 10 | `app/analytics_service.py:215` | `compute_bi_analytics` (production stats) | `deliv_filter` | `since_dt` bound | Literal `"AND d.created_at >= %s"` or `""` |
+| 11 | `app/analytics_service.py:233` | `compute_bi_analytics` (attendance) | `att_filter` | `since_date` bound | Literal `"WHERE work_date >= %s"` or `""` |
+| 12 | `app/analytics_service.py:252` | `compute_bi_analytics` (client profitability) | `inv_date_filter` (twice, second via `.replace("i.", "ci.")` on the literal), `PAY_COST_SOURCES_SQL`, `pi_date_filter`, `d3_filter`, `d4_filter` | `profit_params` = the matching bound values, in placeholder order | All fragments are literals, constants or `""`; `.replace` operates on a literal. Parameter order (inv, inv, pi, deliv, deliv) matches the placeholder order |
+| 13 | `app/analytics_service.py:367` | `compute_bi_analytics` (AR aging) | `DHAKA_TODAY_SQL` (constant, four times), `open_ar_bdt_sql("invoices")` | none | Module-level constant `(NOW() AT TIME ZONE 'Asia/Dhaka')::date`; literal alias |
+| 14 | `app/blueprints/accounting.py:423` | `accounting_home` (invoice totals) | `open_ar_i = open_ar_bdt_sql("i")` | none | Literal alias, constant fragment |
+| 15 | `app/blueprints/accounting.py:460` | `accounting_home` (invoice list) | `open_ar_i` | `per_page`, offset bound (both clamped integers) | Same fragment as #14 |
+| 16 | `app/blueprints/accounting.py:1412` | `api_account_ledger` (totals) | `where` | `params` list (account id from an `<int:...>` route, `date_from`/`date_to` parsed with `date.fromisoformat`) | `where` starts from a literal and appends only the literals `" AND je.entry_date >= %s"` / `" AND je.entry_date <= %s"`; each append adds the matching bound param |
+| 17 | `app/blueprints/accounting.py:1420` | `api_account_ledger` (lines) | `where` | same `params` plus `limit`/`offset` (clamped integers) | Same as #16 |
+| 18 | `app/blueprints/attendance.py:885` | `attendance_home` (devices) | `_DEVICE_PUBLIC_COLUMNS` | none | Module-level constant of column names and one expression (`comm_key <> 0 OR comm_key_encrypted <> ''`); never contains the key material |
+| 19 | `app/blueprints/attendance.py:899` | `attendance_home` (register, count/list/overtime) | `base_where` (`FROM attendance_days ... WHERE ad.work_date BETWEEN %s AND %s` plus optional `scope_sql`) | range dates, `scope_params` (employee id or `-1`), `REGISTER_PAGE_SIZE`/offset | `base_where` is a literal; `scope_sql` is `""` or the literal `" AND ad.employee_id = %s"` chosen by `_is_attendance_manager`; dates come from `date.fromisoformat` via `_query_date`; page is a clamped integer. Three statements share this fragment (the bandit annotations sit on each) |
+| 20 | `app/blueprints/attendance.py:984` | `api_upsert_device` (GET) | `_DEVICE_PUBLIC_COLUMNS` | none | Same constant as #18 |
+| 21 | `app/blueprints/attendance.py:1074` | `api_upsert_device` (update) | `', '.join(sets)` | `params` list in the same order | `sets` is built only from literals (`"name = %s"`, `"ip_address = %s"`, ..., `"comm_key = %s"`, `"comm_key_encrypted = %s"`, `"api_token_hash = %s"`); column names never come from the request; name/IP/port/token are validated before binding |
+| 21 | `app/blueprints/crm.py:86` | `_client_scope` | `{client_alias}` | owner user id bound | Called only with literals (`"c"`, `"cl"`); returns `"TRUE"` for owner/accounts/pm or the EXISTS fragment for BD users |
+| 22 | `app/blueprints/crm.py:106` | `crm_home` (leads) | `lead_where` from `lead_visibility_clause(user, "l")` | `lead_params` (user id) + limit/offset | Returns the literal `"TRUE"` (owner/accounts) or `"(l.owner_id = %s OR l.owner_id IS NULL)"` with the identifier-validated alias; the user id is bound |
+| 23 | `app/blueprints/crm.py:117` | `crm_home` (proposals) | `lead_where` | `lead_params` | Same as #22 |
+| 24 | `app/blueprints/crm.py:136` | `crm_home` (commissions) | `comm_scope` | `comm_params` | One of two literals: `"TRUE"` or `"c.bd_user_id = %s"` (user id bound), chosen by `_is_pipeline_admin(user)` |
+| 25 | `app/blueprints/crm.py:156` | `crm_home` (source summary) | `lead_where` | `lead_params` | Same as #22 |
+| 26 | `app/blueprints/crm.py:183` | `crm_home` (onboarding checklists) | `client_where` from `_client_scope(user, "c")` | `client_params` | Same fragment as #21 with the literal alias `"c"` |
+| 27 | `app/blueprints/crm.py:265` | `api_bulk_assign_leads` | `lead_where` from `_lead_scope("leads")` | `owner_id`, `lead_ids` (list cast to `int`, `= ANY(%s)`), `lead_params` | Literal alias `"leads"`; ids are digit-validated and bound as an array |
+| 28 | `app/blueprints/crm.py:1118` | `api_lead_journey` (converted lead) | `TOUCHPOINT_PUBLIC_COLUMNS`, `client_touch` | `lead_id`, converted client id bound | Module-level constant column list (no tracking tokens or metadata); `client_touch` is one of two literals chosen by `_is_pipeline_admin` |
+| 29 | `app/blueprints/crm.py:1130` | `api_lead_journey` (lead only) | `TOUCHPOINT_PUBLIC_COLUMNS` | `lead_id` bound | Same constant as #28 |
+| 30 | `app/blueprints/crm.py:1393` | `api_enroll_sequence` | `lead_where` from `_lead_scope("leads")` (the consent clause is part of the literal) | `sequence_id`, lead id (digit-validated), `lead_params` | Literal alias; all values bound; the consent predicate (`consent_confirmed_at IS NOT NULL OR email_unverified = FALSE`) is literal SQL |
+| 31 | `app/blueprints/crm.py:1446` | `api_toggle_onboarding_step` | `client_where` from `_client_scope(user, "cl")` | acting user id, item id, `client_params` | Literal alias `"cl"`; values bound |
+| 32 | `app/blueprints/production.py:76` | `production_board` (count) | `where_clause` | `params` (employee id, or `-1`) | `""` or the literal `"WHERE d.assigned_editor_id = %s"` chosen from the viewer's designation |
+| 33 | `app/blueprints/production.py:84` | `production_board` (list) | `where_clause` | `params` + `per_page`/offset (clamped integers) | Same as #32 |
+| 34 | `app/calendar_sync.py:670` | `_upsert_external_events` | `conflict` | row tuples via `executemany` | One of two literal `ON CONFLICT (...)` clauses selected by `feed_id is None` |
+| 35 | `app/crm_journey.py:390` | `_recipient_base_query` (active clients) | `not_suppressed.format(col=...)`, `already.format(col=...)` | `campaign_id`, `CAMPAIGN_MAX_ATTEMPTS` bound when present | `not_suppressed` and `already` are literals (the latter or `""`); `col` is a literal column (`c.primary_email`). The caller-supplied `segment` is only compared (`if seg == ...`), never interpolated; non-admin creators get a constant `WHERE FALSE` query |
+| 36 | `app/crm_journey.py:415` | `_recipient_base_query` (leads) | `where_extra` (literal chosen by `seg`), `CONSENT_OK_SQL` (module constant), `not_suppressed`/`already` with `col='l.contact_email'`, `vis_sql` from `lead_visibility_clause(creator, "l")` | creator id and `campaign_id` bound when present | Every `where_extra` branch is a literal and unknown segments fall into the default literal branch; `vis_sql` is `"TRUE"` or the visibility literal with the validated alias |
+| 37 | `app/crm_journey.py:438` | `_select_campaign_recipients` | `base` (the statement returned by `_recipient_base_query`, #35/#36) | `params` returned with it, plus `LIMIT %s` (int) | `base` is built only from the fragments reviewed above; the outer `SELECT * FROM (...) q ORDER BY sort_id DESC` is a literal |
+| 38 | `app/crm_journey.py:466` | `_count_campaign_recipients` | `base` and the literal `extra` filter | `params`, `campaign_id`, `skip_failed_since` bound | Same `base` as #37; `extra` is a literal `WHERE NOT EXISTS (...)` or `""` |
+| 39 | `app/mcp_server.py:312` | `_run_mcp_tool` (`list_leads`) | `where` from `lead_visibility_clause(user, "l")` | `params` (user id), `limit`/`offset` from `bounded_int` | Literal alias; limits are clamped integers (<= 50) |
+| 40 | `app/mcp_server.py:341` | `_run_mcp_tool` (`get_production_board`) | `where` joined from `"d.assigned_editor_id = %s"` and `"d.stage = %s"` | employee id, stage, limit, offset bound | Clauses are literals; `stage` is additionally checked against `STAGE_KEYS` and bound, not interpolated |
+| 41 | `app/mcp_server.py:355` | `_run_mcp_tool` (`get_sla_risks`) | `editor_clause` | employee id bound, limit/offset clamped | `""` or the literal `"AND d.assigned_editor_id = %s"` |
+
+## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
+These execute a variable or compose the statement another way, so the rule does not see them. All were read.
+
+| Location | What varies | Verdict |
+| :--- | :--- | :--- |
+| `app/db.py` (`db_cursor`) | `SAVEPOINT {sp_name}` with `sp_name = f"sz_sp_{depth}"` | Safe: `depth` is an internal integer counter; savepoint names cannot be bound as parameters |
+| `migrate.py` | executes the text of `migrations/*.sql` | Trusted, version-controlled files; the checksum of every applied file is recorded and verified (drift is an error, with one documented superseded digest for `025`). Not reachable from requests |
+| `app/blueprints/core.py` (command-palette search, `cf_sql`) | fixed literal `AND ...` clause appended when the viewer is an editor | Safe: literal concatenation only; the search text (`like`), entity types and employee id are bound (`ILIKE %s`, `= ANY(%s)`) |
+| `app/blueprints/core.py` (`_count_if`) | SQL passed as an argument | Safe: all callers pass literals |
+| `app/calendar_sync.py` (`_reconcile_stale`) | appends the literal `" AND start_at >= %s AND start_at <= %s"` | Safe: literal fragment, params appended together |
+| `app/crm_journey.py`, `app/audit.py`, `app/blueprints/accounting.py` | `sql` held in a local variable | Safe: each `sql` is a literal defined a few lines above with `%s` placeholders |
+| `app/blueprints/accounting.py` (`_subscription_update_sql`) | `psycopg.sql` composition: `pg_sql.Identifier(col)` for each updated column | Safe: identifiers are quoted by psycopg and the keys come only from the validated field allow-list in `_parse_subscription_fields`; values bound |
+| `worker.py` (`_purge`, retention jobs, outbox/automation statements) | `DELETE ... FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE {where_sql} LIMIT %s)` | Safe: `table` must be in the `PURGEABLE_TABLES` allow-list (checked before use), `where_sql` is a code literal, retention windows reach SQL only as integers bound into `make_interval(days => %s)` (`_retention_days` casts with `int()`); the two `nosec B608` sites are annotated |
+| `app/rate_limit.py`, `app/throttle.py` | none | All statements are literals with bound values (`make_interval(secs => %s)`) |
+| `app/blueprints/settings_api.py` | statement chosen from `_ENTITY_EXISTS_SQL` / `_EDITOR_SCOPED_SQL` by `entity_type` | Safe: dictionaries of literals; the key is validated by the route before lookup and ids are bound |
+| `app/entity_access.py` (`can_access_entity`) | statement chosen from `_LEAD_SCOPE_SQL` / `_EDITOR_SCOPE_SQL` by `entity_type` | Safe: dictionaries of literals, unknown types match no entry; ids and the editor's employee id are bound |
+| `scripts/reencrypt_vault.py` | `psycopg.sql.SQL(...).format(sql.Identifier(table), sql.Identifier(column))` | Safe: table/column names come from the module-level `TARGETS` tuple and are quoted as identifiers; values bound |
+| `scripts/setup_dml_role.sql` | `format('... %I ... %L', :'app_role', :'app_pw')`, REVOKE list built from `pg_tables`/`pg_trigger` | Safe: identifiers and the password are quoted with `%I`/`%L`; values come from `APP_DB_USER`/`APP_DB_PASSWORD` set by the operator, and the script refuses superusers and the owner role; table names come from the catalog |
+| `scripts/restore_test.sh` | `DROP/CREATE DATABASE $SCRATCH_DB` | Safe: `SCRATCH_DB` is the constant `storyzenic_restore_test` |
+| `tests/conftest.py` | `DROP/CREATE DATABASE "<name>"`, column list | Test-only; the name is gated by `assert_safe_test_database` (must contain `test`, local host) |
+| `seed.py`, `scripts/create_admin.py`, `sync_agent/` | none found | All statements use literals with `%s` placeholders (no f-strings in `execute`) |
+
+## C. Reviewer checklist for new SQL
+1. Values always use `%s` placeholders and a parameter tuple; never f-strings, `%` formatting, `.format` or `+` for values.
+2. Identifiers (table, column, alias, sort key) come from a literal, a module constant or a `dict`/allow-list lookup, never from the request. Alias parameters go through `sql_identifier()` and are called with literals.
+3. Optional filters: append literal fragments with their matching parameters in the same branch (`where += " AND x = %s"; params.append(x)`).
+4. `LIMIT`/`OFFSET` are bound and clamped integers.
+5. Never `DELETE`/`TRUNCATE` financial history: the runtime DB role cannot, and the triggers will refuse.
+6. Add the site to section A, put `# nosec B608  # <reason>` on the line bandit reports (the last line of a multi-line string), and re-run `ruff check --isolated --select S608 app` and the bandit CI command so the counts stay in sync.

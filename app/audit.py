@@ -1,13 +1,12 @@
 """Immutable audit logging and notification helpers."""
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from flask import g, has_request_context, request
 from psycopg.types.json import Jsonb
 
-from app.db import db_cursor
+from app.db import db_cursor, query_one
 
 
 def log_audit(
@@ -27,6 +26,13 @@ def log_audit(
         if user:
             actor_id = user["id"]
             actor_email = user["email"]
+    if actor_id is not None and not actor_email and has_request_context():
+        user = getattr(g, "current_user", None)
+        if user and user["id"] == actor_id:
+            actor_email = user["email"]
+    if actor_id is not None and not actor_email:
+        found = query_one("SELECT email FROM users WHERE id = %s", (actor_id,))
+        actor_email = found["email"] if found else None
     ip_addr = request.remote_addr or "" if has_request_context() else ""
     email = actor_email or "system"
 

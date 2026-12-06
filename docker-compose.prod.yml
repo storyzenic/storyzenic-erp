@@ -1,100 +1,215 @@
+# PRODUCTION stack. Never use docker-compose.yml (dev) on a server.
+#
+# Startup order:  postgres -> migrate (schema owner, one-shot) -> db-roles (one-shot, idempotent DML role)
+#                 -> app -> worker, caddy
+# `app` and `worker` connect as the least-privilege role ${APP_DB_USER:-storyzenic_app} (no DDL, no trigger
+# disable, no DELETE on financial history). Only `migrate`, `db-roles` and backups use the owner role.
+# `.env` is injected into app/worker via env_file so the owner variables (POSTGRES_USER/POSTGRES_PASSWORD) are
+# explicitly blanked in their `environment:` block (it overrides env_file): the runtime containers never hold the
+# schema-owner credentials. Do NOT remove the blanking; tests/test_remediation2_e.py enforces it.
+# Upgrade/rollback procedure: DEPLOY_VPS.md section "Release, upgrade and rollback".
+
 x-logging: &default-logging
   driver: "json-file"
   options:
     max-size: "10m"
     max-file: "5"
 
+x-hardening: &hardening
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 45s
+
+x-owner-db-url: &owner-db-url postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+
+x-app-image: &app-build
+  context: .
+  dockerfile: Dockerfile
+  target: runtime
+
 services:
   postgres:
-    image: postgres:16.6-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     restart: unless-stopped
     logging: *default-logging
+    <<: *hardening
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     volumes:
       - pgdata:/var/lib/postgresql/data
+    mem_limit: ${POSTGRES_MEM_LIMIT:-3g}
+    pids_limit: 512
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 20s
+
+  migrate:
+    build: *app-build
+    image: storyzenic-erp:${RELEASE:-local}
+    restart: "no"
+    logging: *default-logging
+    <<: *hardening
+    env_file:
+      - .env
+    environment:
+      FLASK_ENV: production
+      DATABASE_URL: *owner-db-url
+      MIGRATE_DATABASE_URL: *owner-db-url
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set (password of the runtime DML role)}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-c", "python scripts/preflight_env.py && python migrate.py"]
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  db-roles:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    restart: "no"
+    logging: *default-logging
+    <<: *hardening
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      PGUSER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      APP_DB_USER: ${APP_DB_USER:-storyzenic_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set (password of the runtime DML role)}
+    volumes:
+      - ./scripts/setup_dml_role.sql:/setup_dml_role.sql:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/setup_dml_role.sql"]
 
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: *app-build
+    image: storyzenic-erp:${RELEASE:-local}
     restart: unless-stopped
     logging: *default-logging
+    <<: *hardening
     env_file:
       - .env
     environment:
       FLASK_ENV: production
       ALLOW_MOCK_OAUTH: "false"
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      ALLOW_MOCK_ATTENDANCE: "0"
+      ALLOW_INSECURE_DEV: "0"
+      ALLOW_SEED_HOST: "0"
+      ZK_ALLOW_LOOPBACK: "0"
+      ZKTECO_PULSE_ALLOW_HTTP_KEY: "0"
       SESSION_COOKIE_SECURE: "1"
       TRUST_PROXY: "1"
       ENCRYPT_EMPLOYEE_BANK_PII: "1"
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DATABASE_URL: postgresql://${APP_DB_USER:-storyzenic_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      MIGRATE_DATABASE_URL: ""
     # Bound internal-only behind Caddy (no 0.0.0.0:5050 host port bypass)
     expose:
       - "5000"
     depends_on:
       postgres:
         condition: service_healthy
-    command:
-      [
-        "sh",
-        "-c",
-        "python migrate.py && exec gunicorn --bind 0.0.0.0:5000 --workers 4 --threads 4 --worker-tmp-dir /dev/shm --timeout 60 --access-logfile - --error-logfile - wsgi:app",
-      ]
+      migrate:
+        condition: service_completed_successfully
+      db-roles:
+        condition: service_completed_successfully
+    command: ["gunicorn", "-c", "gunicorn.conf.py", "wsgi:app"]
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: ${APP_MEM_LIMIT:-2g}
+    pids_limit: 512
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5000/healthz || exit 1"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=4)"]
       interval: 15s
       timeout: 5s
       retries: 5
+      start_period: 60s
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: *app-build
+    image: storyzenic-erp:${RELEASE:-local}
     restart: unless-stopped
     logging: *default-logging
+    <<: *hardening
     env_file:
       - .env
     environment:
       FLASK_ENV: production
       ALLOW_MOCK_OAUTH: "false"
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      ALLOW_MOCK_ATTENDANCE: "0"
+      ALLOW_INSECURE_DEV: "0"
+      ALLOW_SEED_HOST: "0"
+      ZK_ALLOW_LOOPBACK: "0"
+      ZKTECO_PULSE_ALLOW_HTTP_KEY: "0"
+      DATABASE_URL: postgresql://${APP_DB_USER:-storyzenic_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      MIGRATE_DATABASE_URL: ""
     depends_on:
       postgres:
         condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
       app:
         condition: service_healthy
     command: ["python", "worker.py"]
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: ${WORKER_MEM_LIMIT:-768m}
+    pids_limit: 128
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/worker_healthy && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/worker_healthy) )) -lt 300 ]"]
+      test: ["CMD", "python", "scripts/worker_healthcheck.py"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 90s
 
   caddy:
-    image: caddy:2.9.1-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     logging: *default-logging
-    env_file:
-      - .env
+    <<: *hardening
     environment:
-      APP_DOMAIN: ${APP_DOMAIN:-app.storyzenic.com}
-      PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:-storyzenic.com}
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN must be set}
+      PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:?PUBLIC_SITE_DOMAIN must be set}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set (mailbox that receives Let's Encrypt expiry notices)}
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/conf.d:/etc/caddy/conf.d:ro
       - caddy_data:/data
       - caddy_config:/config
+    mem_limit: 256m
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       app:
         condition: service_healthy

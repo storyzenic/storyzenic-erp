@@ -2,21 +2,68 @@
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import re
 import time
-import re
 
-from flask import Blueprint, abort, g, jsonify, make_response, render_template, request
+from flask import Blueprint, abort, g, redirect, jsonify, make_response, render_template, request
 from psycopg.types.json import Jsonb
 
 from app.adapters import WebsiteBridgeAdapter
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
+from app.rate_limit import hit as rate_hit
 from app.rbac import has_permission, require_module
+from app.safe_input import (
+    ValidationError,
+    bounded_int,
+    clean_email,
+    clean_text,
+    client_ip_bucket,
+    ip_limits_disabled,
+    json_body,
+    register_input_error_handlers,
+    safe_http_url,
+)
+from app.site_urls import app_base_url, is_production, public_site_url
 from app.utils import utc_now
 
+logger = logging.getLogger("storyzenic.website")
+
 website_bp = Blueprint("website", __name__)
+register_input_error_handlers(website_bp)
+
+
+def _compute_asset_version() -> str:
+    """Content fingerprint of the css/js assets so long-lived caches pick up fixed files after a deploy."""
+    import hashlib
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent.parent / "static"
+    digest = hashlib.sha256()
+    for sub in ("css", "js"):
+        folder = root / sub
+        if folder.is_dir():
+            for f in sorted(folder.rglob("*")):
+                if f.is_file():
+                    digest.update(f.name.encode())
+                    digest.update(f.read_bytes())
+    return digest.hexdigest()[:10]
+
+
+ASSET_VERSION = _compute_asset_version()
+
+
+@website_bp.app_url_defaults
+def _version_static_assets(endpoint: str, values: dict) -> None:
+    filename = str(values.get("filename") or "")
+    if endpoint == "static" and "v" not in values and filename.endswith((".css", ".js")):
+        values["v"] = ASSET_VERSION
+
+SECTION_TYPES = ("hero", "metrics", "portfolio", "creators", "services", "process", "testimonials", "faq", "cta", "footer")
+SECTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+MAX_SECTIONS = 30
 
 DEFAULT_SECTIONS = [
     {"id": "hero", "type": "hero", "title": "Stories Cut to Hold Attention.", "subtitle": "Dedicated post-production studio for YouTubers, agencies, and SaaS brands.", "enabled": True},
@@ -55,6 +102,42 @@ DEFAULT_ANIMATION = {
 }
 
 
+def validate_sections(raw, strict: bool = True) -> list[dict]:
+    """Return a clean list of section dicts. strict=True raises ValidationError; otherwise bad entries are dropped."""
+    if not isinstance(raw, list):
+        if strict:
+            raise ValidationError("sections_json must be a list")
+        return []
+    if strict and len(raw) > MAX_SECTIONS:
+        raise ValidationError(f"sections_json may contain at most {MAX_SECTIONS} sections")
+    out: list[dict] = []
+    for sec in raw[:MAX_SECTIONS]:
+        try:
+            if not isinstance(sec, dict):
+                raise ValidationError("Each section must be an object")
+            sid = sec.get("id")
+            if not isinstance(sid, str) or not SECTION_ID_RE.match(sid):
+                raise ValidationError("Section id must match [a-z0-9_-]{1,40}")
+            stype = sec.get("type")
+            if stype not in SECTION_TYPES:
+                raise ValidationError("Unknown section type")
+            clean = {
+                "id": sid,
+                "type": stype,
+                "enabled": bool(sec.get("enabled", True)),
+                "title": clean_text(sec.get("title"), 300, keep_newlines=False),
+                "subtitle": clean_text(sec.get("subtitle"), 300, keep_newlines=False),
+            }
+            if sec.get("_edited") is True:
+                clean["_edited"] = True
+        except ValidationError:
+            if strict:
+                raise
+            continue
+        out.append(clean)
+    return out
+
+
 def _hydrated_settings(row: dict | None, use_draft: bool = False) -> dict:
     base = dict(row or {})
     if use_draft and isinstance(base.get("draft_state_json"), dict) and base["draft_state_json"]:
@@ -63,9 +146,9 @@ def _hydrated_settings(row: dict | None, use_draft: bool = False) -> dict:
             if k in d and d[k] is not None:
                 base[k] = d[k]
 
-    if not base.get("sections_json"):
-        base["sections_json"] = copy.deepcopy(DEFAULT_SECTIONS)
-    if base.get("hero_headline") and isinstance(base["sections_json"], list):
+    clean_sections = validate_sections(base.get("sections_json"), strict=False)
+    base["sections_json"] = clean_sections or copy.deepcopy(DEFAULT_SECTIONS)
+    if base.get("hero_headline"):
         for sec in base["sections_json"]:
             if sec.get("id") == "hero" and not sec.get("_edited"):
                 sec["title"] = base["hero_headline"]
@@ -86,8 +169,29 @@ def _hydrated_settings(row: dict | None, use_draft: bool = False) -> dict:
 
 _SITE_CACHE: dict[str, tuple[float, str]] = {}
 _SITE_CACHE_TTL_SEC = 60.0
+_SITE_NONCE_PLACEHOLDER = "__SZ_CSP_NONCE__"
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
 _SAFE_EASINGS = {"ease", "ease-in", "ease-out", "ease-in-out", "linear", "cubic-bezier(0.22, 1, 0.36, 1)", "cubic-bezier(0.16, 1, 0.3, 1)"}
+
+
+_CREATOR_IDENTITY_FIELDS = ("handle", "channel_url", "avatar_url", "thumbnail_url", "video_url")
+
+
+def _public_creators() -> list[dict]:
+    rows = query_all(
+        "SELECT id, name, handle, channel_url, avatar_url, metric, metric_label, niche, summary, "
+        "thumbnail_url, video_url, is_anonymous, sort_order "
+        "FROM website_creators WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC"
+    )
+    out = []
+    for row in rows:
+        item = dict(row)
+        if item.get("is_anonymous"):
+            item["name"] = "Confidential partner"
+            for key in _CREATOR_IDENTITY_FIELDS:
+                item[key] = ""
+        out.append(item)
+    return out
 
 
 def _invalidate_site_cache() -> None:
@@ -147,36 +251,38 @@ def _sanitize_animation(anim: dict) -> dict:
 
 
 def _safe_site_url(url: str, fallback: str = "/contact") -> str:
-    from app.utils import is_valid_external_link
-    u = (url or "").strip()
-    if not u:
+    u = url.strip() if isinstance(url, str) else ""
+    if not u or re.search(r"[\x00-\x20\x7f\\]", u):
         return fallback
-    if u.startswith("/") and not u.startswith("//") and "\\" not in u:
-        return u[:300]
-    if is_valid_external_link(u):
-        return u[:500]
-    return fallback
+    if u.startswith("/") and not u.startswith("//") and len(u) <= 300:
+        return u
+    return safe_http_url(u) or fallback
 
 
 def _allowed_origins() -> set[str]:
-    raw = os.environ.get("ALLOWED_ORIGINS") or "http://localhost:5050,http://127.0.0.1:5050,https://app.storyzenic.com,https://storyzenic.com,https://www.storyzenic.com"
-    return {o.strip().rstrip("/") for o in raw.split(",") if o.strip()}
+    raw = os.environ.get("ALLOWED_ORIGINS")
+    if raw:
+        return {o.strip().rstrip("/") for o in raw.split(",") if o.strip()}
+    origins = {public_site_url(), app_base_url()}
+    if not is_production():
+        origins |= {"http://localhost:5050", "http://127.0.0.1:5050"}
+    return origins
 
 
 def _with_cors(resp):
     origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    resp.headers["Vary"] = "Origin"
     if not origin:
-        resp.headers["Access-Control-Allow-Origin"] = (os.environ.get("PUBLIC_SITE_URL") or "https://storyzenic.com").rstrip("/")
+        resp.headers["Access-Control-Allow-Origin"] = public_site_url()
     elif origin in _allowed_origins():
         resp.headers["Access-Control-Allow-Origin"] = origin
-        resp.headers["Vary"] = "Origin"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return resp
 
 
 # ---------------------------------------------------------------------------
-# Same-Server Public Website (/site & storyzenic.com)
+# Same-Server Public Website (/site)
 # ---------------------------------------------------------------------------
 @website_bp.route("/site")
 def public_site():
@@ -191,13 +297,13 @@ def public_site():
     if not use_draft:
         cached = _SITE_CACHE.get("html")
         if cached and cached[1] == db_ver and (time.monotonic() - cached[0]) < _SITE_CACHE_TTL_SEC:
-            resp = make_response(cached[2])
+            resp = make_response(cached[2].replace(_SITE_NONCE_PLACEHOLDER, g.csp_nonce))
             resp.headers["Cache-Control"] = "public, max-age=60"
             return resp
 
     settings = _hydrated_settings(raw_settings, use_draft=use_draft)
     projects = query_all("SELECT * FROM website_projects WHERE status = 'published' ORDER BY is_featured DESC, sort_order ASC, id DESC")
-    creators = query_all("SELECT * FROM website_creators WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC")
+    creators = _public_creators()
     services = query_all("SELECT * FROM website_services WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC")
     testimonials = query_all("SELECT * FROM website_testimonials WHERE is_active = TRUE ORDER BY sort_order ASC, id DESC")
     html = render_template(
@@ -208,25 +314,29 @@ def public_site():
         services=services,
         testimonials=testimonials,
         is_preview=use_draft,
+        csp_nonce=g.csp_nonce if use_draft else _SITE_NONCE_PLACEHOLDER,
     )
     if not use_draft:
         _SITE_CACHE["html"] = (time.monotonic(), db_ver, html)
-        resp = make_response(html)
+        resp = make_response(html.replace(_SITE_NONCE_PLACEHOLDER, g.csp_nonce))
         resp.headers["Cache-Control"] = "public, max-age=60"
         return resp
-    return html
+    resp = make_response(html)
+    resp.headers["Cache-Control"] = "private, no-store"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
 
 
 @website_bp.route("/robots.txt")
 def robots_txt():
-    pub = (os.environ.get("PUBLIC_SITE_URL") or "https://storyzenic.com").rstrip("/")
+    pub = public_site_url()
     body = f"User-agent: *\nAllow: /site\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: {pub}/sitemap.xml\n"
     return make_response(body, 200, {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600"})
 
 
 @website_bp.route("/sitemap.xml")
 def sitemap_xml():
-    pub = (os.environ.get("PUBLIC_SITE_URL") or "https://storyzenic.com").rstrip("/")
+    pub = public_site_url()
     urls = [f"{pub}/", f"{pub}/site"]
     items = "".join(f"<url><loc>{u}</loc><changefreq>weekly</changefreq></url>" for u in urls)
     xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{items}</urlset>'
@@ -235,14 +345,15 @@ def sitemap_xml():
 
 @website_bp.route("/llms.txt")
 def llms_txt():
-    pub = (os.environ.get("PUBLIC_SITE_URL") or "https://storyzenic.com").rstrip("/")
+    pub = public_site_url()
     raw = query_one("SELECT seo_title, seo_description, contact_email FROM website_settings WHERE id = 1") or {}
     body = (
         f"# {raw.get('seo_title') or 'StoryZenic Digital'}\n\n"
         f"> {raw.get('seo_description') or 'High-retention video post-production studio for creators and brands.'}\n\n"
-        f"- Website: {pub}/site\n"
-        f"- Contact: {raw.get('contact_email') or 'hello@storyzenic.com'}\n"
-        f"- Sitemap: {pub}/sitemap.xml\n"
+        "## Studio Links\n\n"
+        f"- [Website]({pub}/site): StoryZenic Digital creator and brand post-production studio\n"
+        f"- [Sitemap]({pub}/sitemap.xml): Public XML sitemap\n"
+        + (f"- Contact: {raw.get('contact_email')}\n" if raw.get("contact_email") else "")
     )
     return make_response(body, 200, {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600"})
 
@@ -286,56 +397,79 @@ def website_visual_editor():
     return render_template("website_editor.html", settings=settings, revisions=revisions)
 
 
+HERO_TEXT_LIMITS = {
+    "hero_eyebrow": 120,
+    "hero_headline": 200,
+    "hero_subheadline": 400,
+    "primary_cta_label": 80,
+    "announcement_banner": 300,
+}
+
+
+def _clean_site_payload(data: dict) -> dict:
+    """Validate the editable website fields present in ``data``; unknown keys are ignored."""
+    out: dict = {}
+    for key, limit in HERO_TEXT_LIMITS.items():
+        if data.get(key) is not None:
+            out[key] = clean_text(data[key], limit, keep_newlines=False)
+    if data.get("primary_cta_url") is not None:
+        out["primary_cta_url"] = _safe_site_url(data["primary_cta_url"], fallback="/contact")
+    if data.get("default_theme") is not None:
+        out["default_theme"] = data["default_theme"] if data["default_theme"] in ("dark", "light") else "dark"
+    if data.get("sections_json") is not None:
+        out["sections_json"] = validate_sections(data["sections_json"], strict=True)
+    for key, sanitizer in (("style_json", _sanitize_style), ("animation_json", _sanitize_animation)):
+        if data.get(key) is not None:
+            if not isinstance(data[key], dict):
+                raise ValidationError(f"{key} must be an object")
+            out[key] = sanitizer(data[key])
+    return out
+
+
 @website_bp.route("/website/api/editor/draft", methods=["POST"])
 @require_module("website", "edit")
 def api_save_website_draft():
-    data = request.get_json(silent=True) or {}
-    draft = {
-        "hero_eyebrow": data.get("hero_eyebrow"),
-        "hero_headline": data.get("hero_headline"),
-        "hero_subheadline": data.get("hero_subheadline"),
-        "primary_cta_label": data.get("primary_cta_label"),
-        "primary_cta_url": data.get("primary_cta_url"),
-        "announcement_banner": data.get("announcement_banner"),
-        "default_theme": data.get("default_theme", "dark"),
-        "sections_json": data.get("sections_json"),
-        "style_json": data.get("style_json"),
-        "animation_json": data.get("animation_json"),
-    }
-    clean_draft = {k: v for k, v in draft.items() if v is not None}
+    data = json_body()
+    clean_draft = _clean_site_payload(data)
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT draft_state_json FROM website_settings WHERE id = 1 FOR UPDATE")
+        row = cur.fetchone() or {}
+        existing = row.get("draft_state_json") if isinstance(row.get("draft_state_json"), dict) else {}
+        merged_draft = {**existing, **clean_draft}
+        merged_draft.setdefault("default_theme", "dark")
         cur.execute(
             "UPDATE website_settings SET draft_state_json = %s, updated_by = %s, updated_at = %s WHERE id = 1 RETURNING id",
-            (Jsonb(clean_draft), g.current_user["id"], utc_now()),
+            (Jsonb(merged_draft), g.current_user["id"], utc_now()),
         )
-    log_audit("website_draft_saved", "website_settings", 1, new_data={"keys": sorted(list(clean_draft.keys()))})
-    return jsonify({"ok": True, "draft": clean_draft})
+        log_audit("website_draft_saved", "website_settings", 1, new_data={"keys": sorted(clean_draft.keys())}, cur=cur)
+    return jsonify({"ok": True, "draft": merged_draft})
 
 
 @website_bp.route("/website/api/editor/publish", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_publish_website():
-    data = request.get_json(silent=True) or {}
-    raw = query_one("SELECT * FROM website_settings WHERE id = 1")
-    merged = _hydrated_settings(raw, use_draft=True)
-    for k in ("hero_eyebrow", "hero_headline", "hero_subheadline", "primary_cta_label", "primary_cta_url", "announcement_banner", "default_theme", "sections_json", "style_json", "animation_json"):
-        if k in data and data[k] is not None:
-            merged[k] = data[k]
-    if data.get("hero_headline") and isinstance(merged.get("sections_json"), list):
-        for sec in merged["sections_json"]:
-            if sec.get("id") == "hero":
-                sec["title"] = data["hero_headline"]
-
-    note = (data.get("note") or "Published from Visual Canvas").strip()
+    data = json_body()
+    payload = _clean_site_payload(data)
+    note = clean_text(data.get("note") or "Published from Visual Canvas", 300, keep_newlines=False)
     now = utc_now()
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM website_settings WHERE id = 1 FOR UPDATE")
+        raw = cur.fetchone()
+        merged = _hydrated_settings(raw, use_draft=True)
+        merged.update(payload)
+        if data.get("hero_headline") and isinstance(merged.get("sections_json"), list):
+            for sec in merged["sections_json"]:
+                if sec.get("id") == "hero":
+                    sec["title"] = merged["hero_headline"]
+        staged = raw.get("draft_state_json") if isinstance(raw.get("draft_state_json"), dict) else {}
+        changed_keys = sorted(k for k in (set(staged) | set(payload)) if merged.get(k) != raw.get(k))
         cur.execute(
             """
             UPDATE website_settings
             SET hero_eyebrow = %s, hero_headline = %s, hero_subheadline = %s,
                 primary_cta_label = %s, primary_cta_url = %s, announcement_banner = %s,
                 default_theme = %s, sections_json = %s, style_json = %s, animation_json = %s,
-                updated_by = %s, updated_at = %s
+                draft_state_json = '{}'::jsonb, updated_by = %s, updated_at = %s
             WHERE id = 1
             RETURNING *
             """,
@@ -348,8 +482,8 @@ def api_publish_website():
                 merged.get("announcement_banner", ""),
                 merged.get("default_theme", "dark"),
                 Jsonb(merged["sections_json"]),
-                Jsonb(merged["style_json"]),
-                Jsonb(merged["animation_json"]),
+                Jsonb(_sanitize_style(merged.get("style_json") or {})),
+                Jsonb(_sanitize_animation(merged.get("animation_json") or {})),
                 g.current_user["id"],
                 now,
             ),
@@ -375,12 +509,17 @@ def api_publish_website():
         )
         rev = cur.fetchone()
     _invalidate_site_cache()
-    log_audit("website_published", "website_revision", rev["id"], new_data={"version": rev["version_number"], "note": note})
-    return jsonify({"ok": True, "version": rev["version_number"], "settings": updated})
+    log_audit(
+        "website_published",
+        "website_revision",
+        rev["id"],
+        new_data={"version": rev["version_number"], "note": note, "changed_keys": changed_keys, "staged_keys": sorted(staged)},
+    )
+    return jsonify({"ok": True, "version": rev["version_number"], "settings": updated, "changed_keys": changed_keys})
 
 
 @website_bp.route("/website/api/revisions/<int:rev_id>/rollback", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_rollback_revision(rev_id: int):
     rev = query_one("SELECT * FROM website_revisions WHERE id = %s", (rev_id,))
     if not rev:
@@ -394,7 +533,7 @@ def api_rollback_revision(rev_id: int):
             SET hero_eyebrow = %s, hero_headline = %s, hero_subheadline = %s,
                 primary_cta_label = %s, primary_cta_url = %s, announcement_banner = %s,
                 default_theme = %s, sections_json = %s, style_json = %s, animation_json = %s,
-                updated_by = %s, updated_at = %s
+                draft_state_json = '{}'::jsonb, updated_by = %s, updated_at = %s
             WHERE id = 1
             RETURNING *
             """,
@@ -406,9 +545,9 @@ def api_rollback_revision(rev_id: int):
                 snap.get("primary_cta_url", "/contact"),
                 snap.get("announcement_banner", ""),
                 snap.get("default_theme", "dark"),
-                Jsonb(snap.get("sections_json") or DEFAULT_SECTIONS),
-                Jsonb(snap.get("style_json") or DEFAULT_STYLE),
-                Jsonb(snap.get("animation_json") or DEFAULT_ANIMATION),
+                Jsonb(validate_sections(snap.get("sections_json"), strict=False) or DEFAULT_SECTIONS),
+                Jsonb(_sanitize_style(snap.get("style_json") or {})),
+                Jsonb(_sanitize_animation(snap.get("animation_json") or {})),
                 g.current_user["id"],
                 now,
             ),
@@ -424,13 +563,57 @@ def api_rollback_revision(rev_id: int):
     return jsonify({"ok": True, "restored_version": rev["version_number"]})
 
 
+def _clean_social_links(raw) -> dict:
+    if raw in (None, ""):
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 20:
+        raise ValidationError("social_links_json must be an object with at most 20 entries")
+    out: dict[str, str] = {}
+    for key, val in raw.items():
+        label = clean_text(key, 40, keep_newlines=False)
+        url = safe_http_url(val)
+        if label and url:
+            out[label] = url
+    return out
+
+
+LIVE_SETTINGS_DRAFT_KEYS = (
+    "hero_eyebrow", "hero_headline", "hero_subheadline", "primary_cta_label", "primary_cta_url",
+    "announcement_banner", "default_theme",
+)
+
+
 @website_bp.route("/website/api/settings", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_save_website_settings():
-    data = request.get_json(silent=True) or {}
-    theme = data.get("default_theme", "dark")
-    if theme not in ("dark", "light"):
-        theme = "dark"
+    data = json_body()
+    current = query_one("SELECT * FROM website_settings WHERE id = 1")
+    if not current:
+        return jsonify({"error": "Website settings are not initialised"}), 404
+
+    def kept_text(key: str, limit: int, fallback: str = "") -> str:
+        if key not in data:
+            return current.get(key) or fallback
+        return clean_text(data.get(key), limit, keep_newlines=False)
+
+    if "default_theme" in data and data.get("default_theme") in ("dark", "light"):
+        theme = data.get("default_theme")
+    else:
+        theme = current.get("default_theme") or "dark"
+    if "contact_email" in data:
+        raw_email = data.get("contact_email")
+        contact_email = clean_email(raw_email) if raw_email else ""
+        if contact_email is None:
+            return jsonify({"error": "contact_email must be a single valid e-mail address"}), 400
+    else:
+        contact_email = current.get("contact_email") or ""
+    if "social_links_json" in data:
+        social_links = _clean_social_links(data.get("social_links_json"))
+    else:
+        social_links = current.get("social_links_json") or {}
+    cta_url = _safe_site_url(data.get("primary_cta_url"), fallback=current.get("primary_cta_url") or "/contact") if "primary_cta_url" in data else (current.get("primary_cta_url") or "/contact")
+    og_image = _safe_site_url(data.get("og_image_url"), fallback=current.get("og_image_url") or "") if "og_image_url" in data else (current.get("og_image_url") or "")
+    cleared = [key for key in LIVE_SETTINGS_DRAFT_KEYS if key in data]
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -447,48 +630,51 @@ def api_save_website_settings():
                 seo_description = %s,
                 og_image_url = %s,
                 social_links_json = %s,
+                draft_state_json = draft_state_json - %s::text[],
                 updated_by = %s,
                 updated_at = %s
             WHERE id = 1
             RETURNING *
             """,
             (
-                (data.get("hero_eyebrow") or "GLOBAL POST-PRODUCTION STUDIO").strip(),
-                (data.get("hero_headline") or "Stories Cut to Hold Attention.").strip(),
-                (data.get("hero_subheadline") or "").strip(),
-                (data.get("primary_cta_label") or "Book a Call").strip(),
-                _safe_site_url(data.get("primary_cta_url"), fallback="/contact"),
-                (data.get("announcement_banner") or "").strip(),
+                kept_text("hero_eyebrow", 120, "GLOBAL POST-PRODUCTION STUDIO"),
+                kept_text("hero_headline", 200, "Stories Cut to Hold Attention."),
+                kept_text("hero_subheadline", 400),
+                kept_text("primary_cta_label", 80, "Book a Call"),
+                cta_url,
+                kept_text("announcement_banner", 300),
                 theme,
-                (data.get("contact_email") or "hello@storyzenic.com").strip(),
-                (data.get("seo_title") or "StoryZenic Digital").strip(),
-                (data.get("seo_description") or "").strip(),
-                _safe_site_url(data.get("og_image_url"), fallback=""),
-                Jsonb(data.get("social_links_json") or {}),
+                contact_email or "",
+                kept_text("seo_title", 120, "StoryZenic Digital"),
+                kept_text("seo_description", 300),
+                og_image,
+                Jsonb(social_links),
+                cleared,
                 g.current_user["id"],
                 utc_now(),
             ),
         )
         updated = cur.fetchone()
+        log_audit("website_settings_updated", "website_settings", 1, new_data={"hero_headline": updated["hero_headline"]}, cur=cur)
     _invalidate_site_cache()
-    log_audit("website_settings_updated", "website_settings", 1, new_data={"hero_headline": updated["hero_headline"]})
     return jsonify({"ok": True, "settings": updated})
 
 
 @website_bp.route("/website/api/projects", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_upsert_website_project():
-    data = request.get_json(silent=True) or {}
-    title = (data.get("title") or "").strip()
+    data = json_body()
+    title = clean_text(data.get("title") or "", 500, keep_newlines=False)
     if not title:
         return jsonify({"error": "Project title is required"}), 400
-    slug = re.sub(r"[^a-z0-9-]", "-", (data.get("slug") or title).lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9-]", "-", clean_text(data.get("slug") or title, 120, keep_newlines=False).lower()).strip("-")[:100] or "project"
     cat = data.get("category", "long-form")
     if cat not in ("long-form", "short-form", "ai-motion", "motion-graphics", "thumbnails"):
         cat = "long-form"
-    status = data.get("status", "published")
+    status_omitted = "status" not in data
+    status = data.get("status")
     if status not in ("draft", "published"):
-        status = "published"
+        status = "draft"
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -513,7 +699,7 @@ def api_upsert_website_project():
                 summary = EXCLUDED.summary,
                 is_featured = EXCLUDED.is_featured,
                 sort_order = EXCLUDED.sort_order,
-                status = EXCLUDED.status,
+                status = CASE WHEN %s THEN website_projects.status ELSE EXCLUDED.status END,
                 updated_at = EXCLUDED.updated_at
             RETURNING *
             """,
@@ -521,24 +707,25 @@ def api_upsert_website_project():
                 slug,
                 title,
                 cat,
-                (data.get("editorial_label") or "").strip(),
-                (data.get("channel_name") or "").strip(),
-                (data.get("channel_handle") or "").strip(),
+                clean_text(data.get("editorial_label") or "", 500, keep_newlines=False),
+                clean_text(data.get("channel_name") or "", 500, keep_newlines=False),
+                clean_text(data.get("channel_handle") or "", 500, keep_newlines=False),
                 _safe_site_url(data.get("channel_url"), fallback=""),
-                (data.get("subscribers") or "").strip(),
-                (data.get("views_label") or "").strip(),
-                (data.get("video_provider") or "youtube").strip(),
-                (data.get("video_id") or "").strip(),
+                clean_text(data.get("subscribers") or "", 500, keep_newlines=False),
+                clean_text(data.get("views_label") or "", 500, keep_newlines=False),
+                clean_text(data.get("video_provider") or "youtube", 500, keep_newlines=False),
+                clean_text(data.get("video_id") or "", 500, keep_newlines=False),
                 _safe_site_url(data.get("video_url"), fallback=""),
                 _safe_site_url(data.get("thumbnail_url"), fallback=""),
-                (data.get("aspect_ratio") or "16:9").strip(),
-                (data.get("duration") or "").strip(),
-                (data.get("summary") or "").strip(),
-                Jsonb(data.get("metrics_json") or {}),
+                clean_text(data.get("aspect_ratio") or "16:9", 500, keep_newlines=False),
+                clean_text(data.get("duration") or "", 500, keep_newlines=False),
+                clean_text(data.get("summary") or "", 500, keep_newlines=False),
+                Jsonb(data.get("metrics_json") if isinstance(data.get("metrics_json"), dict) else {}),
                 bool(data.get("is_featured", False)),
-                int(data.get("sort_order", 100)),
+                bounded_int(data.get("sort_order"), -100000, 100000, default=100),
                 status,
                 utc_now(),
+                status_omitted,
             ),
         )
         proj = cur.fetchone()
@@ -548,11 +735,11 @@ def api_upsert_website_project():
 
 
 @website_bp.route("/website/api/creators", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_upsert_website_creator():
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
-    handle = (data.get("handle") or "").strip()
+    data = json_body()
+    name = clean_text(data.get("name") or "", 500, keep_newlines=False)
+    handle = clean_text(data.get("handle") or "", 500, keep_newlines=False)
     if not name or not handle:
         return jsonify({"error": "name and handle required"}), 400
     with db_cursor(commit=True) as cur:
@@ -566,8 +753,11 @@ def api_upsert_website_creator():
                 channel_url = EXCLUDED.channel_url,
                 avatar_url = EXCLUDED.avatar_url,
                 metric = EXCLUDED.metric,
+                metric_label = EXCLUDED.metric_label,
                 niche = EXCLUDED.niche,
                 summary = EXCLUDED.summary,
+                is_anonymous = EXCLUDED.is_anonymous,
+                sort_order = EXCLUDED.sort_order,
                 is_active = EXCLUDED.is_active
             RETURNING *
             """,
@@ -576,12 +766,12 @@ def api_upsert_website_creator():
                 handle,
                 _safe_site_url(data.get("channel_url"), fallback=""),
                 _safe_site_url(data.get("avatar_url"), fallback=""),
-                (data.get("metric") or "").strip(),
-                (data.get("metric_label") or "Subscribers").strip(),
-                (data.get("niche") or "").strip(),
-                (data.get("summary") or "").strip(),
+                clean_text(data.get("metric") or "", 500, keep_newlines=False),
+                clean_text(data.get("metric_label") or "Subscribers", 500, keep_newlines=False),
+                clean_text(data.get("niche") or "", 500, keep_newlines=False),
+                clean_text(data.get("summary") or "", 500, keep_newlines=False),
                 bool(data.get("is_anonymous", False)),
-                int(data.get("sort_order", 100)),
+                bounded_int(data.get("sort_order"), -100000, 100000, default=100),
                 bool(data.get("is_active", True)),
             ),
         )
@@ -592,16 +782,19 @@ def api_upsert_website_creator():
 
 
 @website_bp.route("/website/api/services", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_upsert_website_service():
-    data = request.get_json(silent=True) or {}
-    title = (data.get("title") or "").strip()
+    data = json_body()
+    title = clean_text(data.get("title") or "", 500, keep_newlines=False)
     if not title:
         return jsonify({"error": "Service title required"}), 400
-    slug = re.sub(r"[^a-z0-9-]", "-", (data.get("slug") or title).lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9-]", "-", clean_text(data.get("slug") or title, 120, keep_newlines=False).lower()).strip("-")[:100] or "service"
     feats = data.get("features_json") or []
     if isinstance(feats, str):
         feats = [f.strip() for f in feats.splitlines() if f.strip()]
+    if not isinstance(feats, list) or len(feats) > 30 or not all(isinstance(f, str) for f in feats):
+        return jsonify({"error": "features_json must be a list of up to 30 strings"}), 400
+    feats = [clean_text(f, 200, keep_newlines=False) for f in feats]
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -619,7 +812,7 @@ def api_upsert_website_service():
                 is_featured = EXCLUDED.is_featured
             RETURNING *
             """,
-            (slug, title, (data.get("tagline") or "").strip(), (data.get("price_label") or "").strip(), (data.get("turnaround_label") or "").strip(), Jsonb(feats), (data.get("cta_label") or "Book a Call").strip(), _safe_site_url(data.get("cta_href"), fallback="/contact"), bool(data.get("is_featured", False)), int(data.get("sort_order", 100))),
+            (slug, title, clean_text(data.get("tagline") or "", 500, keep_newlines=False), clean_text(data.get("price_label") or "", 500, keep_newlines=False), clean_text(data.get("turnaround_label") or "", 500, keep_newlines=False), Jsonb(feats), clean_text(data.get("cta_label") or "Book a Call", 500, keep_newlines=False), _safe_site_url(data.get("cta_href"), fallback="/contact"), bool(data.get("is_featured", False)), bounded_int(data.get("sort_order"), -100000, 100000, default=100)),
         )
         svc = cur.fetchone()
     _invalidate_site_cache()
@@ -628,11 +821,11 @@ def api_upsert_website_service():
 
 
 @website_bp.route("/website/api/testimonials", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_create_website_testimonial():
-    data = request.get_json(silent=True) or {}
-    author = (data.get("author_name") or "").strip()
-    quote = (data.get("quote") or "").strip()
+    data = json_body()
+    author = clean_text(data.get("author_name") or "", 500, keep_newlines=False)
+    quote = clean_text(data.get("quote") or "", 1000)
     if not author or not quote:
         return jsonify({"error": "author_name and quote required"}), 400
     with db_cursor(commit=True) as cur:
@@ -642,7 +835,7 @@ def api_create_website_testimonial():
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (author, (data.get("author_role") or "").strip(), (data.get("company_or_channel") or "").strip(), quote, (data.get("metric_badge") or "").strip(), bool(data.get("is_featured", True)), int(data.get("sort_order", 100))),
+            (author, clean_text(data.get("author_role") or "", 500, keep_newlines=False), clean_text(data.get("company_or_channel") or "", 500, keep_newlines=False), quote, clean_text(data.get("metric_badge") or "", 500, keep_newlines=False), bool(data.get("is_featured", True)), bounded_int(data.get("sort_order"), -100000, 100000, default=100)),
         )
         t = cur.fetchone()
     _invalidate_site_cache()
@@ -663,28 +856,53 @@ def api_convert_submission_to_lead(sub_id: int):
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            INSERT INTO leads (lead_name, brand_name, contact_email, creator_channel_url, source, service_interest, stage, owner_id, idempotency_key, notes)
-            VALUES (%s, %s, %s, %s, 'website_contact', %s, 'new', %s, %s, %s)
+            INSERT INTO leads (lead_name, brand_name, contact_email, creator_channel_url, source, service_interest, stage, owner_id, idempotency_key, notes, email_unverified)
+            VALUES (%s, %s, %s, %s, 'website_contact', %s, 'new', %s, %s, %s, TRUE)
             ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING id
             """,
-            (sub["name"], sub["name"], sub["email"], sub["reference_url"], sub["project_type"], g.current_user["id"], idem, sub["brief"]),
+            (
+                sub["name"],
+                sub["name"],
+                clean_email(sub["email"]) or "",
+                safe_http_url(sub["reference_url"]),
+                sub["project_type"],
+                g.current_user["id"],
+                idem,
+                sub["brief"],
+            ),
         )
         lead_row = cur.fetchone()
         lead_id = lead_row["id"] if lead_row else query_one("SELECT id FROM leads WHERE idempotency_key = %s", (idem,))["id"]
         cur.execute("UPDATE website_submissions SET status = 'converted', converted_lead_id = %s WHERE id = %s", (lead_id, sub_id))
-    log_audit("website_submission_converted", "website_submission", sub_id, new_data={"lead_id": lead_id})
+        if lead_row:
+            from app.crm_journey import recompute_lead_score, record_touchpoint
+
+            recompute_lead_score(lead_id, cur=cur)
+            record_touchpoint(
+                lead_id,
+                None,
+                "lead_created",
+                "Website Contact Converted to Lead",
+                sub["brief"][:200],
+                actor_id=g.current_user["id"],
+                cur=cur,
+            )
+        log_audit("website_submission_converted", "website_submission", sub_id, new_data={"lead_id": lead_id}, cur=cur)
     return jsonify({"ok": True, "lead_id": lead_id}), 201
 
 
 @website_bp.route("/website/api/bridge/<action>", methods=["POST"])
-@require_module("website", "edit")
+@require_module("website", "approve")
 def api_website_bridge_action(action: str):
+    if action in ("vercel-deploy", "indexnow", "sanity-sync") and not rate_hit(f"website_bridge:{action}", 5, 600):
+        return jsonify({"error": "Too many bridge actions. Try again shortly."}), 429
     if action == "vercel-deploy":
         res = WebsiteBridgeAdapter.trigger_vercel_deploy("Manual trigger from Website Studio")
     elif action == "indexnow":
         projs = query_all("SELECT slug FROM website_projects WHERE status = 'published'")
-        urls = ["https://storyzenic.com/", "https://storyzenic.com/portfolio", "https://storyzenic.com/services", "https://storyzenic.com/contact"] + [f"https://storyzenic.com/portfolio/{p['slug']}" for p in projs]
+        base = public_site_url()
+        urls = [f"{base}/", f"{base}/portfolio", f"{base}/services", f"{base}/contact"] + [f"{base}/portfolio/{p['slug']}" for p in projs]
         res = WebsiteBridgeAdapter.ping_indexnow(urls)
     elif action == "sanity-sync":
         cnt = query_one("SELECT COUNT(*) AS c FROM website_projects WHERE status = 'published'")["c"]
@@ -698,12 +916,22 @@ def api_website_bridge_action(action: str):
 # ---------------------------------------------------------------------------
 # Headless Public JSON API for story-zenic-website-v2-main (Read-Only + Contact)
 # ---------------------------------------------------------------------------
+PUBLIC_SETTINGS_FIELDS = (
+    "hero_eyebrow", "hero_headline", "hero_subheadline", "primary_cta_label", "primary_cta_url",
+    "announcement_banner", "default_theme", "contact_email", "seo_title", "seo_description", "og_image_url",
+    "studio_metrics_json", "sections_json", "style_json", "animation_json",
+)
+
+
 @website_bp.route("/api/public/v1/website/settings", methods=["GET", "OPTIONS"])
 def public_website_settings():
     if request.method == "OPTIONS":
         return _with_cors(make_response("", 204))
-    settings = _hydrated_settings(query_one("SELECT * FROM website_settings WHERE id = 1"))
-    settings.pop("draft_state_json", None)
+    hydrated = _hydrated_settings(query_one("SELECT * FROM website_settings WHERE id = 1"))
+    settings = {k: hydrated.get(k) for k in PUBLIC_SETTINGS_FIELDS}
+    social = hydrated.get("social_links_json")
+    settings["social_links_json"] = {k: v for k, v in ((str(k), safe_http_url(v)) for k, v in social.items()) if v} if isinstance(social, dict) else {}
+    settings["og_image_url"] = _safe_site_url(settings.get("og_image_url"), fallback="")
     resp = make_response(jsonify({"ok": True, "settings": settings}))
     resp.headers["Cache-Control"] = "public, max-age=60"
     return _with_cors(resp)
@@ -727,7 +955,7 @@ def public_website_portfolio():
 def public_website_creators():
     if request.method == "OPTIONS":
         return _with_cors(make_response("", 204))
-    rows = query_all("SELECT * FROM website_creators WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC")
+    rows = _public_creators()
     resp = make_response(jsonify({"ok": True, "creators": rows}))
     resp.headers["Cache-Control"] = "public, max-age=60"
     return _with_cors(resp)
@@ -753,36 +981,53 @@ def public_website_testimonials():
     return _with_cors(resp)
 
 
+CONTACT_ATTRIBUTION_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "referrer", "landing_page")
+CONTACT_NOTIFY_WINDOW_SEC = 900
+CONTACT_GLOBAL_PER_MINUTE = 120
+CONTACT_GLOBAL_PER_DAY = 5000
+
+
 @website_bp.route("/api/public/v1/website/contact", methods=["POST", "OPTIONS"])
 def public_website_contact():
     if request.method == "OPTIONS":
         return _with_cors(make_response("", 204))
-    from flask import current_app
-    data = request.get_json(silent=True) or {}
-    # Honeypot field: silently reject bots that fill hidden trap field
-    if (data.get("website_hp") or data.get("company_website_hp") or "").strip():
+    is_form_post = request.mimetype in ("application/x-www-form-urlencoded", "multipart/form-data")
+    data = request.form.to_dict() if is_form_post else json_body()
+    # Honeypot field: silently reject bots that fill the hidden trap field
+    if clean_text(data.get("website_hp") or data.get("company_website_hp"), 200, keep_newlines=False):
+        if is_form_post:
+            return redirect("/site#contact", 303)
         return _with_cors(make_response(jsonify({"ok": True, "submission_id": 0}), 201))
-    # Rate limit public contact submissions (max 5 per IP per 10 minutes via DB)
-    if not current_app.config.get("DISABLE_IP_RATE_LIMIT"):
-        ip = request.remote_addr or "unknown"
-        rl_key = f"contact:{ip}"
-        cnt_row = query_one(
-            "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = %s AND attempted_at > (NOW() AT TIME ZONE 'UTC') - INTERVAL '10 minutes'",
-            (rl_key,),
-        )
-        if cnt_row and int(cnt_row["c"] or 0) >= 5:
-            return _with_cors(make_response(jsonify({"ok": False, "error": "Too many inquiries. Please try again shortly."}), 429))
-        with db_cursor(commit=True) as cur:
-            cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (rl_key,))
-    name = (data.get("name") or "").strip()
-    email = (data.get("email") or "").strip()
-    brief = (data.get("brief") or "").strip()
-    if not name or "@" not in email or len(brief) < 10:
+    limited_response = _with_cors(make_response(jsonify({"ok": False, "error": "Too many inquiries. Please try again shortly."}), 429))
+    if not ip_limits_disabled() and not rate_hit(f"contact:ip:{client_ip_bucket()}", 5, 600):
+        return limited_response
+
+    def _field(*keys: str, limit: int) -> str:
+        for k in keys:
+            if data.get(k) is not None:
+                return clean_text(data[k], limit, keep_newlines=False)
+        return ""
+
+    name = _field("name", limit=120)
+    email = clean_email(data.get("email") if isinstance(data.get("email"), str) else None)
+    brief = clean_text(data.get("brief"), 4000)
+    if not name or not email or len(brief) < 10:
         return _with_cors(make_response(jsonify({"ok": False, "error": "Enter valid name, email, and brief (min 10 chars)."}), 400))
 
-    ref = (data.get("referenceUrl") or data.get("reference_url") or "").strip()
-    if ref and not ref.startswith(("http://", "https://")):
-        return _with_cors(make_response(jsonify({"ok": False, "error": "referenceUrl must start with http:// or https://"}), 400))
+    ref_raw = _field("referenceUrl", "reference_url", limit=500)
+    ref = safe_http_url(ref_raw)
+    if ref_raw and not ref:
+        return _with_cors(make_response(jsonify({"ok": False, "error": "referenceUrl must be a valid http:// or https:// link"}), 400))
+
+    if not ip_limits_disabled() and (
+        not rate_hit("contact:global:minute", CONTACT_GLOBAL_PER_MINUTE, 60)
+        or not rate_hit("contact:global:day", CONTACT_GLOBAL_PER_DAY, 86400)
+    ):
+        logger.warning("Public contact form global circuit breaker tripped")
+        return limited_response
+
+    raw_attr = data.get("attribution") if isinstance(data.get("attribution"), dict) else {}
+    attribution = {k: clean_text(raw_attr[k], 200, keep_newlines=False) for k in CONTACT_ATTRIBUTION_KEYS if k in raw_attr and not isinstance(raw_attr[k], (dict, list))}
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -792,16 +1037,23 @@ def public_website_contact():
             RETURNING id, created_at
             """,
             (
-                name[:120],
-                email[:200],
-                (data.get("projectType") or data.get("project_type") or "").strip()[:80],
-                brief[:4000],
-                ref[:500],
-                (data.get("timeline") or "").strip()[:120],
-                (data.get("budget") or "").strip()[:120],
-                Jsonb(data.get("attribution") or {}),
+                name,
+                email,
+                _field("projectType", "project_type", limit=80),
+                brief,
+                ref,
+                _field("timeline", limit=120),
+                _field("budget", limit=120),
+                Jsonb(attribution),
             ),
         )
         sub = cur.fetchone()
-    push_notification(title=f"Website Inquiry: {name}", body=brief[:160], link="/website", severity="info", role_code="bd")
+    # Aggregate staff notifications: at most one per window plus a pending count, so floods cannot spam inboxes.
+    if ip_limits_disabled() or rate_hit("contact:notify", 1, CONTACT_NOTIFY_WINDOW_SEC):
+        pending = query_one("SELECT COUNT(*) AS c FROM website_submissions WHERE status = 'new'")
+        count = int((pending or {}).get("c") or 1)
+        title = f"Website Inquiry: {name}" if count <= 1 else f"{count} new website inquiries (latest: {name})"
+        push_notification(title=title, body=brief[:160], link="/website", severity="info", role_code="bd")
+    if is_form_post:
+        return redirect("/site#contact", 303)
     return _with_cors(make_response(jsonify({"ok": True, "submission_id": sub["id"]}), 201))

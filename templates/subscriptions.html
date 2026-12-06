@@ -16,6 +16,21 @@
 </div>
 {% endif %}
 
+<div class="br-card" style="margin-bottom:18px;">
+  <span class="sz-eyebrow" style="margin-bottom:10px;"><span class="sz-eyebrow-dot"></span>Add Subscription</span>
+  <form id="sub-form" class="sz-form-grid" style="margin-top:8px;">
+    <div class="sz-field"><label>Vendor</label><input class="br-input" name="vendor_name" required maxlength="200"></div>
+    <div class="sz-field"><label>Domain</label><input class="br-input" name="domain" required maxlength="200" placeholder="vendor.com"></div>
+    <div class="sz-field"><label>Category</label><input class="br-input" name="category" maxlength="80" value="Software"></div>
+    <div class="sz-field"><label>Cost</label><input class="br-input" name="cost" type="number" step="0.01" min="0.01" required></div>
+    <div class="sz-field"><label>Currency</label><select class="br-select" name="currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
+    <div class="sz-field"><label>Billing cycle</label><select class="br-select" name="billing_cycle"><option>monthly</option><option>yearly</option></select></div>
+    <div class="sz-field"><label>Next renewal</label><input class="br-input" name="renewal_date" type="date" required></div>
+    <div class="sz-field"><label>Seats</label><input class="br-input" name="seats_total" type="number" min="1" value="1"></div>
+    <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Add Subscription</button></div>
+  </form>
+</div>
+
 <div class="sz-grid-3">
   {% for s in subs %}
   {% set mark_svg = 'claude.svg' if 'claude' in s.domain else ('chatgpt.svg' if 'openai' in s.domain else ('premiere.svg' if 'adobe' in s.domain else None)) %}
@@ -48,15 +63,31 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 function paySub(id, name) {
   if (!confirm('Record renewal payment for ' + name + '?')) return;
   window.szFetch('/accounting/api/subscriptions/' + id + '/pay', { method: 'POST', body: '{}' })
-    .then(function (r) { return r.json(); })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
-      if (res.ok) { window.szToast('Posted to Journal #' + res.journal_entry_id); location.reload(); }
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      if (res.j.approval_required) return window.szToast('Renewal queued for a second approver');
+      window.szToast('Posted to Journal #' + res.j.journal_entry_id);
+      location.reload();
     });
 }
+
+document.getElementById('sub-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var body = {};
+  new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+  window.szFetch('/accounting/api/subscriptions', { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast(res.j.approval_required ? 'Subscription saved; a second approver must accept the cost before it can be paid' : 'Subscription added');
+      location.reload();
+    });
+});
 
 document.addEventListener('click', function (ev) {
   var b = ev.target.closest('[data-action="pay-sub"]');

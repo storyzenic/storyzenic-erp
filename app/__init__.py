@@ -4,22 +4,66 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
-import traceback
 import uuid
 from decimal import InvalidOperation
 from urllib.parse import urlparse
 from datetime import timedelta
 
+import psycopg
 from dotenv import load_dotenv
 from psycopg import errors as pg_errors
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, session, url_for
 
-from app.auth import auth_bp, ensure_csrf_token
+from app.approvals import PendingApprovalConflict
+from app.auth import (
+    MFA_ALLOWED_PATHS,
+    auth_bp,
+    ensure_csrf_token,
+    mfa_enrollment_required,
+    session_user_valid,
+)
 from app.blueprints.core import core_bp
+from app.crypto_vault import passphrase_has_enough_entropy, vault_key_is_strong
 from app.db import close_conn, init_pool, query_one
-from app.utils import fmt_dhaka
+from app.logging_config import configure_logging, scrub_traceback
+from app.secret_placeholders import is_placeholder
+from app.site_urls import validate_site_urls_for_production
+from app.utils import fmt_dhaka, insecure_dev_allowed, scrub_secret_path
+
+_logger = logging.getLogger("storyzenic.app")
+
+_CSRF_EXEMPT_PATHS = (
+    "/api/v1/attendance/push",
+    "/api/v1/webhooks",
+    "/api/v1/mcp",
+    "/api/public/v1/website",
+)
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_DEFAULT_DB_PASSWORD_MARKER = "storyzenic_dev_pass"  # noqa: S105 - published dev default that must be rejected, not a secret
+_SENSITIVE_LOG_DETAIL = re.compile(r"(DETAIL:|Failing row contains|Key \().*", re.DOTALL)
+
+
+def _csrf_exempt(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _CSRF_EXEMPT_PATHS)
+
+
+def _exception_summary(exc: BaseException) -> dict:
+    """Log-safe description: never includes psycopg row data / parameter values."""
+    info: dict = {"type": exc.__class__.__name__}
+    if isinstance(exc, psycopg.Error):
+        diag = getattr(exc, "diag", None)
+        info["sqlstate"] = getattr(exc, "sqlstate", None) or ""
+        info["message"] = (getattr(diag, "message_primary", None) or "")[:200]
+    else:
+        info["message"] = _SENSITIVE_LOG_DETAIL.sub("", str(exc))[:300]
+    return info
+
+
+def _safe_traceback(exc: BaseException) -> str:
+    return scrub_traceback(exc.__traceback__)
 
 
 def create_app(test_config: dict | None = None) -> Flask:
@@ -41,44 +85,51 @@ def create_app(test_config: dict | None = None) -> Flask:
         APP_BASE_URL=os.environ.get("APP_BASE_URL", "http://localhost:5050"),
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "0") == "1",
         PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        SESSION_REFRESH_EACH_REQUEST=False,
+        SESSION_ABSOLUTE_HOURS=float(os.environ.get("SESSION_ABSOLUTE_HOURS", "12") or 12),
+        SESSION_IDLE_MINUTES=float(os.environ.get("SESSION_IDLE_MINUTES", "60") or 60),
+        STEP_UP_MAX_AGE_MINUTES=float(os.getenv("STEP_UP_MAX_AGE_MINUTES") or 15),
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,  # 2MB JSON/form limit; video uploads strictly forbidden
     )
     if test_config:
         app.config.update(test_config)
 
-    # Fail closed if critical secrets are missing or insecure defaults, regardless of FLASK_ENV.
-    # Local development may opt out only with explicit ALLOW_INSECURE_DEV=1 (or pytest TESTING=True).
-    _env_mode = (os.environ.get("FLASK_ENV") or os.environ.get("ENV") or "").strip().lower()
-    _allow_insecure_dev = os.environ.get("ALLOW_INSECURE_DEV", "0").strip().lower() in ("1", "true", "yes")
-    if not app.config.get("TESTING") and not (_allow_insecure_dev and _env_mode != "production"):
-        _bad = {
-            "",
-            "dev-insecure-change-me",
-            "change-me",
-            "change-me-to-a-long-random-hex-string",
-            "change-me-device-salt",
-            "change-me-framer-secret",
-        }
+    dev_mode = bool(app.config.get("TESTING")) or insecure_dev_allowed()
+    if "SESSION_COOKIE_SECURE" not in (test_config or {}):
+        _cookie_env = (os.environ.get("SESSION_COOKIE_SECURE") or "").strip()
+        if dev_mode:
+            app.config["SESSION_COOKIE_SECURE"] = _cookie_env == "1"
+        else:
+            if _cookie_env == "0":
+                _logger.warning("SESSION_COOKIE_SECURE=0 is ignored outside local development; cookies are always Secure.")
+            app.config["SESSION_COOKIE_SECURE"] = True
+
+    # Fail closed unless this is explicit local development (ALLOW_INSECURE_DEV=1 and FLASK_ENV != production)
+    # or the pytest harness (TESTING=True). Production is the default, not an opt-in.
+    if not dev_mode:
         _sec = (app.config.get("SECRET_KEY") or "").strip()
-        if _sec in _bad or len(_sec) < 32:
+        if is_placeholder(_sec) or len(_sec) < 32 or not passphrase_has_enough_entropy(_sec):
             raise RuntimeError(
-                "SECRET_KEY must be a strong (>=32 char) random secret. "
+                "SECRET_KEY must be a strong (>=32 char) random secret with enough entropy. "
                 "For local development only, set ALLOW_INSECURE_DEV=1."
             )
-        if _env_mode == "production":
-            _enc = (os.environ.get("INTEGRATION_ENCRYPTION_KEY") or "").strip()
-            _dev_salt = (os.environ.get("DEVICE_PUSH_SHARED_SALT") or "").strip()
-            _framer = (os.environ.get("FRAMER_WEBHOOK_SECRET") or "").strip()
-            if _enc in _bad or len(_enc) < 32:
-                raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be set (>=32 char) separately from SECRET_KEY in production.")
-            if _enc == _sec:
-                raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be distinct from SECRET_KEY in production.")
-            if _dev_salt in _bad or len(_dev_salt) < 16:
-                raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set (>=16 char) in production.")
-            if _framer in _bad and _framer != "":
-                raise RuntimeError("FRAMER_WEBHOOK_SECRET must not use a placeholder default in production.")
+        _enc = (os.environ.get("INTEGRATION_ENCRYPTION_KEY") or "").strip()
+        _dev_salt = (os.environ.get("DEVICE_PUSH_SHARED_SALT") or "").strip()
+        _framer = (os.environ.get("FRAMER_WEBHOOK_SECRET") or "").strip()
+        if is_placeholder(_enc) or len(_enc) < 32:
+            raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be set (>=32 char) separately from SECRET_KEY.")
+        if not vault_key_is_strong(_enc):
+            raise RuntimeError("INTEGRATION_ENCRYPTION_KEY has too little entropy; use a Fernet key or a long random string.")
+        if _enc == _sec:
+            raise RuntimeError("INTEGRATION_ENCRYPTION_KEY must be distinct from SECRET_KEY.")
+        if is_placeholder(_dev_salt) or len(_dev_salt) < 16:
+            raise RuntimeError("DEVICE_PUSH_SHARED_SALT must be set (>=16 char).")
+        if _framer != "" and is_placeholder(_framer):
+            raise RuntimeError("FRAMER_WEBHOOK_SECRET must not use a placeholder default.")
+        if _DEFAULT_DB_PASSWORD_MARKER in (app.config.get("DATABASE_URL") or ""):
+            raise RuntimeError("DATABASE_URL still uses the default development database password.")
+        validate_site_urls_for_production(strict=True)
 
     # Trust reverse proxy headers only when explicitly running behind Caddy / trusted proxy (prevents IP spoofing)
     trust_proxy = bool(app.config.get("TRUST_PROXY")) or os.environ.get("TRUST_PROXY", "0").strip().lower() in ("1", "true", "yes")
@@ -99,18 +150,30 @@ def create_app(test_config: dict | None = None) -> Flask:
         _h.setFormatter(logging.Formatter("%(message)s"))
         _req_logger.addHandler(_h)
         _req_logger.setLevel(logging.INFO)
+        _req_logger.propagate = False
+    configure_logging()
 
-    _pub_host = (urlparse(app.config["PUBLIC_SITE_URL"]).hostname or "storyzenic.com").lower().rstrip(".")
+    _pub_host = (urlparse(app.config["PUBLIC_SITE_URL"]).hostname or "localhost").lower().rstrip(".")
     _public_hosts = {_pub_host, f"www.{_pub_host.removeprefix('www.')}"}
-    _allowed_app_hosts = {
-        h.strip().lower().rstrip(".")
-        for h in (os.environ.get("ALLOWED_APP_HOSTS") or "app.storyzenic.com,localhost,127.0.0.1,testserver").split(",")
-        if h.strip()
-    }
+    app.config["PUBLIC_SITE_HOSTS"] = frozenset(_public_hosts)
+    _app_host = (urlparse(app.config["APP_BASE_URL"]).hostname or "").lower().rstrip(".")
+    _explicit_hosts = os.environ.get("ALLOWED_APP_HOSTS") or None
+    if _explicit_hosts is None:
+        _explicit_hosts = "localhost,127.0.0.1,testserver" + (f",{_app_host}" if _app_host else "") if dev_mode else _app_host
+    _allowed_app_hosts = {h.strip().lower().rstrip(".") for h in _explicit_hosts.split(",") if h.strip()}
+
+    def _csp_nonce() -> str:
+        nonce = getattr(g, "csp_nonce", None)
+        if not nonce:
+            nonce = secrets.token_urlsafe(16)
+            g.csp_nonce = nonce
+        return nonce
 
     @app.before_request
     def load_user_and_verify_csrf():
-        g.request_id = (request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16]).strip()[:64]
+        _csp_nonce()
+        incoming_request_id = (request.headers.get("X-Request-ID") or "").strip()
+        g.request_id = incoming_request_id if _REQUEST_ID_RE.fullmatch(incoming_request_id) else uuid.uuid4().hex[:16]
 
         # Strict Same-Server Dual-Host Isolation (normalize trailing dot to prevent storyzenic.com. bypass)
         req_host = (request.host or "").split(":")[0].lower().rstrip(".")
@@ -118,6 +181,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             request.path in ("/", "/site", "/healthz", "/robots.txt", "/sitemap.xml", "/llms.txt")
             or request.path.startswith(("/static/", "/api/public/v1/website/", "/sign/"))
         )
+        g.public_site_request = req_host in _public_hosts
         if req_host in _public_hosts:
             if not is_public_route:
                 abort(404)
@@ -137,20 +201,25 @@ def create_app(test_config: dict | None = None) -> Flask:
                 """,
                 (uid,),
             )
-            if not g.current_user or (session.get("session_version") is not None and int(session.get("session_version")) != int(g.current_user.get("session_version") or 1)):
+            if not g.current_user or not session_user_valid(g.current_user):
                 g.current_user = None
                 session.clear()
 
         # CSRF check on state-changing requests (exempt token-auth device push & external webhooks)
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            exempt_prefixes = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/")
-            if not request.path.startswith(exempt_prefixes) and app.config.get("WTF_CSRF_ENABLED", True):
+            if not _csrf_exempt(request.path) and app.config.get("WTF_CSRF_ENABLED", True):
                 expected = session.get("csrf_token")
                 provided = (
                     request.headers.get("X-CSRF-Token")
                     or request.form.get("csrf_token")
                 )
-                if not expected or not provided or not secrets.compare_digest(expected, provided):
+                token_ok = False
+                if expected and provided:
+                    try:
+                        token_ok = secrets.compare_digest(str(expected).encode("utf-8"), str(provided).encode("utf-8"))
+                    except UnicodeEncodeError:
+                        token_ok = False
+                if not token_ok:
                     if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
                         return jsonify({"error": "Invalid or missing CSRF token"}), 403
                     abort(403, description="Invalid or missing CSRF token")
@@ -162,6 +231,12 @@ def create_app(test_config: dict | None = None) -> Flask:
                     return jsonify({"error": "Password change required before continuing.", "force_pw_change": True}), 403
                 return redirect(url_for("auth.change_password_page"))
 
+        if g.current_user and mfa_enrollment_required(g.current_user):
+            if request.path not in MFA_ALLOWED_PATHS and not request.path.startswith(("/static/", "/api/auth/mfa/")):
+                if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
+                    return jsonify({"error": "MFA enrollment required before continuing.", "mfa_enrollment_required": True}), 403
+                return redirect(url_for("auth.mfa_enroll_page"))
+
     @app.after_request
     def apply_security_headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -171,15 +246,41 @@ def create_app(test_config: dict | None = None) -> Flask:
         else:
             resp.headers.setdefault("X-Frame-Options", "DENY")
             frame_anc = "'none'"
-        resp.headers.setdefault(
-            "Content-Security-Policy",
-            f"default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors {frame_anc}",
+        nonce = _csp_nonce()
+        public_page = request.path.startswith("/site") or bool(getattr(g, "public_site_request", False))
+        img_src = "'self' data: https:" if public_page else "'self' data:"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            f"script-src 'self' 'nonce-{nonce}'; "
+            "script-src-attr 'none'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com data:; "
+            f"img-src {img_src}; "
+            "connect-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'; "
+            f"frame-ancestors {frame_anc}"
         )
         resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         if getattr(g, "request_id", None):
             resp.headers["X-Request-ID"] = g.request_id
-        if request.path.startswith("/static/") and resp.status_code == 200:
-            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        if request.path.startswith("/static/"):
+            if resp.status_code in (200, 304):
+                from app.blueprints.website import ASSET_VERSION
+
+                if request.args.get("v") == ASSET_VERSION:
+                    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    resp.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
+        else:
+            sensitive_path = request.path.startswith(("/api/", "/admin", "/settings", "/mfa", "/login", "/audit", "/portal"))
+            has_session = bool(request.cookies.get(app.config.get("SESSION_COOKIE_NAME", "session"))) or session.modified or bool(session)
+            if sensitive_path or has_session:
+                resp.headers.setdefault("Cache-Control", "no-store, max-age=0")
+                resp.headers.setdefault("Pragma", "no-cache")
         return resp
 
     @app.context_processor
@@ -190,6 +291,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             "app_base_url": app.config["APP_BASE_URL"],
             "current_user": getattr(g, "current_user", None),
             "csrf_token": ensure_csrf_token,
+            "csp_nonce": _csp_nonce(),
         }
 
     def _wants_json() -> bool:
@@ -202,7 +304,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             ok = bool(row and row["ok"] == 1)
             return jsonify({"status": "ok" if ok else "degraded", "db": ok}), (200 if ok else 503)
         except Exception as exc:
-            _req_logger.error(json.dumps({"event": "healthz_error", "request_id": getattr(g, "request_id", ""), "error": str(exc)}))
+            _req_logger.error(json.dumps({"event": "healthz_error", "request_id": getattr(g, "request_id", ""), "error": _exception_summary(exc)}))
             return jsonify({"status": "error", "db": False}), 503
 
     @app.errorhandler(400)
@@ -240,13 +342,15 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.errorhandler(500)
     def err_500(e):
         orig = getattr(e, "original_exception", e)
+        summary = _exception_summary(orig)
         _req_logger.error(json.dumps({
             "event": "unhandled_500",
             "request_id": getattr(g, "request_id", ""),
-            "path": request.path,
+            "path": scrub_secret_path(request.path),
             "method": request.method,
-            "error": str(orig),
-            "traceback": traceback.format_exc(limit=12),
+            "error": f"{summary['type']}: {summary['message']}",
+            "sqlstate": summary.get("sqlstate", ""),
+            "traceback": _safe_traceback(orig),
         }))
         if _wants_json():
             return jsonify({"error": "Internal server error", "request_id": getattr(g, "request_id", "")}), 500
@@ -258,7 +362,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             try:
                 conn.rollback()
             except Exception:
-                pass
+                logging.getLogger("storyzenic.app").warning("rollback after request error failed", exc_info=True)
 
     @app.errorhandler(InvalidOperation)
     @app.errorhandler(pg_errors.InvalidTextRepresentation)
@@ -271,6 +375,16 @@ def create_app(test_config: dict | None = None) -> Flask:
         if _wants_json():
             return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 400
         return render_template("errors/500.html", status_code=400, heading="Bad Request", message=msg), 400
+
+    @app.errorhandler(PendingApprovalConflict)
+    def err_pending_approval_conflict(e):
+        _rollback_conn()
+        if _wants_json():
+            body = {"error": str(e), "request_id": getattr(g, "request_id", "")}
+            if getattr(e, "approval_id", None) is not None:
+                body["pending_approval_id"] = e.approval_id
+            return jsonify(body), 409
+        return render_template("errors/500.html", status_code=409, heading="Conflict", message=str(e)), 409
 
     @app.errorhandler(pg_errors.UniqueViolation)
     def err_unique_conflict(e):

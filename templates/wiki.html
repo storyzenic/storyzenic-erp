@@ -30,9 +30,9 @@
       </a>
       {% endif %}
       {% if active_page %}
-      <button class="br-btn" type="button" onclick="window.print()">Print SOP</button>
+      <button class="br-btn" type="button" data-click="window.print()">Print SOP</button>
       {% endif %}
-      <button class="br-btn br-btn-primary" type="button" onclick="document.getElementById('wiki-modal').classList.add('open')">+ Edit / New Page</button>
+      <button class="br-btn br-btn-primary" type="button" data-modal-open="wiki-modal">+ Edit / New Page</button>
     </div>
   </form>
 </div>
@@ -103,9 +103,9 @@
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
       <h3 style="margin:0;">Save Wiki / SOP Page</h3>
       <div style="display:flex;gap:8px;">
-        <button class="br-btn br-btn-primary" type="button" id="wiki-tab-write" onclick="toggleWikiPreview(false)">Write</button>
-        <button class="br-btn" type="button" id="wiki-tab-prev" onclick="toggleWikiPreview(true)">Live Preview</button>
-        <button class="br-btn" type="button" onclick="document.getElementById('wiki-modal').classList.remove('open')">Close</button>
+        <button class="br-btn br-btn-primary" type="button" id="wiki-tab-write" data-click="toggleWikiPreview(false)">Write</button>
+        <button class="br-btn" type="button" id="wiki-tab-prev" data-click="toggleWikiPreview(true)">Live Preview</button>
+        <button class="br-btn" type="button" data-modal-close="wiki-modal">Close</button>
       </div>
     </div>
     <form id="wiki-form" class="sz-form-grid">
@@ -128,7 +128,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 function toggleWikiPreview(showPrev) {
   var wp = document.getElementById('wiki-write-pane');
   var pp = document.getElementById('wiki-prev-pane');

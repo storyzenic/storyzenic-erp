@@ -1,0 +1,9 @@
+# Optional override: swap the stock Caddy for a build that includes the caddy-ratelimit plugin, then copy
+# caddy/conf.d/ratelimit.caddy.example to caddy/conf.d/ratelimit.caddy (untracked, so `git pull --ff-only` keeps working).
+#   docker compose -f docker-compose.prod.yml -f docker-compose.ratelimit.yml up -d --build
+services:
+  caddy:
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    image: storyzenic-caddy-ratelimit:local

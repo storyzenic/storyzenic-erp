@@ -32,12 +32,12 @@
   <div class="br-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
       <div class="sz-tabs" style="margin-bottom:0;border-bottom:0;padding-bottom:0;">
-        <button class="sz-tab active" type="button" onclick="filterTickets('all', this)">All ({{ tickets | length }})</button>
-        <button class="sz-tab" type="button" onclick="filterTickets('open', this)">Open Tickets</button>
-        <button class="sz-tab" type="button" onclick="filterTickets('breach', this)">SLA Watch / Urgent</button>
-        <button class="sz-tab" type="button" onclick="filterTickets('resolved', this)">Resolved / Closed</button>
+        <button class="sz-tab active" type="button" data-click="filterTickets('all', this)">All ({{ tickets | length }})</button>
+        <button class="sz-tab" type="button" data-click="filterTickets('open', this)">Open Tickets</button>
+        <button class="sz-tab" type="button" data-click="filterTickets('breach', this)">SLA Watch / Urgent</button>
+        <button class="sz-tab" type="button" data-click="filterTickets('resolved', this)">Resolved / Closed</button>
       </div>
-      <button class="br-btn" type="button" onclick="window.szOpenModuleSettings('helpdesk', 'ticket')">SLA Settings</button>
+      <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('helpdesk', 'ticket')">SLA Settings</button>
     </div>
     <div style="display:flex;flex-direction:column;gap:12px;" id="tickets-list">
       {% for t in tickets %}
@@ -49,7 +49,7 @@
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
             <span class="br-badge {{ 'danger' if t.priority in ('urgent','high') else 'accent' }}">{{ t.priority }}</span>
-            <select class="br-input" style="width:auto;padding:4px 8px;font-size:11.5px;" onchange="setStatus({{ t.id }}, this.value)">
+            <select class="br-input" style="width:auto;padding:4px 8px;font-size:11.5px;" data-change="setStatus({{ t.id }}, this.value)">
               {% for st in ['open','in_progress','waiting_client','resolved','closed'] %}
               <option value="{{ st }}" {{ 'selected' if t.status == st }}>{{ st }}</option>
               {% endfor %}
@@ -63,7 +63,7 @@
           <strong>{{ rp.author_label }}</strong> {% if rp.is_internal %}<span class="br-badge warn">Internal</span>{% endif %}: {{ rp.body }}
         </div>
         {% endfor %}
-        <form onsubmit="return replyTicket(event, {{ t.id }})" style="display:flex;gap:6px;margin-top:8px;">
+        <form data-submit="return replyTicket(event, {{ t.id }})" style="display:flex;gap:6px;margin-top:8px;">
           <input class="br-input" name="body" required placeholder="Write reply..." aria-label="Write reply...">
           <label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap;"><input type="checkbox" name="is_internal"> Internal</label>
           <button class="br-btn" type="submit">Send</button>
@@ -78,7 +78,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById('ticket-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;

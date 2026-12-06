@@ -51,6 +51,10 @@ def test_crm_lead_to_proposal_to_contract_and_invoice(app, client):
     prop_id = r_prop.get_json()["proposal"]["id"]
 
     # 3. 1-click convert -> Client + Contract v1 + Project + Deposit Invoice + Pending BD Commission
+    # BD may only convert a client-accepted proposal (D-02); simulate the client's e-sign acceptance.
+    with app.app_context():
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s", (prop_id,))
     r_conv = client.post(
         f"/crm/api/proposals/{prop_id}/convert",
         headers={"X-CSRF-Token": csrf_bd},
@@ -62,6 +66,14 @@ def test_crm_lead_to_proposal_to_contract_and_invoice(app, client):
     assert conv["contract_id"] > 0
     assert conv["project_id"] > 0
     assert conv["invoice_id"] > 0
+
+    # BD conversion leaves a DRAFT deposit invoice without a journal; accounts issues it (posts AR/Revenue).
+    with app.app_context():
+        inv_draft = query_one("SELECT status, journal_entry_id FROM invoices WHERE id = %s", (conv["invoice_id"],))
+        assert inv_draft["status"] == "draft" and inv_draft["journal_entry_id"] is None
+    csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
+    r_issue = client.post(f"/accounting/api/invoices/{conv['invoice_id']}/issue", headers={"X-CSRF-Token": csrf_acc}, json={})
+    assert r_issue.status_code == 200
 
     with app.app_context():
         inv = query_one("SELECT * FROM invoices WHERE id = %s", (conv["invoice_id"],))
@@ -117,16 +129,18 @@ def test_production_seven_stages_and_revision_overage_guard(app, client):
         )
         assert res.status_code == 200
 
-    # Round 1 & Round 2 revisions within allowance (no overage)
+    # Round 1 & Round 2 revisions within allowance (no overage). Client revision rounds are recorded by PM/owner,
+    # not by editors (D-39); the editor sends the cut back to client review.
     for round_no in (1, 2):
+        csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
         r_rev = client.post(
             f"/production/api/deliverables/{did}/transition",
-            headers={"X-CSRF-Token": csrf_ed},
+            headers={"X-CSRF-Token": csrf_pm},
             json={"to_stage": "revisions", "note": f"Client notes round {round_no}"},
         )
         assert r_rev.status_code == 200
         assert r_rev.get_json()["overage_triggered"] is False
-        # Return to client_review cleanly
+        csrf_ed = login_as(client, "editor@storyzenic.com", "Editor!2026")
         r_back = client.post(
             f"/production/api/deliverables/{did}/transition",
             headers={"X-CSRF-Token": csrf_ed},
@@ -134,16 +148,18 @@ def test_production_seven_stages_and_revision_overage_guard(app, client):
         )
         assert r_back.status_code == 200
 
-    # Round N+1 (Round 3 > 2): overage flag MUST fire and block moving forward without PM approval
+    # Round N+1 (Round 3 > 2): overage flag MUST fire and block moving forward without approval
+    csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
     r_over = client.post(
         f"/production/api/deliverables/{did}/transition",
-        headers={"X-CSRF-Token": csrf_ed},
+        headers={"X-CSRF-Token": csrf_pm},
         json={"to_stage": "revisions", "note": "Extra round 3"},
     )
     assert r_over.status_code == 200
     assert r_over.get_json()["overage_triggered"] is True
 
     # Editor blocked from advancing out of revisions while unapproved
+    csrf_ed = login_as(client, "editor@storyzenic.com", "Editor!2026")
     r_blocked = client.post(
         f"/production/api/deliverables/{did}/transition",
         headers={"X-CSRF-Token": csrf_ed},
@@ -151,16 +167,28 @@ def test_production_seven_stages_and_revision_overage_guard(app, client):
     )
     assert r_blocked.status_code == 409
 
-    # PM approves overage -> Editor can complete final_delivery
+    # The PM who triggered the overage cannot approve it (dual control, D-16); the owner can.
     csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
-    r_appr = client.post(
+    r_self = client.post(
         f"/production/api/deliverables/{did}/approve-overage",
         headers={"X-CSRF-Token": csrf_pm},
-        json={"bill_client": True, "overage_fee": 150},
+        json={"bill_client": True},
+    )
+    assert r_self.status_code == 403
+    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    r_appr = client.post(
+        f"/production/api/deliverables/{did}/approve-overage",
+        headers={"X-CSRF-Token": csrf_own},
+        json={"bill_client": True},
     )
     assert r_appr.status_code == 200
 
     csrf_ed = login_as(client, "editor@storyzenic.com", "Editor!2026")
+    r_no_client = client.post(f"/production/api/deliverables/{did}/transition", headers={"X-CSRF-Token": csrf_ed}, json={"to_stage": "final_delivery"})
+    assert r_no_client.status_code == 409  # R-D-16: overage approval is not client sign-off
+    with app.app_context():
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE deliverables SET client_approved_at = NOW() WHERE id = %s", (did,))
     r_final = client.post(
         f"/production/api/deliverables/{did}/transition",
         headers={"X-CSRF-Token": csrf_ed},

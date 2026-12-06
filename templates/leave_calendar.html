@@ -72,8 +72,8 @@
             <td><span class="br-badge {{ 'ok' if s.status == 'approved' else ('danger' if s.status == 'rejected' else 'warn') }}">{{ s.status }}</span></td>
             <td>
               {% if s.status == 'pending' and s.creator_user_id != current_user.id %}
-              <button class="br-btn br-btn-success" style="padding:3px 8px;font-size:11px;" onclick="decideSwap({{ s.id }}, 'approved')">Approve</button>
-              <button class="br-btn br-btn-danger" style="padding:3px 8px;font-size:11px;" onclick="decideSwap({{ s.id }}, 'rejected')">Reject</button>
+              <button class="br-btn br-btn-success" style="padding:3px 8px;font-size:11px;" data-click="decideSwap({{ s.id }}, 'approved')">Approve</button>
+              <button class="br-btn br-btn-danger" style="padding:3px 8px;font-size:11px;" data-click="decideSwap({{ s.id }}, 'rejected')">Reject</button>
               {% else %}
               <span style="font-size:11px;color:var(--text-muted);">{{ 'Own Request' if s.status == 'pending' else 'Closed' }}</span>
               {% endif %}
@@ -90,7 +90,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 document.getElementById('leave-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;

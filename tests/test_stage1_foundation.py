@@ -4,7 +4,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 
-from app.approvals import DualControlViolation, create_approval_request, decide_approval
+from app.approvals import DualControlViolation, decide_approval
 from app.db import query_one
 from tests.conftest import login_as
 
@@ -80,12 +80,11 @@ def test_dual_control_approval_rejects_self_approval(app, client):
     # Self-approval via service layer raises DualControlViolation
     with app.app_context():
         editor = query_one("SELECT id FROM users WHERE email = 'editor@storyzenic.com'")
-        owner = query_one("SELECT id FROM users WHERE email = 'owner@storyzenic.com'")
         with pytest.raises(DualControlViolation):
             decide_approval(approval_id, editor["id"], "approved", "Trying self approve")
 
         # Also verify direct DB constraint prevents creator_id == approver_id
-        with pytest.raises(Exception):
+        with pytest.raises(psycopg.errors.CheckViolation, match="chk_approvals_dual_control"):
             from app.db import db_cursor
             with db_cursor(commit=True) as cur:
                 cur.execute("UPDATE approvals SET approver_id = creator_id, status = 'approved' WHERE id = %s", (approval_id,))

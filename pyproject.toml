@@ -1,0 +1,30 @@
+[tool.ruff]
+target-version = "py312"
+extend-exclude = [".vendor", "static", "templates"]
+
+[tool.ruff.lint]
+# Errors-only core (E4/E7/E9, F, W) plus bugbear (B) and the security subset (S). Formatting/import-order rules
+# (E501, I, UP) are intentionally not selected so the codebase is not mass-reformatted.
+select = ["E4", "E7", "E9", "F", "W", "B", "S"]
+ignore = [
+    "S101",
+    "E741",  # single-letter loop/comprehension names are used in short comprehensions
+    # S608: every dynamic-SQL site builds the statement only from fixed literals/whitelisted fragments and binds all values
+    # with %s placeholders; the sites are enumerated and reviewed in docs/security/SQL_REVIEW.md.
+    "S608",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S104", "S105", "S106", "S108", "S110", "S311", "S603", "S607", "S608"]
+"scripts/create_admin.py" = ["E402"]
+
+[tool.coverage.run]
+# "." so a path-loaded module (gunicorn.conf.py) is measured along with packages and scripts/.
+source = ["."]
+branch = true
+omit = ["tests/*", "*/tests/*"]
+
+[tool.coverage.report]
+fail_under = 70
+skip_covered = true
+show_missing = false

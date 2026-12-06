@@ -12,8 +12,8 @@
   <button class="sz-tab" data-tab="style-memory">Style Memory Bank ({{ style_memory | length }})</button>
   <button class="sz-tab" data-tab="comms">Client Communications ({{ client_comms | length }})</button>
   <button class="sz-tab" data-tab="versions">Version History ({{ versions_history | length }})</button>
-  <button class="br-btn" style="margin-left:auto;" type="button" onclick="window.szOpenModuleSettings('clients', 'client')">Settings</button>
-  <button class="br-btn br-btn-primary" onclick="openModal('client-modal')">+ New Client</button>
+  <button class="br-btn" style="margin-left:auto;" type="button" data-click="window.szOpenModuleSettings('clients', 'client')">Settings</button>
+  <button class="br-btn br-btn-primary" data-click="openModal('client-modal')">+ New Client</button>
 </div>
 
 <div class="sz-panel active" id="tab-contracts">
@@ -41,10 +41,10 @@
           <td class="sz-num"><strong>{{ c.retainer_credits_remaining }}</strong></td>
           <td>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="br-btn" onclick="addVersion({{ c.id }}, {{ c.monthly_fee }}, {{ c.included_revisions }})">New Version</button>
-              <button class="br-btn br-btn-warn" onclick="adjustRetainer({{ c.version_id }})">Adjust Credits</button>
+              <button class="br-btn" data-click="addVersion({{ c.id }}, {{ c.monthly_fee }}, {{ c.included_revisions }})">New Version</button>
+              <button class="br-btn br-btn-warn" data-click="adjustRetainer({{ c.version_id }})">Adjust Credits</button>
               <button class="br-btn" data-sz-chatter="1" data-entity="contract" data-id="{{ c.id }}" data-label="{{ c.contract_code }}">Chatter</button>
-              <button class="br-btn" onclick="window.szFetch('/api/esign/create',{method:'POST',body:JSON.stringify({entity_type:'contract',entity_id:{{ c.id }}})}).then(function(r){return r.json();}).then(function(d){if(d.ok){window.szToast('E-Sign: '+d.sign_url);window.open(d.sign_url,'_blank');}})">E-Sign</button>
+              <button class="br-btn" data-click="esignContract({{ c.id }})">E-Sign</button>
             </div>
           </td>
         </tr>
@@ -108,8 +108,8 @@
               <td><strong>{{ sr.company_name }}</strong></td>
               <td><span class="br-badge accent">{{ sr.category | upper }}</span></td>
               <td><strong>{{ sr.rule_title }}</strong><div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">{{ sr.content }}</div></td>
-              <td><span class="br-badge">{{ sr.source }}</span></td>
-              <td><button class="br-btn br-btn-danger" type="button" onclick="archiveStyleRule({{ sr.id }})">Archive</button></td>
+              <td><span class="br-badge">{{ sr.source }}</span>{% if sr.review_status == 'pending' %} <span class="br-badge warn">PENDING REVIEW</span>{% endif %}</td>
+              <td>{% if sr.review_status == 'pending' %}<button class="br-btn" type="button" data-click="reviewStyleRule({{ sr.id }}, 'approve')">Approve</button> <button class="br-btn br-btn-danger" type="button" data-click="reviewStyleRule({{ sr.id }}, 'reject')">Reject</button>{% else %}<button class="br-btn br-btn-danger" type="button" data-click="archiveStyleRule({{ sr.id }})">Archive</button>{% endif %}</td>
             </tr>
             {% else %}
             <tr><td colspan="5" class="sz-empty">No style memory rules saved yet.</td></tr>
@@ -135,7 +135,7 @@
           <td>{{ burn.consumed_hours if burn else 0 }}h</td>
           <td>{% if burn %}<span class="br-badge {% if burn.over_servicing %}bad{% elif burn.burn_pct >= 65 %}warn{% else %}ok{% endif %}">{{ burn.burn_pct }}%</span>{% else %}—{% endif %}</td>
           <td><strong>{{ c.retainer_credits_remaining }}</strong> / {{ c.monthly_deliverables }}</td>
-          <td><button class="br-btn br-btn-warn" onclick="adjustRetainer({{ c.version_id }})">Adjust Credits</button></td>
+          <td><button class="br-btn br-btn-warn" data-click="adjustRetainer({{ c.version_id }})">Adjust Credits</button></td>
         </tr>
         {% endfor %}
       </tbody>
@@ -187,7 +187,7 @@
       <div class="sz-field"><label>Email</label><input class="br-input" name="primary_email" type="email"></div>
       <div class="sz-field"><label>Billing Currency</label><select class="br-select" name="billing_currency"><option>USD</option><option>EUR</option><option>GBP</option><option>BDT</option></select></div>
       <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
-        <button type="button" class="br-btn" onclick="closeModal('client-modal')">Cancel</button>
+        <button type="button" class="br-btn" data-click="closeModal('client-modal')">Cancel</button>
         <button type="submit" class="br-btn br-btn-primary">Save Client</button>
       </div>
     </form>
@@ -196,7 +196,15 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
+function esignContract(contractId) {
+  window.szFetch('/api/esign/create', { method: 'POST', body: JSON.stringify({ entity_type: 'contract', entity_id: contractId }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.ok && d.sign_url) { window.szToast('E-Sign: ' + d.sign_url); window.open(d.sign_url, '_blank'); }
+      else if (d.ok) { window.szToast('E-Sign link e-mailed to the client (' + d.delivery + ').'); }
+    });
+}
 document.querySelectorAll('.sz-tab').forEach(function (btn) {
   btn.addEventListener('click', function () {
     document.querySelectorAll('.sz-tab').forEach(function (b) { b.classList.remove('active'); });
@@ -265,6 +273,10 @@ if (smf) {
         location.reload();
       });
   });
+}
+function reviewStyleRule(id, decision) {
+  window.szFetch('/clients/api/style-memory/' + id + '/review', { method: 'POST', body: JSON.stringify({ decision: decision }) })
+    .then(function (r) { if (r.ok) { window.szToast('Rule ' + decision + 'd'); location.reload(); } });
 }
 function archiveStyleRule(id) {
   window.szFetch('/clients/api/style-memory/' + id + '/delete', { method: 'POST', body: '{}' })

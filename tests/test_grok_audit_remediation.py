@@ -1,10 +1,7 @@
 """Regression tests for every Critical, High, and Medium PoC from the independent audit (SZ-001..SZ-061)."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
-from decimal import Decimal
-import json
-from pathlib import Path
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import psycopg
@@ -55,7 +52,7 @@ def test_sz055_and_sz056_mfa_setup_protection_throttle_and_replay(app, client):
     csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
 
     # 1. Initiate setup & enable MFA
-    r_setup = client.post("/api/auth/mfa/setup", headers={"X-CSRF-Token": csrf_pm}, json={})
+    r_setup = client.post("/api/auth/mfa/setup", headers={"X-CSRF-Token": csrf_pm}, json={"current_password": "PM!2026"})
     assert r_setup.status_code == 200
     secret = r_setup.get_json()["secret"]
     now_ts = int(datetime.now(timezone.utc).timestamp())
@@ -187,7 +184,9 @@ def test_sz003_cash_refund_credit_note_blocked_on_unpaid_invoice(app, client):
 def test_sz012_rejected_pay_item_voided_and_deduction_cannot_be_paid(app, client):
     csrf_acc = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
     with app.app_context():
-        emp = query_one("SELECT id FROM employees ORDER BY id ASC LIMIT 1")
+        emp = query_one(
+            "SELECT id FROM employees WHERE user_id IS DISTINCT FROM (SELECT id FROM users WHERE email = 'owner@storyzenic.com') ORDER BY id ASC LIMIT 1"
+        )
 
     # 1. Bonus item rejected via approvals -> direct /approve MUST fail (409)
     r_item = client.post(
@@ -266,7 +265,15 @@ def test_sz019_subscription_double_pay_blocked(app, client):
         with db_cursor(commit=True) as cur:
             cur.execute("UPDATE subscriptions SET last_paid_at = NULL WHERE id = %s", (sub["id"],))
     r1 = client.post(f"/accounting/api/subscriptions/{sub['id']}/pay", headers={"X-CSRF-Token": csrf_acc}, json={})
-    assert r1.status_code == 200
+    if r1.status_code == 202:
+        csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+        assert client.post(
+            f"/admin/api/approvals/{r1.get_json()['approval_id']}/decide",
+            headers={"X-CSRF-Token": csrf_own},
+            json={"decision": "approved"},
+        ).status_code == 200
+    else:
+        assert r1.status_code == 200
     r2 = client.post(f"/accounting/api/subscriptions/{sub['id']}/pay", headers={"X-CSRF-Token": csrf_acc}, json={})
     assert r2.status_code == 409
     with app.app_context():

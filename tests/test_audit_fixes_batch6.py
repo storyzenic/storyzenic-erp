@@ -1,11 +1,12 @@
 """Regression tests for Batch 6 P2 & P3 audit fixes (M2-M16, P3-1 to P3-4)."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date
 from decimal import Decimal
 import secrets
 
 from cryptography.fernet import Fernet
+import psycopg
 import pytest
 
 from app.crypto_vault import decrypt_credentials, encrypt_credentials
@@ -26,7 +27,7 @@ def test_m2_db_triggers_enforce_journal_balance_and_header_immutability(app):
             je_id = cur.fetchone()["id"]
 
         # Direct unbalanced SQL insert into journal_lines must fail on COMMIT via deferred constraint trigger
-        with pytest.raises(Exception):
+        with pytest.raises(psycopg.errors.RaiseException, match="unbalanced"):
             with db_cursor(commit=True) as cur:
                 cur.execute(
                     "INSERT INTO journal_lines (journal_entry_id, account_id, debit_bdt, credit_bdt, currency, amount_fx, fx_rate) VALUES (%s, %s, 100.00, 0.00, 'BDT', 100.00, 1.0000)",
@@ -34,9 +35,12 @@ def test_m2_db_triggers_enforce_journal_balance_and_header_immutability(app):
                 )
 
         # Posted journal_entries header cannot be mutated or deleted
-        with pytest.raises(Exception):
+        with pytest.raises(psycopg.errors.RaiseException, match="immutable"):
             with db_cursor(commit=True) as cur:
                 cur.execute("UPDATE journal_entries SET description = 'tampered' WHERE id = %s", (je_id,))
+        with pytest.raises(psycopg.errors.RaiseException, match="immutable"):
+            with db_cursor(commit=True) as cur:
+                cur.execute("DELETE FROM journal_entries WHERE id = %s", (je_id,))
 
 
 def test_m7_m8_sequential_invoices_and_local_vat_accounting(app, client):
@@ -100,7 +104,7 @@ def test_m4_zero_credit_retainer_blocked_and_expired_contract_skipped(app, clien
 
 
 def test_m5_esign_strict_decision_ip_sha256_and_contract_activation(app, client):
-    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     with app.app_context():
         cl = query_one("SELECT id FROM clients ORDER BY id LIMIT 1")
         with db_cursor(commit=True) as cur:
@@ -116,6 +120,8 @@ def test_m5_esign_strict_decision_ip_sha256_and_contract_activation(app, client)
             )
 
     from tests.conftest import get_csrf_from_html
+
+    client.get("/logout")
 
     # Arbitrary decision must fail 400
     csrf_es = get_csrf_from_html(client.get(f"/sign/{tok}").get_data(as_text=True))
@@ -202,7 +208,7 @@ def test_m11_m14_p3_csp_role_notif_markdown_website_presets_and_crypto(app, clie
         app.config["TESTING"] = orig_testing
 
     # Role notification read isolation: reading as owner must NOT hide notification for another user or mark global is_read
-    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     with app.app_context():
         with db_cursor(commit=True) as cur:
             cur.execute(

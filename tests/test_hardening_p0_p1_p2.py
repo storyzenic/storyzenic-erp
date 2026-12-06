@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import time
 
 from app.db import query_one
@@ -15,7 +14,8 @@ def test_worker_run_once_inside_app_context(app):
     import worker
 
     with app.app_context():
-        worker.run_once()  # must not raise "Working outside of application context"
+        stats = worker.run_once()  # must not raise "Working outside of application context"
+    assert stats is None or stats["ok"] > 0, f"every worker step failed: {stats}"
 
 
 def test_worker_heartbeat_written(tmp_path, monkeypatch):
@@ -152,7 +152,7 @@ def test_production_boot_fails_fast_without_secrets(monkeypatch):
     monkeypatch.delenv("INTEGRATION_ENCRYPTION_KEY", raising=False)
     try:
         create_app({"TESTING": False})
-        assert False, "Expected RuntimeError in production with default secrets"
+        raise AssertionError("Expected RuntimeError in production with default secrets")
     except RuntimeError:
         pass
 
@@ -206,7 +206,7 @@ def test_asset_booking_db_exclude_prevents_overlap(app):
                     "INSERT INTO asset_bookings (asset_id, employee_id, project_title, start_at, end_at, status, booked_by) VALUES (%s,%s,'T2',%s,%s,'confirmed',%s)",
                     (hw["id"], emp["id"], t0 + timedelta(hours=1), t1 + timedelta(hours=1), owner["id"]),
                 )
-            assert False, "Expected ExclusionViolation from btree_gist EXCLUDE constraint"
+            raise AssertionError("Expected ExclusionViolation from btree_gist EXCLUDE constraint")
         except pg_errors.ExclusionViolation:
             pass
 
@@ -257,7 +257,7 @@ def test_journal_lines_and_payslips_immutable_triggers(app):
         try:
             with db_cursor(commit=True) as cur:
                 cur.execute("UPDATE journal_lines SET debit_bdt = 999999 WHERE id = %s", (jl["id"],))
-            assert False, "Expected RaiseException from journal_lines immutability trigger"
+            raise AssertionError("Expected RaiseException from journal_lines immutability trigger")
         except pg_errors.RaiseException:
             pass
         ps = query_one("SELECT id FROM payslips LIMIT 1")
@@ -265,7 +265,7 @@ def test_journal_lines_and_payslips_immutable_triggers(app):
             try:
                 with db_cursor(commit=True) as cur:
                     cur.execute("DELETE FROM payslips WHERE id = %s", (ps["id"],))
-                assert False, "Expected RaiseException from payslips immutability trigger"
+                raise AssertionError("Expected RaiseException from payslips immutability trigger")
             except pg_errors.RaiseException:
                 pass
 
@@ -395,7 +395,7 @@ def test_fiscal_period_lock_credit_notes_and_reconciliation(app, client):
                     ],
                     1,
                 )
-            assert False, "Expected ValueError when posting to closed fiscal period"
+            raise AssertionError("Expected ValueError when posting to closed fiscal period")
         except ValueError as exc:
             assert "closed" in str(exc).lower()
 

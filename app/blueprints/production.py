@@ -4,17 +4,18 @@ from __future__ import annotations
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
-import uuid
 
 from flask import Blueprint, g, jsonify, render_template, request
 
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
-from app.rbac import has_permission, require_module
+from app.rbac import ROLE_OWNER, has_permission, require_module
+from app.safe_input import bounded_decimal, bounded_int, clean_text, json_body, register_input_error_handlers, validate_asset_link
 from app.settings_engine import get_setting
-from app.utils import d2, d4, is_valid_external_link, utc_now
+from app.utils import d2, utc_now
 
 production_bp = Blueprint("production", __name__)
+register_input_error_handlers(production_bp)
 
 STAGES = [
     ("footage_received", "Footage Received"),
@@ -32,7 +33,7 @@ _EDITOR_STAGE_TRANSITIONS: dict[str, set[str]] = {
     "rough_cut": {"sound_color", "footage_received"},
     "sound_color": {"internal_qc", "rough_cut"},
     "internal_qc": {"client_review", "revisions", "sound_color"},
-    "client_review": {"revisions"},
+    "client_review": set(),
     "revisions": {"internal_qc", "client_review", "final_delivery"},
     "final_delivery": set(),
 }
@@ -72,7 +73,7 @@ def production_board():
         per_page = 100
     offset = (page - 1) * per_page
 
-    cnt_row = query_one(f"SELECT COUNT(*) AS c FROM deliverables d {where_clause}", params)
+    cnt_row = query_one(f"SELECT COUNT(*) AS c FROM deliverables d {where_clause}", params)  # nosec B608  # where clause is a fixed literal chosen by role; values bound, see docs/security/SQL_REVIEW.md
     total_deliverables = int(cnt_row["c"] or 0) if cnt_row else 0
     total_pages = max(1, (total_deliverables + per_page - 1) // per_page)
     if page > total_pages:
@@ -93,7 +94,7 @@ def production_board():
         {where_clause}
         ORDER BY d.due_at ASC, d.id DESC
         LIMIT %s OFFSET %s
-        """,
+        """,  # nosec B608  # where clause is a fixed literal chosen by role; values bound, see docs/security/SQL_REVIEW.md
         (*params, per_page, offset),
     )
     deliv_ids = [d["id"] for d in deliverables]
@@ -121,8 +122,19 @@ def production_board():
         links_by_deliv.setdefault(lk["deliverable_id"], []).append(lk)
     review_counts = {r["deliverable_id"]: r for r in review_counts_rows}
 
-    projects = query_all("SELECT p.id, p.title, c.company_name FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.status = 'active' ORDER BY p.id DESC")
-    editors = query_all("SELECT id, full_name, skill_tags FROM employees WHERE status = 'active' ORDER BY full_name")
+    can_create_deliverables = has_permission(user, "production", "create")
+    if can_create_deliverables and not where_clause:
+        projects = query_all("SELECT p.id, p.title, c.company_name FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.status = 'active' ORDER BY p.id DESC")
+        editors = query_all("SELECT id, full_name, skill_tags FROM employees WHERE status = 'active' ORDER BY full_name")
+        clients_list = query_all("SELECT id, company_name FROM clients ORDER BY company_name")
+        packages = query_all("SELECT * FROM packages WHERE is_active = TRUE ORDER BY id")
+    else:
+        projects = []
+        editors = sorted({d["editor_name"] for d in deliverables if d.get("editor_name")})
+        editors = [{"id": i, "full_name": n, "skill_tags": []} for i, n in enumerate(editors)]
+        clients_list = sorted({d["client_name"] for d in deliverables if d.get("client_name")})
+        clients_list = [{"id": i, "company_name": n} for i, n in enumerate(clients_list)]
+        packages = []
     if where_clause:
         review_queue = query_all(
             """
@@ -148,8 +160,6 @@ def production_board():
             LIMIT 50
             """
         )
-    packages = query_all("SELECT * FROM packages WHERE is_active = TRUE ORDER BY id")
-    clients_list = query_all("SELECT id, company_name FROM clients ORDER BY company_name")
     return render_template(
         "production.html",
         stages=STAGES,
@@ -171,8 +181,8 @@ def production_board():
 @production_bp.route("/production/api/deliverables", methods=["POST"])
 @require_module("production", "create")
 def api_create_deliverable():
-    data = request.get_json(silent=True) or {}
-    project_id = data.get("project_id")
+    data = json_body()
+    project_id = bounded_int(data.get("project_id"), 1, 2**31 - 1, default=0)
     proj = query_one(
         """
         SELECT p.*, cv.included_revisions, cv.sla_turnaround_hours
@@ -186,19 +196,26 @@ def api_create_deliverable():
     if not proj:
         return jsonify({"error": "Project not found"}), 404
 
-    title = (data.get("title") or "").strip()
+    title = clean_text(data.get("title"), 200, keep_newlines=False)
     if not title:
         return jsonify({"error": "title is required"}), 400
 
-    raw_url = (data.get("raw_footage_url") or "").strip()
-    if raw_url and not is_valid_external_link(raw_url):
-        return jsonify({"error": "raw_footage_url must be an http/https link (no file uploads)"}), 400
+    raw_url_in = data.get("raw_footage_url")
+    raw_url = validate_asset_link(raw_url_in) if isinstance(raw_url_in, str) and raw_url_in.strip() else ""
+    if raw_url_in not in (None, "") and not raw_url:
+        return jsonify({"error": "raw_footage_url must be an https link on an allowed host (no file uploads)"}), 400
 
-    dtype = data.get("deliverable_type", "YouTube Video")
+    dtype = clean_text(data.get("deliverable_type", "YouTube Video"), 60, keep_newlines=False) or "YouTube Video"
     turnaround_map = get_setting("production", "default_turnaround_hours", {}) or {}
     default_tat = turnaround_map.get(dtype, 48) if isinstance(turnaround_map, dict) else 48
-    sla_hours = int(data.get("sla_hours") or proj["sla_turnaround_hours"] or default_tat)
-    included_revs = int(data.get("included_revisions") if data.get("included_revisions") is not None else (proj["included_revisions"] or 2))
+    sla_hours = bounded_int(data.get("sla_hours") or proj["sla_turnaround_hours"] or default_tat, 1, 24 * 365)
+    included_revs = bounded_int(data.get("included_revisions") if data.get("included_revisions") is not None else (proj["included_revisions"] or 2), 0, 100)
+    editor_id_in = data.get("assigned_editor_id")
+    editor_id = bounded_int(editor_id_in, 1, 2**31 - 1) if editor_id_in not in (None, "", 0) else None
+    if editor_id is not None and not query_one("SELECT id FROM employees WHERE id = %s AND status = 'active'", (editor_id,)):
+        return jsonify({"error": "assigned_editor_id does not match an active employee"}), 400
+    est_hours = bounded_decimal(data.get("estimated_hours"), Decimal("0"), Decimal("100000"), default=Decimal("12"))
+    finished_min = bounded_decimal(data.get("finished_minutes"), Decimal("0"), Decimal("100000"), default=Decimal("15"))
     now = utc_now()
     due_at = now + timedelta(hours=sla_hours)
 
@@ -216,15 +233,15 @@ def api_create_deliverable():
                 project_id,
                 proj["client_id"],
                 title,
-                data.get("deliverable_type", "YouTube Video"),
-                data.get("assigned_editor_id") or None,
-                d2(data.get("estimated_hours", 12)),
-                d2(data.get("finished_minutes", 15)),
+                dtype,
+                editor_id,
+                est_hours,
+                finished_min,
                 sla_hours,
                 now,
                 due_at,
                 included_revs,
-                (data.get("brief_notes") or "").strip(),
+                clean_text(data.get("brief_notes"), 2000),
             ),
         )
         deliv = cur.fetchone()
@@ -357,32 +374,41 @@ def _validate_stage_transition_for_actor(
     allowed_targets = _EDITOR_STAGE_TRANSITIONS.get(from_stage, set())
     if to_stage not in allowed_targets:
         return {"error": f"Stage transition from '{from_stage}' to '{to_stage}' requires PM/Owner approval."}, 409
-    if to_stage == "final_delivery" and not (deliv.get("client_approved_at") or deliv.get("extra_revision_approved")):
-        return {"error": "Client approval or PM sign-off required before final delivery."}, 409
+    if to_stage == "final_delivery" and not deliv.get("client_approved_at"):
+        return {"error": "Client approval is required before an editor can ship final delivery (PM/Owner can override)."}, 409
     return None
 
 
 def execute_stage_transition(
     deliv_id: int,
     to_stage: str,
-    actor_user_id: int,
+    actor_user_id: int | None,
     note: str = "",
     link_url: str = "",
     version_label: str = "",
+    integration_actor: str | None = None,
 ) -> tuple[dict, int]:
-    """Perform deliverable stage transition with state machine, RBAC, SLA pause/resume & revision overage guard."""
+    """Perform deliverable stage transition with state machine, RBAC, SLA pause/resume & revision overage guard.
+
+    ``integration_actor`` (e.g. "frameio") performs a signed-webhook transition without impersonating a human user:
+    the actor id is NULL in revisions/stages/audit and only client_review -> revisions is permitted.
+    """
     if to_stage not in STAGE_KEYS:
         return {"error": "Invalid target stage"}, 400
 
-    actor = query_one(
-        """
-        SELECT u.id, u.designation_id, u.client_id, d.code AS designation_code
-        FROM users u
-        JOIN designations d ON d.id = u.designation_id
-        WHERE u.id = %s AND u.status = 'active'
-        """,
-        (actor_user_id,),
-    )
+    if integration_actor:
+        actor = None
+        actor_user_id = None
+    else:
+        actor = query_one(
+            """
+            SELECT u.id, u.designation_id, u.client_id, d.code AS designation_code
+            FROM users u
+            JOIN designations d ON d.id = u.designation_id
+            WHERE u.id = %s AND u.status = 'active'
+            """,
+            (actor_user_id,),
+        )
     lock_overage = bool(get_setting("production", "revision_overage_lock", True))
     pause_enabled = bool(get_setting("production", "sla_pause_on_client_review", True))
     now_utc = utc_now()
@@ -406,7 +432,12 @@ def execute_stage_transition(
         proj_meta = cur.fetchone() or {}
 
         from_stage = locked_d["stage"]
-        gate_err_locked = _validate_stage_transition_for_actor(actor, locked_d, from_stage, to_stage)
+        if integration_actor:
+            gate_err_locked = None
+            if from_stage != "client_review" or to_stage != "revisions":
+                gate_err_locked = ({"error": f"Integration '{integration_actor}' may only request revisions during client_review."}, 409)
+        else:
+            gate_err_locked = _validate_stage_transition_for_actor(actor, locked_d, from_stage, to_stage)
         if gate_err_locked:
             return gate_err_locked
         if lock_overage and from_stage == "revisions" and locked_d["extra_revision_overage_flagged"] and not locked_d["extra_revision_approved"]:
@@ -501,24 +532,36 @@ def execute_stage_transition(
         )
 
         if link_url:
-            if not is_valid_external_link(link_url):
-                raise ValueError("Invalid external link URL")
+            link_url = validate_asset_link(link_url)
+            if not link_url:
+                raise ValueError("Invalid external link URL (https on an allowed host required)")
             kind = "final_delivery" if to_stage == "final_delivery" else "review_v"
             cur.execute(
                 "INSERT INTO asset_links (deliverable_id, link_kind, version_label, url, access_note, added_by) VALUES (%s, %s, %s, %s, %s, %s)",
                 (deliv_id, kind, version_label or f"v{new_rev_count + 1}", link_url, note, actor_user_id),
             )
 
+        pay_item = None
         if to_stage == "final_delivery":
-            _maybe_generate_editor_pay_item(cur, updated, "final_delivery", actor_user_id)
+            pay_item = _maybe_generate_editor_pay_item(cur, updated, "final_delivery", actor_user_id)
 
-    log_audit(
-        "deliverable_stage_changed",
-        "deliverable",
-        deliv_id,
-        old_data={"stage": from_stage, "revision_count": locked_d["revision_count"]},
-        new_data={"stage": to_stage, "revision_count": new_rev_count, "overage_triggered": overage_triggered, "sla_paused_seconds": new_paused_seconds},
-    )
+        log_audit(
+            "deliverable_stage_changed",
+            "deliverable",
+            deliv_id,
+            old_data={"stage": from_stage, "revision_count": locked_d["revision_count"]},
+            new_data={
+                "stage": to_stage,
+                "revision_count": new_rev_count,
+                "overage_triggered": overage_triggered,
+                "sla_paused_seconds": new_paused_seconds,
+                "pay_item_id": pay_item["id"] if pay_item else None,
+            },
+            actor_id=actor_user_id,
+            actor_email=f"{integration_actor}@integration" if integration_actor else None,
+            source=integration_actor or "web",
+            cur=cur,
+        )
     from app.automation_engine import trigger_automations
     trigger_automations(
         "deliverable.stage_changed",
@@ -531,14 +574,14 @@ def execute_stage_transition(
 @production_bp.route("/production/api/deliverables/<int:deliv_id>/transition", methods=["POST"])
 @require_module("production", "edit")
 def api_transition_deliverable(deliv_id: int):
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     payload, code = execute_stage_transition(
         deliv_id=deliv_id,
-        to_stage=data.get("to_stage") or "",
+        to_stage=clean_text(data.get("to_stage"), 40, keep_newlines=False),
         actor_user_id=g.current_user["id"],
-        note=(data.get("note") or "").strip(),
-        link_url=(data.get("link_url") or "").strip(),
-        version_label=(data.get("version_label") or "").strip(),
+        note=clean_text(data.get("note"), 500),
+        link_url=clean_text(data.get("link_url"), 2048, keep_newlines=False),
+        version_label=clean_text(data.get("version_label"), 40, keep_newlines=False),
     )
     return jsonify(payload), code
 
@@ -546,9 +589,18 @@ def api_transition_deliverable(deliv_id: int):
 @production_bp.route("/production/api/deliverables/<int:deliv_id>/approve-overage", methods=["POST"])
 @require_module("production", "approve")
 def api_approve_overage(deliv_id: int):
-    """PM approves or waives an extra revision overage flag so editing can proceed."""
-    data = request.get_json(silent=True) or {}
-    bill_client = bool(data.get("bill_client", True))
+    """Approve (or, owner only, waive/reduce) an extra revision overage.
+
+    Dual control: the approver must differ from the user who triggered the overage round. Fees are capped at the
+    contract rate; waiving or reducing a fee is owner-only and needs a reason. The state flip is a single
+    conditional UPDATE so concurrent approvals cannot double-bill, and the audit row shares the transaction.
+    """
+    data = json_body()
+    bill_client = data.get("bill_client", True)
+    if not isinstance(bill_client, bool):
+        return jsonify({"error": "bill_client must be a boolean"}), 400
+    reason = clean_text(data.get("reason"), 500, keep_newlines=False)
+    actor = g.current_user
     deliv = query_one(
         """
         SELECT d.*, p.contract_id, cv.extra_revision_fee, cv.currency
@@ -568,34 +620,64 @@ def api_approve_overage(deliv_id: int):
     if deliv.get("extra_revision_approved"):
         return jsonify({"error": "Extra-revision overage has already been approved for this deliverable."}), 409
 
+    contract_fee = d2(deliv.get("extra_revision_fee") or 150)
     try:
         raw_fee = data.get("overage_fee")
-        fee = d2(raw_fee if raw_fee not in (None, "") else (deliv.get("extra_revision_fee") or 150)) if bill_client else Decimal("0.00")
+        fee = d2(raw_fee if raw_fee not in (None, "") else contract_fee) if bill_client else Decimal("0.00")
     except (InvalidOperation, ValueError, TypeError):
         return jsonify({"error": "Invalid numeric overage_fee"}), 400
     if fee < Decimal("0.00"):
         return jsonify({"error": "overage_fee must be non-negative"}), 400
+    if fee > contract_fee:
+        return jsonify({"error": f"overage_fee cannot exceed the contract rate ({contract_fee})"}), 400
+    is_waiver = (not bill_client) or fee < contract_fee
+    if is_waiver:
+        if actor["designation_code"] != ROLE_OWNER:
+            return jsonify({"error": "Only the owner can waive or reduce an overage fee"}), 403
+        if len(reason) < 5:
+            return jsonify({"error": "A reason is required when waiving or reducing an overage fee"}), 400
 
     with db_cursor(commit=True) as cur:
+        cur.execute(
+            "SELECT id, requested_by_id FROM revisions WHERE deliverable_id = %s AND is_overage = TRUE ORDER BY id DESC LIMIT 1 FOR UPDATE",
+            (deliv_id,),
+        )
+        rev = cur.fetchone()
+        if rev and rev["requested_by_id"] == actor["id"]:
+            return jsonify({"error": "Dual-control violation: the user who triggered the overage cannot approve or waive it"}), 403
         cur.execute(
             """
             UPDATE deliverables
             SET extra_revision_approved = TRUE,
                 extra_revision_fee_applied = extra_revision_fee_applied + %s,
                 updated_at = (NOW() AT TIME ZONE 'UTC')
-            WHERE id = %s
+            WHERE id = %s AND extra_revision_approved = FALSE AND extra_revision_overage_flagged = TRUE
+            RETURNING id
             """,
             (fee, deliv_id),
         )
-        cur.execute(
-            """
-            UPDATE revisions
-            SET pm_approved = TRUE, pm_approver_id = %s, overage_fee = %s
-            WHERE id = (SELECT id FROM revisions WHERE deliverable_id = %s ORDER BY id DESC LIMIT 1)
-            """,
-            (g.current_user["id"], fee, deliv_id),
+        if not cur.fetchone():
+            return jsonify({"error": "Extra-revision overage has already been approved for this deliverable."}), 409
+        if rev:
+            cur.execute(
+                "UPDATE revisions SET pm_approved = TRUE, pm_approver_id = %s, overage_fee = %s, overage_reason = %s WHERE id = %s",
+                (actor["id"], fee, reason, rev["id"]),
+            )
+        log_audit(
+            "revision_overage_approved",
+            "deliverable",
+            deliv_id,
+            new_data={
+                "bill_client": bill_client,
+                "fee": str(fee),
+                "contract_fee": str(contract_fee),
+                "waiver": is_waiver,
+                "reason": reason,
+                "requested_by_id": rev["requested_by_id"] if rev else None,
+                "approver_id": actor["id"],
+            },
+            cur=cur,
         )
-    log_audit("revision_overage_approved", "deliverable", deliv_id, new_data={"bill_client": bill_client, "fee": str(fee)})
     return jsonify({"ok": True, "fee_applied": str(fee)})
 
 
@@ -605,18 +687,21 @@ def api_add_asset_link(deliv_id: int):
     """Links-only policy: strictly forbid binary video file uploads and store validated external URLs."""
     if request.files:
         return jsonify({"error": "Links-only policy: binary file uploads are forbidden. Paste a Drive/Dropbox/Frame.io URL."}), 400
-    deliv = query_one("SELECT id, assigned_editor_id, client_id FROM deliverables WHERE id = %s", (deliv_id,))
+    deliv = query_one("SELECT id, assigned_editor_id, client_id, client_approved_at FROM deliverables WHERE id = %s", (deliv_id,))
     if not deliv:
         return jsonify({"error": "Deliverable not found"}), 404
     if not can_access_deliverable(g.current_user, deliv):
         return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
-    data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
+    data = json_body()
+    url_in = data.get("url")
     kind = data.get("link_kind", "review_v")
     if kind not in ("raw_footage", "working_project", "review_v", "final_delivery"):
         return jsonify({"error": "Invalid link_kind"}), 400
-    if not is_valid_external_link(url):
-        return jsonify({"error": "Valid http/https URL required"}), 400
+    if kind == "final_delivery" and not deliv.get("client_approved_at") and not has_permission(g.current_user, "production", "approve"):
+        return jsonify({"error": "final_delivery links require client approval or production.approve"}), 403
+    url = validate_asset_link(url_in) if isinstance(url_in, str) else ""
+    if not url:
+        return jsonify({"error": "A valid https URL on an allowed host is required (no credentials in the URL)"}), 400
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -625,7 +710,7 @@ def api_add_asset_link(deliv_id: int):
             VALUES (%s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (deliv_id, kind, (data.get("version_label") or "v1").strip(), url, (data.get("access_note") or "").strip(), g.current_user["id"]),
+            (deliv_id, kind, clean_text(data.get("version_label") or "v1", 40, keep_newlines=False), url, clean_text(data.get("access_note"), 500), g.current_user["id"]),
         )
         link = cur.fetchone()
     log_audit("asset_link_added", "deliverable", deliv_id, new_data={"kind": kind, "url": url})
@@ -667,7 +752,7 @@ def api_log_deliverable_hours(deliv_id: int):
         return jsonify({"error": "Deliverable not found"}), 404
     if not can_access_deliverable(g.current_user, deliv):
         return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     try:
         hrs = d2(data.get("hours") or 0)
     except (InvalidOperation, ValueError, TypeError):
@@ -710,7 +795,7 @@ def api_list_review_comments(deliv_id: int):
         (deliv_id,),
     )
     style_rules = query_all(
-        "SELECT id, category, rule_title, content FROM client_style_memory WHERE client_id = %s AND is_active = TRUE ORDER BY id DESC LIMIT 12",
+        "SELECT id, category, rule_title, content FROM client_style_memory WHERE client_id = %s AND is_active = TRUE AND review_status = 'approved' ORDER BY id DESC LIMIT 12",
         (deliv["client_id"],),
     )
     return jsonify({"deliverable": deliv, "comments": comments, "style_rules": style_rules})
@@ -724,14 +809,17 @@ def api_add_review_comment(deliv_id: int):
         return jsonify({"error": "Deliverable not found"}), 404
     if not can_access_deliverable(g.current_user, deliv):
         return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
-    data = request.get_json(silent=True) or {}
-    body = (data.get("body") or "").strip()
+    data = json_body()
+    body = clean_text(data.get("body"), 2000)
     if not body:
         return jsonify({"error": "Comment body is required"}), 400
-    tc_sec, tc_lbl = parse_timecode_sec(data.get("timecode") or data.get("timecode_sec") or "00:00")
+    tc_sec, tc_lbl = parse_timecode_sec(clean_text(data.get("timecode") or data.get("timecode_sec") or "00:00", 20, keep_newlines=False))
     cat = data.get("category", "cut")
     if cat not in ("cut", "color", "sound", "vfx", "caption", "general"):
         cat = "general"
+    asset_link_id = bounded_int(data.get("asset_link_id"), 1, 2**31 - 1) if data.get("asset_link_id") else None
+    if asset_link_id is not None and not query_one("SELECT id FROM asset_links WHERE id = %s AND deliverable_id = %s", (asset_link_id, deliv_id)):
+        return jsonify({"error": "asset_link_id does not belong to this deliverable"}), 400
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -739,7 +827,7 @@ def api_add_review_comment(deliv_id: int):
             VALUES (%s, %s, %s, %s, 'internal', %s, %s, %s, %s)
             RETURNING *
             """,
-            (deliv_id, data.get("asset_link_id") or None, tc_sec, tc_lbl, g.current_user["id"], g.current_user["full_name"], body, cat),
+            (deliv_id, asset_link_id, tc_sec, tc_lbl, g.current_user["id"], g.current_user["full_name"], body, cat),
         )
         c = cur.fetchone()
     log_audit("review_comment_added", "deliverable", deliv_id, new_data={"timecode": tc_lbl, "category": cat})
@@ -762,7 +850,7 @@ def api_resolve_review_comment(comment_id: int):
         return jsonify({"error": "Comment not found"}), 404
     if not can_access_deliverable(g.current_user, existing):
         return jsonify({"error": "Forbidden: deliverable is not assigned to you"}), 403
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     resolved = bool(data.get("resolved", True))
     with db_cursor(commit=True) as cur:
         cur.execute(

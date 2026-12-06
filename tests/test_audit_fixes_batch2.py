@@ -1,7 +1,7 @@
 """Regression tests for Batch 2 audit fixes (P0-2, P0-3, P0-4, P1-3, M1)."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from app.db import db_cursor, query_one
@@ -80,7 +80,7 @@ def test_payroll_disbursement_rejects_revenue_account_and_allows_cash(app, clien
     r_run = client.post(
         "/payroll/api/runs",
         headers={"X-CSRF-Token": csrf_acc},
-        json={"month_key": "2027-02"},
+        json={"month_key": "2027-02", "allow_future_month": True},
     )
     assert r_run.status_code == 201
     run_id = r_run.get_json()["payroll_run"]["id"]
@@ -160,7 +160,15 @@ def test_credit_notes_reconcile_open_ar_and_trial_balance_ignores_voided_entries
         headers={"X-CSRF-Token": csrf_own},
         json={"invoice_id": inv_id, "amount_fx": 400, "refund_channel": "ar_credit", "reason": "Close remainder"},
     )
-    assert r_cn2.status_code == 201
+    # cumulative credits on the invoice (72,000 BDT) exceed the approval threshold: a second person must approve (R-B-05)
+    assert r_cn2.status_code == 202
+    csrf_acc2 = login_as(client, "accounts@storyzenic.com", "Accounts!2026")
+    assert client.post(
+        f"/admin/api/approvals/{r_cn2.get_json()['approval_id']}/decide",
+        headers={"X-CSRF-Token": csrf_acc2},
+        json={"decision": "approved"},
+    ).status_code == 200
+    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
     with app.app_context():
         assert query_one("SELECT status FROM invoices WHERE id = %s", (inv_id,))["status"] == "paid"
 
@@ -173,7 +181,7 @@ def test_credit_notes_reconcile_open_ar_and_trial_balance_ignores_voided_entries
     with app.app_context(), db_cursor(commit=True) as cur:
         cur.execute(
             "INSERT INTO journal_entries (entry_number, entry_date, reference_type, description, status) VALUES ('JE-VOIDED-M1', %s, 'test_void', 'Voided test JE', 'voided') RETURNING id",
-            (date.today(),),
+            (datetime.now(timezone.utc).date(),),
         )
         vje_id = cur.fetchone()["id"]
         cur.execute(

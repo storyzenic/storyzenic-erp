@@ -59,7 +59,7 @@
       <select class="br-select" id="asgn-week">{% for w in weeks %}<option value="{{ w }}">{{ w }}</option>{% endfor %}</select>
     </div>
     <div class="sz-field" style="display:flex;align-items:flex-end;">
-      <button class="br-btn br-btn-primary" onclick="suggestEditors()">Find Best Match</button>
+      <button class="br-btn br-btn-primary" data-click="suggestEditors()">Find Best Match</button>
     </div>
   </div>
   <div id="suggest-results" style="margin-top:14px;"></div>
@@ -67,7 +67,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce }}">
 function suggestEditors() {
   var skill = encodeURIComponent(document.getElementById('asgn-skill').value.trim());
   var wk = encodeURIComponent(document.getElementById('asgn-week').value);
@@ -79,7 +79,7 @@ function suggestEditors() {
       box.innerHTML = d.suggestions.map(function (s) {
         return '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border:1px solid var(--border-subtle);border-radius:10px;margin-bottom:8px;background:var(--bg-elevated);">' +
           '<div><strong>' + e(s.full_name) + '</strong> · Free: <strong style="font-variant-numeric:tabular-nums;">' + e(s.free_hours) + 'h</strong>' + (s.skill_match ? ' <span class="br-badge ok">Skill Match</span>' : '') + '</div>' +
-          '<button class="br-btn br-btn-primary" onclick="assignEditor(' + Number(s.employee_id) + ')">Assign</button>' +
+          '<button class="br-btn br-btn-primary" data-click="assignEditor(' + Number(s.employee_id) + ')">Assign</button>' +
         '</div>';
       }).join('') || '<div class="sz-empty">No matching editors</div>';
     });

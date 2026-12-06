@@ -92,17 +92,65 @@
     setTimeout(function () { if (item.parentNode) item.remove(); }, 3400);
   };
 
+  var szInflight = {};
+  function szNewKey() {
+    if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    return Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  }
+
+  function szWithReauth(send) {
+    return send().then(function (resp) {
+      if (resp.status !== 403) return resp;
+      return resp.clone().json().then(function (j) {
+        if (!j || !j.reauth_required) return resp;
+        var pw = window.prompt('This action needs a recent sign-in check. Confirm your password:');
+        if (!pw) return resp;
+        var code = '';
+        if (j.totp_required) {
+          code = window.prompt('Enter your current 6-digit authenticator code:');
+          if (!code) return resp;
+        }
+        return fetch('/api/auth/reauth', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken() },
+          body: JSON.stringify({ current_password: pw, code: code })
+        }).then(function (r) {
+          if (r.ok) return send();
+          return r.json().then(function (e) {
+            if (window.szToast) window.szToast(e.error || 'Re-authentication failed', 'error');
+            return resp;
+          });
+        });
+      }).catch(function () { return resp; });
+    });
+  }
+
   window.szFetch = function (url, opts) {
     opts = opts || {};
     var headers = Object.assign({}, opts.headers || {});
     var method = (opts.method || 'GET').toUpperCase();
+    var money = false;
     if (method !== 'GET' && method !== 'HEAD') {
       headers['X-CSRF-Token'] = csrfToken();
       if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
       }
+      money = typeof opts.body === 'string' && /^\/(accounting|payroll|vendors)\/api\//.test(String(url));
     }
-    return fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+    if (!money) {
+      var send = function () { return fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers })); };
+      return method === 'GET' || method === 'HEAD' ? send() : szWithReauth(send);
+    }
+    var sig = method + ' ' + url + ' ' + opts.body;
+    if (!szInflight[sig]) {
+      if (!headers['Idempotency-Key']) headers['Idempotency-Key'] = szNewKey();
+      var base = fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+      szInflight[sig] = base;
+      var release = function () { delete szInflight[sig]; };
+      base.then(release, release);
+    }
+    return szInflight[sig].then(function (resp) { return resp.clone(); });
   };
 
   function store(k, v) {
@@ -148,11 +196,11 @@
         '<span class="sz-clock-pill" id="sz-dhaka-clock" title="Studio Time (Asia/Dhaka)">--:-- BST</span>' +
         '<button type="button" class="sz-cmd-pill" id="sz-cmd-open" title="Search or jump (Ctrl+K)">' + svg('search', 14) + '<span>Search or jump…</span><kbd>Ctrl K</kbd></button>' +
         '<div class="br-menu" id="sz-create-wrap">' +
-          '<button class="br-pill" type="button" id="sz-create-btn" aria-label="Quick create">' + svg('plus', 14) + '<span>New</span>' + svg('chevDown', 12) + '</button>' +
+          '<button class="br-pill" type="button" id="sz-create-btn" aria-label="New quick create" title="Quick create">' + svg('plus', 14) + '<span>New</span>' + svg('chevDown', 12) + '</button>' +
           '<div class="br-menu-pop" id="sz-create-pop" style="width:230px;"><div class="sz-drop-hdr">Quick Create</div><div id="sz-create-list"></div></div>' +
         '</div>' +
         '<div class="br-menu" id="br-notif-wrap">' +
-          '<button class="br-iconbtn" type="button" id="br-notif-btn" aria-label="Notifications" title="Notifications">' + svg('bell') + '<span class="br-notif-dot" id="br-notif-dot">0</span></button>' +
+          '<button class="br-iconbtn" type="button" id="br-notif-btn" aria-label="Notifications" title="Notifications">' + svg('bell') + '<span class="br-notif-dot" id="br-notif-dot" aria-hidden="true">0</span></button>' +
           '<div class="br-menu-pop" id="br-notif-pop" style="width:320px;max-height:70vh;overflow-y:auto;"><div style="font-size:12px;color:var(--text-muted);padding:6px;">Loading alerts…</div></div>' +
         '</div>' +
         '<div class="br-menu" id="sz-user-wrap">' +
@@ -162,7 +210,7 @@
             '<a class="sz-drop-item" href="/admin"><span>My Profile &amp; Security</span></a>' +
             '<a class="sz-drop-item" href="/calendar"><span>Master Calendar</span></a>' +
             '<a class="sz-drop-item" id="sz-user-settings-link" href="/settings" style="display:none;"><span>System Settings</span></a>' +
-            '<button class="sz-drop-item" type="button" onclick="if(window.openSzCommand)window.openSzCommand();"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
+            '<button class="sz-drop-item" type="button" data-click="openSzCommand()"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
             '<button class="sz-drop-item" type="button" id="br-theme"><span>Toggle Light / Dark</span></button>' +
             '<div class="sz-drop-div"></div>' +
             '<form method="POST" action="/logout" style="margin:0;"><input type="hidden" name="csrf_token" value="' + esc(csrfToken()) + '"><button class="sz-drop-item" type="submit" style="width:100%;color:var(--br-out);"><span>Sign Out</span>' + svg('logout', 14) + '</button></form>' +
@@ -259,6 +307,7 @@
     backdrop.className = 'sz-modal-backdrop';
     backdrop.innerHTML =
       '<div class="sz-modal" style="width:min(480px,100%);padding:16px;">' +
+        '<label class="sz-sr-only" for="sz-cmd-input">Search or jump to module</label>' +
         '<input class="br-input" id="sz-cmd-input" aria-label="Command palette filter" placeholder="Jump to any module or action… (Esc to close)" autocomplete="off">' +
         '<div id="sz-cmd-results" style="margin-top:10px;max-height:52vh;overflow:auto;"></div>' +
       '</div>';
@@ -359,8 +408,7 @@
         if (window.openSzCommand) window.openSzCommand();
       } else if (e.key === 'Escape') {
         b.classList.remove('br-side-open');
-        var cmd = document.getElementById('sz-cmd-modal');
-        if (cmd) cmd.classList.remove('open');
+        document.querySelectorAll('.sz-modal-backdrop.open').forEach(function (m) { m.classList.remove('open'); });
       }
     });
 
@@ -379,9 +427,11 @@
       var sLink = document.getElementById('sz-user-settings-link');
       if (sLink && d.can_settings) sLink.style.display = 'flex';
       var dot = document.getElementById('br-notif-dot');
+      var nBtn = document.getElementById('br-notif-btn');
       if (dot && d.unread_notifications > 0) {
         dot.textContent = d.unread_notifications;
         dot.classList.add('show');
+        if (nBtn) nBtn.setAttribute('aria-label', d.unread_notifications + ' unread notifications');
       }
 
       NAV_CACHE = d.items || [];
@@ -716,16 +766,20 @@ window.szOpenCustomFields = async function (entityType, entityId, label) {
   if (!modal) {
     modal = document.createElement('div');
     modal.id = 'sz-cf-modal';
-    modal.className = 'br-modal-bg';
+    modal.className = 'sz-modal-backdrop';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'sz-cf-title');
     modal.innerHTML =
-      '<div class="br-modal" style="max-width:480px;">' +
-      '<h3 id="sz-cf-title" style="margin-bottom:12px;">Custom Fields</h3>' +
+      '<div class="sz-modal" style="max-width:480px;">' +
+      '<h3 id="sz-cf-title" style="margin-top:0;margin-bottom:12px;">Custom Fields</h3>' +
       '<form id="sz-cf-form" class="sz-form-grid"></form>' +
       '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">' +
       '<button type="button" class="br-btn" id="sz-cf-cancel">Close</button>' +
       '<button type="button" class="br-btn br-btn-primary" id="sz-cf-save">Save Fields</button>' +
       '</div></div>';
     document.body.appendChild(modal);
+    modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.remove('open'); });
     document.getElementById('sz-cf-cancel').addEventListener('click', function () { modal.classList.remove('open'); });
   }
   document.getElementById('sz-cf-title').textContent = 'Custom Fields — ' + (label || (entityType + ' #' + entityId));

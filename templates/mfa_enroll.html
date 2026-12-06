@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ request.cookies.get('theme', 'dark') }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>Set Up Two-Factor Authentication — {{ app_name }}</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
+</head>
+<body class="br-page" style="padding-left:0;">
+  <main style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;">
+    <div class="br-card" style="width:min(480px,100%);padding:28px;">
+      <h1 style="margin:0 0 8px;font-size:20px;">Two-Factor Authentication Required</h1>
+      <p style="font-size:13px;color:var(--text-secondary);margin:0 0 18px;">
+        Your role requires an authenticator app. Generate a secret, add it to your app, then confirm with a 6-digit code.
+      </p>
+      <div id="mfa-error" class="br-badge bad" style="display:none;padding:8px 10px;margin-bottom:14px;" role="alert"></div>
+      <div id="step-setup">
+        {% if already_enabled %}
+        <p style="font-size:13px;">Two-factor authentication is already active on this account.</p>
+        <a class="br-btn br-btn-primary" href="/">Continue</a>
+        {% else %}
+        <div class="sz-field" style="margin-bottom:10px;">
+          <label for="mfa-password">Current password</label>
+          <input id="mfa-password" class="br-input" type="password" autocomplete="current-password">
+        </div>
+        <div class="sz-field" id="enrol-code-field" style="margin-bottom:10px;display:none;">
+          <label for="mfa-enrol-code">One-time enrolment code from an owner</label>
+          <input id="mfa-enrol-code" class="br-input" autocomplete="off" placeholder="XXXXX-XXXXX">
+        </div>
+        <button id="btn-setup" class="br-btn br-btn-primary" type="button">Generate authenticator secret</button>
+        {% endif %}
+      </div>
+      <div id="step-confirm" style="display:none;flex-direction:column;gap:12px;">
+        <div class="sz-field">
+          <label>Secret (enter manually in your authenticator app)</label>
+          <code id="mfa-secret" style="word-break:break-all;"></code>
+        </div>
+        <div class="sz-field">
+          <label for="mfa-code">6-Digit Authenticator Code</label>
+          <input id="mfa-code" class="br-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code">
+        </div>
+        <button id="btn-enable" class="br-btn br-btn-primary" type="button">Activate two-factor authentication</button>
+      </div>
+      <div id="step-codes" style="display:none;">
+        <p style="font-size:13px;">Store these one-time recovery codes somewhere safe. They are shown only once and each works a single time if you lose your device.</p>
+        <pre id="recovery-codes" style="font-size:14px;line-height:1.7;"></pre>
+        <a class="br-btn br-btn-primary" href="/">I have saved these codes &mdash; continue</a>
+      </div>
+    </div>
+  </main>
+  <script nonce="{{ csp_nonce }}">
+  (function () {
+    var token = document.querySelector('meta[name="csrf-token"]').content;
+    function show(el, on, display) { el.style.display = on ? (display || 'block') : 'none'; }
+    function err(msg) { var e = document.getElementById('mfa-error'); e.textContent = msg || ''; show(e, !!msg); }
+    function post(url, body) {
+      return fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
+        body: JSON.stringify(body || {})
+      }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); });
+    }
+    var setupBtn = document.getElementById('btn-setup');
+    if (setupBtn) {
+      setupBtn.addEventListener('click', function () {
+        err('');
+        post('/api/auth/mfa/setup', {
+          current_password: document.getElementById('mfa-password').value,
+          enrolment_code: document.getElementById('mfa-enrol-code').value
+        }).then(function (res) {
+          if (!res.ok) {
+            if (res.j.enrolment_code_required) show(document.getElementById('enrol-code-field'), true);
+            return err(res.j.error || 'MFA setup failed');
+          }
+          document.getElementById('mfa-secret').textContent = res.j.secret;
+          show(document.getElementById('step-setup'), false);
+          show(document.getElementById('step-confirm'), true, 'flex');
+        });
+      });
+    }
+    document.getElementById('btn-enable').addEventListener('click', function () {
+      err('');
+      post('/api/auth/mfa/enable', { code: document.getElementById('mfa-code').value }).then(function (res) {
+        if (!res.ok) return err(res.j.error || 'Invalid code');
+        document.getElementById('recovery-codes').textContent = (res.j.recovery_codes || []).join('\n');
+        show(document.getElementById('step-confirm'), false);
+        show(document.getElementById('step-codes'), true);
+      });
+    });
+  })();
+  </script>
+</body>
+</html>

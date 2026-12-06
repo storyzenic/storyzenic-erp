@@ -1,7 +1,29 @@
+# LOCAL DEVELOPMENT ONLY. Never run this file on a server: it enables insecure-dev secrets and demo seeding.
+# Production lives exclusively in docker-compose.prod.yml (includes Caddy/TLS, least-privilege DB role, hardening).
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-dev-env: &dev-env
+  FLASK_ENV: development
+  ALLOW_INSECURE_DEV: "1"
+  SECRET_KEY: ${SECRET_KEY:-change-me-dev-only-secret-key-for-local-compose-0001}
+  INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:-change-me-dev-only-encryption-key-local-0002}
+  DEVICE_PUSH_SHARED_SALT: ${DEVICE_PUSH_SHARED_SALT:-change-me-dev-only-device-salt-0003}
+  SEED_DEMO: "1"
+  DATABASE_URL: postgresql://${POSTGRES_USER:-storyzenic}:${POSTGRES_PASSWORD:-storyzenic_dev_pass}@postgres:5432/${POSTGRES_DB:-storyzenic_erp}
+  APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5050}
+  # The dev stack is reached directly (no reverse proxy), so X-Forwarded-For must not be trusted; set TRUST_PROXY=1 only behind a proxy.
+  TRUST_PROXY: ${TRUST_PROXY:-0}
+
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-storyzenic_erp}
       POSTGRES_USER: ${POSTGRES_USER:-storyzenic}
@@ -17,16 +39,15 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      target: test
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-storyzenic}:${POSTGRES_PASSWORD:-storyzenic_dev_pass}@postgres:5432/${POSTGRES_DB:-storyzenic_erp}
-      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5050}
-      ALLOW_INSECURE_DEV: "1"
-      SEED_DEMO: "1"
-      TRUST_PROXY: ${TRUST_PROXY:-1}
+      <<: *dev-env
     ports:
       - "127.0.0.1:5050:5000"
     depends_on:
@@ -34,51 +55,39 @@ services:
         condition: service_healthy
     volumes:
       - .:/app
-    command: ["sh", "-c", "python migrate.py && python seed.py && gunicorn --bind 0.0.0.0:5000 --workers 2 --threads 4 --reload wsgi:app"]
+    # Demo data is seeded explicitly: `docker compose run --rm app python seed.py`
+    command: ["sh", "-c", "python migrate.py && gunicorn --bind 0.0.0.0:5000 --workers 2 --threads 4 --reload wsgi:app"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:5000/healthz || exit 1"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=4)"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 60s
 
   worker:
-    build: .
+    build:
+      context: .
+      target: test
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-storyzenic}:${POSTGRES_PASSWORD:-storyzenic_dev_pass}@postgres:5432/${POSTGRES_DB:-storyzenic_erp}
+      <<: *dev-env
     depends_on:
       postgres:
+        condition: service_healthy
+      app:
         condition: service_healthy
     volumes:
       - .:/app
     command: ["python", "worker.py"]
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/worker_healthy && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/worker_healthy) )) -lt 300 ]"]
+      test: ["CMD", "python", "scripts/worker_healthcheck.py"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 90s
 
-  caddy:
-    image: caddy:2-alpine
-    profiles: ["prod"]
-    restart: unless-stopped
-    environment:
-      APP_DOMAIN: ${APP_DOMAIN:-app.storyzenic.com}
-      PUBLIC_SITE_DOMAIN: ${PUBLIC_SITE_DOMAIN:-storyzenic.com}
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on:
-      - app
-
 volumes:
   pgdata:
-  caddy_data:
-  caddy_config:

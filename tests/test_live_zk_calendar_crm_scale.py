@@ -1,12 +1,12 @@
 """Comprehensive tests for Live ZKTeco K40 integration, Calendar External Sync (Google/ClickUp/Outlook/ICS), and CRM Email Marketing & Client Journey."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.calendar_sync import parse_ics_events
-from app.db import db_cursor, query_all, query_one
+from app.db import db_cursor, query_one
 from tests.conftest import login_as
 
 
@@ -167,6 +167,10 @@ def test_crm_email_marketing_sequences_scoring_and_end_to_end_journey(app, clien
     )
     assert r_seq.status_code == 201
     seq_id = r_seq.get_json()["sequence"]["id"]
+    assert r_seq.get_json()["sequence"]["is_active"] is False
+    csrf_owner = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    assert client.post(f"/crm/api/sequences/{seq_id}/activate", headers={"X-CSRF-Token": csrf_owner}, json={}).status_code == 200
+    csrf_bd = login_as(client, "bd@storyzenic.com", "BD!2026")
 
     # 2. Bulk CSV Import with automatic scoring + sequence enrollment
     csv_data = (
@@ -206,8 +210,10 @@ def test_crm_email_marketing_sequences_scoring_and_end_to_end_journey(app, clien
     )
     assert r_camp.status_code == 201
     camp_id = r_camp.get_json()["campaign"]["id"]
-    r_send = client.post(f"/crm/api/campaigns/{camp_id}/send", headers={"X-CSRF-Token": csrf_bd}, json={"dry_run": True})
+    csrf_owner = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    r_send = client.post(f"/crm/api/campaigns/{camp_id}/send", headers={"X-CSRF-Token": csrf_owner}, json={})
     assert r_send.status_code == 200 and r_send.get_json()["sent"] >= 2
+    csrf_bd = login_as(client, "bd@storyzenic.com", "BD!2026")
 
     # 4. Track Open + Click -> boosts lead score; Unsubscribe -> sets opt-out on Noah
     with app.app_context():
@@ -222,7 +228,10 @@ def test_crm_email_marketing_sequences_scoring_and_end_to_end_journey(app, clien
         assert after_score > before_score
 
     # Unsubscribe Noah & ensure Noah is excluded from future campaign sends
-    assert client.get(f"/crm/email/unsubscribe/{noah_deliv['tracking_token']}").status_code == 200
+    assert client.get(f"/crm/email/unsubscribe/{noah_deliv['tracking_token']}").status_code == 200  # confirm page only (D-41)
+    with app.app_context():
+        assert query_one("SELECT email_opt_out FROM leads WHERE id = %s", (noah_id,))["email_opt_out"] is False
+    assert client.post(f"/api/v1/webhooks/email/unsubscribe/{noah_deliv['tracking_token']}").status_code == 200
     with app.app_context():
         assert query_one("SELECT email_opt_out FROM leads WHERE id = %s", (noah_id,))["email_opt_out"] is True
 
@@ -242,9 +251,12 @@ def test_crm_email_marketing_sequences_scoring_and_end_to_end_journey(app, clien
     assert r_prop.status_code == 201
     prop_id = r_prop.get_json()["proposal"]["id"]
 
+    with app.app_context():
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE proposals SET status = 'accepted' WHERE id = %s", (prop_id,))
     r_conv = client.post(f"/crm/api/proposals/{prop_id}/convert", headers={"X-CSRF-Token": csrf_bd}, json={})
     assert r_conv.status_code == 201
-    new_client_id = r_conv.get_json()["client_id"]
+    assert r_conv.get_json()["client_id"]
 
     # Check end-to-end Journey API contains email + discovery + conversion + 5 onboarding steps
     r_jr = client.get(f"/crm/api/leads/{elena_id}/journey")
