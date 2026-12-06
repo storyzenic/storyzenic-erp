@@ -1000,7 +1000,6 @@ def test_rd22_failed_auth_throttle_precedes_lookup_and_audit_is_sampled(app, cli
         with app.app_context():
             with db_cursor(commit=True) as cur:
                 cur.execute("DELETE FROM rate_limit_events WHERE bucket LIKE 'mcp:fail%'")
-                cur.execute("DELETE FROM audit_log WHERE action = 'mcp_auth_failed' AND false")
             before = query_one("SELECT COUNT(*) AS c FROM audit_log WHERE action = 'mcp_auth_failed'")["c"]
         codes = []
         for _ in range(8):
