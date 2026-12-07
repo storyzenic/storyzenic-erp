@@ -1,0 +1,280 @@
+{% extends "base.html" %}
+{% block title %}{{ emp.display_name or emp.full_name }} — People{% endblock %}
+{% block page_title %}{{ (emp.display_name or emp.full_name) | upper }}{% endblock %}
+{% block page_sub %}{{ emp.employee_code }} · {{ emp.dept_name or emp.department }} · {{ emp.role_name or emp.job_title or 'Staff' }}{% endblock %}
+{% block back_url %}/people{% endblock %}
+
+{% block content %}
+<div class="br-card" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:16px;">
+  {% if emp.avatar_sha256 %}
+  <img id="profile-avatar-img" src="/people/avatars/{{ emp.avatar_sha256 }}.webp" alt="{{ emp.display_name or emp.full_name }}" width="72" height="72" style="border-radius:50%;object-fit:cover;border:2px solid var(--brand-yellow);">
+  {% else %}
+  <div id="profile-avatar-fallback" style="width:72px;height:72px;border-radius:50%;background:var(--bg-elevated);border:2px solid var(--border-subtle);display:grid;place-items:center;font-weight:700;font-size:22px;color:var(--brand-yellow);">
+    {{ (emp.display_name or emp.full_name)[:2].upper() }}
+  </div>
+  {% endif %}
+  <div style="flex:1;min-width:220px;">
+    <h2 style="margin:0;font-size:20px;">{{ emp.display_name or emp.full_name }}</h2>
+    <div style="font-size:13px;color:var(--text-secondary);margin-top:4px;">
+      {{ emp.work_email }} · Manager: {{ emp.manager_name or 'None' }} · Language: <span class="br-badge">{{ emp.preferred_language.upper() }}</span>
+    </div>
+    {% if emp.bio %}
+    <p style="margin:8px 0 0;font-size:13px;color:var(--text-secondary);">{{ emp.bio }}</p>
+    {% endif %}
+  </div>
+  {% if can_edit %}
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <label class="br-btn" for="avatar-file-input" style="cursor:pointer;">Upload Photo
+      <input id="avatar-file-input" type="file" accept="image/webp,image/jpeg" style="display:none;">
+    </label>
+    {% if emp.avatar_sha256 %}
+    <button type="button" class="br-btn br-btn-danger" data-click="removeAvatar()">Remove Photo</button>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+
+<div class="sz-tabs" style="margin-bottom:14px;">
+  <button class="sz-tab {% if active_tab == 'overview' %}active{% endif %}" data-tab="overview">Overview</button>
+  <button class="sz-tab {% if active_tab == 'skills' %}active{% endif %}" data-tab="skills">Skills ({{ emp_skills | length }})</button>
+  <button class="sz-tab {% if active_tab == 'attendance' %}active{% endif %}" data-tab="attendance">Attendance</button>
+  {% if comp_visible or salary_blocked %}
+  <button class="sz-tab {% if active_tab == 'compensation' %}active{% endif %}" data-tab="compensation">Compensation</button>
+  {% endif %}
+  <button class="sz-tab {% if active_tab == 'documents' %}active{% endif %}" data-tab="documents">Documents &amp; Contacts</button>
+  <button class="sz-tab {% if active_tab == 'goals' %}active{% endif %}" data-tab="goals">Goals ({{ goals | length }})</button>
+</div>
+
+<div class="sz-panel {% if active_tab == 'overview' %}active{% endif %}" id="tab-overview">
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3>Employment Summary</h3>
+      <div style="font-size:13px;line-height:1.9;color:var(--text-secondary);">
+        <div>Code: <strong style="color:var(--text-primary);">{{ emp.employee_code }}</strong></div>
+        <div>Type: <strong style="color:var(--text-primary);">{{ emp.employment_type }}</strong> · Attendance: <strong style="color:var(--text-primary);">{{ emp.attendance_mode }}</strong></div>
+        <div>Workstation: <strong style="color:var(--text-primary);">{{ emp.workstation_label or '—' }}</strong></div>
+        <div>Weekly Capacity: <strong style="color:var(--text-primary);">{{ emp.weekly_capacity_hours }}h</strong></div>
+      </div>
+    </div>
+    {% if can_edit_hr %}
+    <div class="br-card">
+      <h3>Edit Profile</h3>
+      <form id="profile-edit-form" class="sz-form-grid">
+        <div class="sz-field"><label for="prof-display-name">Display Name</label><input class="br-input" id="prof-display-name" name="display_name" value="{{ emp.display_name }}"></div>
+        <div class="sz-field"><label for="prof-workstation">Workstation</label><input class="br-input" id="prof-workstation" name="workstation_label" value="{{ emp.workstation_label }}"></div>
+        <div class="sz-field">
+          <label for="prof-dept">Department</label>
+          <select class="br-select" id="prof-dept" name="department_id">
+            {% for d in departments %}
+            <option value="{{ d.id }}" {% if emp.department_id == d.id %}selected{% endif %}>{{ d.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="sz-field">
+          <label for="prof-mgr">Manager</label>
+          <select class="br-select" id="prof-mgr" name="manager_employee_id">
+            <option value="">None</option>
+            {% for m in managers %}
+            <option value="{{ m.id }}" {% if emp.manager_employee_id == m.id %}selected{% endif %}>{{ m.full_name }} ({{ m.employee_code }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="sz-field">
+          <label for="prof-lang">Language</label>
+          <select class="br-select" id="prof-lang" name="preferred_language">
+            <option value="en" {% if emp.preferred_language == 'en' %}selected{% endif %}>English</option>
+            <option value="bn" {% if emp.preferred_language == 'bn' %}selected{% endif %}>বাংলা (Bangla)</option>
+          </select>
+        </div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="prof-bio">Bio</label><textarea class="br-input" id="prof-bio" name="bio" rows="2">{{ emp.bio }}</textarea></div>
+        <div style="grid-column:1/-1;"><button type="submit" class="br-btn br-btn-primary">Save Changes</button></div>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="sz-panel {% if active_tab == 'skills' %}active{% endif %}" id="tab-skills">
+  <div class="br-card">
+    <h3>Skills Matrix</h3>
+    <table class="br-table">
+      <thead><tr><th scope="col">Skill</th><th scope="col">Category</th><th scope="col">Level (1–5)</th></tr></thead>
+      <tbody>
+        {% for s in emp_skills %}
+        <tr><td>{{ s.name }}</td><td><span class="br-badge">{{ s.category }}</span></td><td class="sz-num">{{ s.level }} / 5</td></tr>
+        {% else %}
+        <tr><td colspan="3" class="sz-empty">No skills recorded yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="sz-panel {% if active_tab == 'attendance' %}active{% endif %}" id="tab-attendance">
+  <div class="br-card">
+    <h3>Recent Attendance (14 Days)</h3>
+    <table class="br-table">
+      <thead><tr><th scope="col">Date</th><th scope="col">Status</th><th scope="col" class="sz-num">Worked</th><th scope="col" class="sz-num">Late</th><th scope="col" class="sz-num">OT</th></tr></thead>
+      <tbody>
+        {% for a in recent_attendance %}
+        <tr><td>{{ a.work_date }}</td><td><span class="br-badge">{{ a.status }}</span></td><td class="sz-num">{{ a.worked_minutes }}m</td><td class="sz-num">{{ a.late_minutes }}m</td><td class="sz-num">{{ a.ot_minutes }}m</td></tr>
+        {% else %}
+        <tr><td colspan="5" class="sz-empty">No recent attendance records.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if comp_visible or salary_blocked %}
+<div class="sz-panel {% if active_tab == 'compensation' %}active{% endif %}" id="tab-compensation">
+  {% if salary_blocked and not comp_visible %}
+  <div class="br-card" style="border-color:var(--br-out);">
+    <strong>Compensation View Held:</strong> An unresolved HR Red Flag currently blocks compensation details for this account. Contact HR / Finance.
+  </div>
+  {% else %}
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3>Pay Profiles</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Type</th><th scope="col" class="sz-num">Base</th><th scope="col">Effective</th><th scope="col">Status</th></tr></thead>
+        <tbody>
+          {% for p in pay_profiles %}
+          <tr><td>{{ p.pay_type }}</td><td class="sz-num">{{ p.base_amount }} {{ p.currency }}</td><td>{{ p.effective_from }}</td><td><span class="br-badge">{{ p.status }}</span></td></tr>
+          {% else %}
+          <tr><td colspan="4" class="sz-empty">No pay profiles.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="br-card">
+      <h3>Payout Methods</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Method</th><th scope="col">Provider</th><th scope="col">Account</th><th scope="col">Status</th></tr></thead>
+        <tbody>
+          {% for pm in payout_methods %}
+          <tr><td>{{ pm.method }}</td><td>{{ pm.provider_name or '—' }}</td><td>••••{{ pm.account_last4 }}</td><td><span class="br-badge">{{ pm.status }}</span></td></tr>
+          {% else %}
+          <tr><td colspan="4" class="sz-empty">No payout methods on file.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="sz-panel {% if active_tab == 'documents' %}active{% endif %}" id="tab-documents">
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3>Identity Documents</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Type</th><th scope="col">Number</th><th scope="col">Status</th>{% if can_approve %}<th scope="col">Reveal</th>{% endif %}</tr></thead>
+        <tbody>
+          {% for d in identity_docs %}
+          <tr>
+            <td>{{ d.doc_type.upper() }}</td>
+            <td>••••{{ d.number_last4 }}</td>
+            <td><span class="br-badge">{{ d.status }}</span></td>
+            {% if can_approve %}<td><button type="button" class="br-btn" data-click="revealDoc({{ d.id }})">Reveal</button></td>{% endif %}
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="sz-empty">No identity documents.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="br-card">
+      <h3>Emergency Contacts</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Contact</th><th scope="col">Relationship</th><th scope="col">Phone</th></tr></thead>
+        <tbody>
+          {% for c in emergency_contacts %}
+          <tr><td>{{ c.full_name }}{% if c.is_primary %} <span class="br-badge ok">Primary</span>{% endif %}</td><td>{{ c.relationship }}</td><td>••••{{ c.phone_last4 }}</td></tr>
+          {% else %}
+          <tr><td colspan="3" class="sz-empty">No emergency contacts.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="sz-panel {% if active_tab == 'goals' %}active{% endif %}" id="tab-goals">
+  <div class="br-card">
+    <h3>Assigned Goals &amp; OKRs</h3>
+    <table class="br-table">
+      <thead><tr><th scope="col">Title</th><th scope="col">Category</th><th scope="col">Period</th><th scope="col">Status</th></tr></thead>
+      <tbody>
+        {% for g in goals %}
+        <tr><td>{{ g.title }}</td><td>{{ g.category }}</td><td>{{ g.period_label }}</td><td><span class="br-badge">{{ g.status }}</span></td></tr>
+        {% else %}
+        <tr><td colspan="4" class="sz-empty">No active goals assigned.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+var EMP_ID = {{ emp.id }};
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('.sz-tab[data-tab]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-tab');
+      document.querySelectorAll('.sz-tab[data-tab]').forEach(function (b) { b.classList.toggle('active', b === btn); });
+      document.querySelectorAll('.sz-panel').forEach(function (p) { p.classList.toggle('active', p.id === 'tab-' + target); });
+    });
+  });
+  var avInput = document.getElementById('avatar-file-input');
+  if (avInput) {
+    avInput.addEventListener('change', function () {
+      if (!avInput.files || !avInput.files[0]) return;
+      var fd = new FormData();
+      fd.append('avatar', avInput.files[0]);
+      window.szFetch('/people/api/' + EMP_ID + '/avatar', { method: 'POST', body: fd })
+        .then(function (r) {
+          if (r.ok) location.reload();
+          else r.json().then(function (d) { window.szToast(d.error || 'Upload failed', 'error'); });
+        });
+    });
+  }
+  var peForm = document.getElementById('profile-edit-form');
+  if (peForm) {
+    peForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var fd = new FormData(peForm);
+      var payload = {};
+      fd.forEach(function (v, k) {
+        if (k === 'department_id' || k === 'manager_employee_id') {
+          payload[k] = v ? parseInt(v, 10) : null;
+        } else {
+          payload[k] = v;
+        }
+      });
+      window.szFetch('/people/api/' + EMP_ID, { method: 'PATCH', body: JSON.stringify(payload) })
+        .then(function (r) {
+          if (r.ok) { window.szToast('Profile updated'); location.reload(); }
+          else r.json().then(function (d) { window.szToast(d.error || 'Update failed', 'error'); });
+        });
+    });
+  }
+});
+window.removeAvatar = function () {
+  window.szFetch('/people/api/' + EMP_ID + '/avatar', { method: 'DELETE' }).then(function (r) {
+    if (r.ok) location.reload();
+  });
+};
+window.revealDoc = function (docId) {
+  window.szFetch('/people/api/' + EMP_ID + '/identity-docs/' + docId + '/reveal').then(function (r) {
+    return r.json().then(function (d) {
+      if (r.ok) window.szToast('Document number: ' + d.number);
+      else window.szToast(d.error || 'Step-up auth or approval required', 'error');
+    });
+  });
+};
+</script>
+{% endblock %}

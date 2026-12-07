@@ -194,9 +194,13 @@ def create_app(test_config: dict | None = None) -> Flask:
         if uid:
             g.current_user = query_one(
                 """
-                SELECT u.*, d.code AS designation_code, d.name AS designation_name
+                SELECT u.*, d.name AS designation_name,
+                       r.code AS role_code, r.name AS role_name, r.is_superadmin,
+                       r.requires_mfa AS role_requires_mfa, r.archived_at AS role_archived_at,
+                       r.updated_at AS role_updated_at
                 FROM users u
                 JOIN designations d ON d.id = u.designation_id
+                LEFT JOIN roles r ON r.id = u.role_id
                 WHERE u.id = %s AND u.status = 'active'
                 """,
                 (uid,),
@@ -253,8 +257,8 @@ def create_app(test_config: dict | None = None) -> Flask:
             "default-src 'self'; "
             f"script-src 'self' 'nonce-{nonce}'; "
             "script-src-attr 'none'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self'; "
             f"img-src {img_src}; "
             "connect-src 'self'; "
             "object-src 'none'; "
@@ -276,7 +280,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 else:
                     resp.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
         else:
-            sensitive_path = request.path.startswith(("/api/", "/admin", "/settings", "/mfa", "/login", "/audit", "/portal"))
+            sensitive_path = request.path.startswith(("/api/", "/admin", "/settings", "/mfa", "/login", "/audit", "/people", "/roles"))
             has_session = bool(request.cookies.get(app.config.get("SESSION_COOKIE_NAME", "session"))) or session.modified or bool(session)
             if sensitive_path or has_session:
                 resp.headers.setdefault("Cache-Control", "no-store, max-age=0")
@@ -285,13 +289,19 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.context_processor
     def inject_globals():
+        from app.rbac import get_user_nav_items, has_permission, is_superadmin_user
+
+        user = getattr(g, "current_user", None)
         return {
             "app_name": app.config["APP_NAME"],
             "public_site_url": app.config["PUBLIC_SITE_URL"],
             "app_base_url": app.config["APP_BASE_URL"],
-            "current_user": getattr(g, "current_user", None),
+            "current_user": user,
             "csrf_token": ensure_csrf_token,
             "csp_nonce": _csp_nonce(),
+            "can": (lambda mod, act="view": has_permission(user, mod, act)),
+            "is_superadmin": (lambda: is_superadmin_user(user)),
+            "nav_modules": (lambda: get_user_nav_items(user) if user else []),
         }
 
     def _wants_json() -> bool:
@@ -405,8 +415,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.blueprints.payroll import payroll_bp
     from app.blueprints.attendance import attendance_bp
     from app.blueprints.assets import assets_bp
-    from app.blueprints.portal import portal_bp
     from app.blueprints.bi import bi_bp
+    from app.blueprints.people import people_bp
     from app.blueprints.enterprise import enterprise_bp
     from app.blueprints.integrations import integrations_bp
     from app.blueprints.website import website_bp
@@ -423,8 +433,13 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.register_blueprint(payroll_bp)
     app.register_blueprint(attendance_bp)
     app.register_blueprint(assets_bp)
-    app.register_blueprint(portal_bp)
     app.register_blueprint(bi_bp)
+    app.register_blueprint(people_bp)
+
+    @app.route("/portal", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    @app.route("/portal/<path:rest>", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    def portal_gone(rest: str = ""):
+        return ("Client Portal retired in ERP v2.0", 410)
     app.register_blueprint(enterprise_bp)
     app.register_blueprint(integrations_bp)
     app.register_blueprint(website_bp)

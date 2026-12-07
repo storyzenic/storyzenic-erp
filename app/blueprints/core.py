@@ -20,7 +20,17 @@ from app.auth import issue_enrolment_code, clear_login_throttle, recent_auth_ok,
 from app.db import db_cursor, query_all, query_one
 from app.entity_access import can_access_entity
 from app.safe_input import ValidationError, clean_text
-from app.rbac import ROLE_OWNER, editor_scope_employee_id, get_user_nav_items, has_permission, require_login, require_module, require_roles
+from app.permissions import decide
+from app.rbac import (
+    editor_scope_employee_id,
+    get_user_nav_items,
+    has_permission,
+    is_pipeline_admin_user,
+    is_superadmin_user,
+    require_login,
+    require_module,
+    require_superadmin,
+)
 from app.password_policy import validate_password
 from app.settings_engine import (
     is_financial_system_setting,
@@ -105,15 +115,12 @@ def dashboard():
         from flask import redirect, url_for
         return redirect(url_for("auth.login", next=request.path))
     user = g.current_user
-    if user["designation_code"] == "client":
-        from flask import redirect, url_for
-        return redirect(url_for("portal.index"))
     nav_items = get_user_nav_items(user)
     layout = _get_user_layout(user["id"], nav_items)
 
     pending_approvals = []
     pending_count = 0
-    if user["designation_code"] in (ROLE_OWNER, "accounts", "pm"):
+    if is_superadmin_user(user) or has_permission(user, "inbox", "approve") or has_permission(user, "admin", "approve"):
         pending_approvals = list_pending_approvals(user)[:6]
         row = query_one("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'")
         pending_count = row["c"] if row else 0
@@ -286,15 +293,16 @@ def dashboard():
     upcoming_events = []
     if has_permission(user, "calendar", "view"):
         try:
+            cal_own = decide(user, "calendar", "view").scope == "own"
             upcoming_events = query_all(
                 """
                 SELECT id, title, category, start_at FROM calendar_events
                 WHERE start_at >= %s
                   AND (category <> 'personal_reminder' OR created_by = %s)
-                  AND (%s <> 'editor' OR category <> 'payment_milestone')
+                  AND (NOT %s OR category <> 'payment_milestone')
                 ORDER BY start_at ASC LIMIT 4
                 """,
-                (utc_now() - timedelta(hours=2), user["id"], user["designation_code"]),
+                (utc_now() - timedelta(hours=2), user["id"], cal_own),
             )
         except Exception:
             upcoming_events = []
@@ -360,65 +368,129 @@ def api_save_dashboard_layout():
 @require_login
 def api_command_search():
     user = g.current_user
-    if user["designation_code"] == "client":
-        return jsonify({"results": []})
-    q = (request.args.get("q") or "").strip()
-    if len(q) < 2:
-        return jsonify({"results": []})
+    raw_q = (request.args.get("q") or "").strip()
+    prefix = ""
+    q = raw_q
+    if raw_q.startswith((">", "#", "@")):
+        prefix = raw_q[0]
+        q = raw_q[1:].strip()
+
+    nav_items = get_user_nav_items(user)
+    go_to = []
+    for it in nav_items:
+        title = it.get("module_title") or it.get("module_key")
+        if not q or q.lower() in title.lower() or q.lower() in it.get("route_path", "").lower():
+            go_to.append({"label": title, "meta": it.get("module_group") or "Page", "href": it["route_path"], "section": "Go to"})
+
+    actions_pool = [
+        ("New Task / Deliverable", "production", "create", "/production"),
+        ("Check In / Attendance", "attendance", "create", "/attendance"),
+        ("People Directory", "people", "view", "/people"),
+        ("Role Builder", "settings", "manage_settings", "/settings/roles"),
+        ("Settings Hub", "settings", "view", "/settings"),
+        ("Approve Pending Queue", "admin", "approve", "/admin"),
+    ]
+    actions = [
+        {"label": lbl, "meta": "Action", "href": href, "section": "Actions"}
+        for lbl, mod, act, href in actions_pool
+        if has_permission(user, mod, act) and (not q or q.lower() in lbl.lower())
+    ]
+
+    if len(q) < 2 and prefix not in ("@", ">"):
+        sections = [
+            {"title": "Go to", "items": go_to[:8]},
+            {"title": "Actions", "items": actions[:6]},
+        ]
+        return jsonify({"results": [], "sections": [s for s in sections if s["items"]]})
+
     like = "%" + re.sub(r"([%_\\])", r"\\\1", q) + "%"
     results = []
-    if has_permission(user, "crm", "view"):
-        sees_pipeline = user["designation_code"] in ("owner", "accounts")
-        for r in query_all(
-            "SELECT l.id, l.lead_name, l.brand_name, l.stage FROM leads l "
-            "WHERE (l.lead_name ILIKE %s OR l.brand_name ILIKE %s) AND (%s OR l.owner_id = %s OR l.owner_id IS NULL) "
-            "ORDER BY l.id DESC LIMIT 5",
-            (like, like, sees_pipeline, user["id"]),
-        ):
-            results.append({"label": f"Lead: {r['brand_name'] or r['lead_name']}", "meta": r["stage"], "href": "/crm"})
-    if has_permission(user, "clients", "view"):
-        for r in query_all("SELECT id, company_name FROM clients WHERE company_name ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
-            results.append({"label": f"Client: {r['company_name']}", "meta": "Client", "href": "/clients"})
-    if has_permission(user, "production", "view"):
-        if user["designation_code"] == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
-            if emp:
-                for r in query_all("SELECT id, title, stage FROM deliverables WHERE assigned_editor_id = %s AND title ILIKE %s ORDER BY id DESC LIMIT 5", (emp["id"], like)):
-                    results.append({"label": f"Deliverable: {r['title']}", "meta": r["stage"], "href": "/production"})
-        else:
-            for r in query_all("SELECT id, title, stage FROM deliverables WHERE title ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
-                results.append({"label": f"Deliverable: {r['title']}", "meta": r["stage"], "href": "/production"})
-    if has_permission(user, "accounting", "view"):
-        for r in query_all("SELECT id, invoice_number, status FROM invoices WHERE invoice_number ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
-            results.append({"label": f"Invoice: {r['invoice_number']}", "meta": r["status"], "href": "/accounting"})
-    if has_permission(user, "wiki", "view"):
-        for r in query_all("SELECT slug, title FROM wiki_pages WHERE title ILIKE %s ORDER BY id DESC LIMIT 4", (like,)):
-            results.append({"label": f"Wiki: {r['title']}", "meta": "SOP", "href": f"/wiki?page={r['slug']}"})
-    # Search across custom_field_values (filtered by module RBAC)
-    cf_mod_map = {"lead": ("crm", "/crm"), "client": ("clients", "/clients"), "contract": ("clients", "/clients"), "project": ("production", "/production"), "deliverable": ("production", "/production"), "asset": ("assets", "/assets"), "ticket": ("helpdesk", "/helpdesk")}
-    allowed_types = [et for et, (m, _) in cf_mod_map.items() if has_permission(user, m, "view")]
-    if allowed_types:
-        cf_scope = editor_scope_employee_id(user)
-        cf_sql = (
-            "SELECT entity_type, entity_id, field_key, value_text FROM custom_field_values "
-            "WHERE entity_type = ANY(%s) AND value_text ILIKE %s"
-        )
-        cf_params: tuple = (allowed_types, like)
-        if cf_scope is not None:
-            cf_sql += (
-                " AND (entity_type NOT IN ('deliverable', 'project')"
-                " OR (entity_type = 'deliverable' AND entity_id IN (SELECT id FROM deliverables WHERE assigned_editor_id = %s))"
-                " OR (entity_type = 'project' AND entity_id IN (SELECT project_id FROM deliverables WHERE assigned_editor_id = %s)))"
+    if prefix != ">" and has_permission(user, "people", "view"):
+        pdec = decide(user, "people", "view")
+        if pdec.scope == "all":
+            p_rows = query_all(
+                "SELECT id, full_name, department FROM employees WHERE (full_name ILIKE %s OR display_name ILIKE %s OR work_email ILIKE %s OR employee_code ILIKE %s) ORDER BY id DESC LIMIT 5",
+                (like, like, like, like),
             )
-            cf_params = (allowed_types, like, cf_scope, cf_scope)
-        cf_sql += (
-            " AND (entity_type <> 'lead' OR %s OR entity_id IN (SELECT cfl.id FROM leads cfl WHERE cfl.owner_id = %s OR cfl.owner_id IS NULL))"
-        )
-        cf_params = (*cf_params, user["designation_code"] in ("owner", "accounts"), user["id"])
-        for cf in query_all(cf_sql + " ORDER BY updated_at DESC LIMIT 5", cf_params):
-            _, href = cf_mod_map[cf["entity_type"]]
-            results.append({"label": f"{cf['entity_type'].title()} #{cf['entity_id']} ({cf['field_key']}): {cf['value_text'][:40]}", "meta": "Custom Field", "href": href})
-    return jsonify({"results": results[:15]})
+        elif pdec.scope == "team":
+            p_rows = query_all(
+                "SELECT id, full_name, department FROM employees WHERE (full_name ILIKE %s OR display_name ILIKE %s OR work_email ILIKE %s OR employee_code ILIKE %s) AND (user_id = %s OR manager_employee_id = (SELECT id FROM employees WHERE user_id = %s)) ORDER BY id DESC LIMIT 5",
+                (like, like, like, like, user["id"], user["id"]),
+            )
+        else:
+            p_rows = query_all(
+                "SELECT id, full_name, department FROM employees WHERE user_id = %s AND (full_name ILIKE %s OR display_name ILIKE %s OR work_email ILIKE %s OR employee_code ILIKE %s) LIMIT 5",
+                (user["id"], like, like, like, like),
+            )
+        for r in p_rows:
+            results.append({"label": f"Person: {r['full_name']}", "meta": r["department"] or "Team", "href": f"/people/{r['id']}", "section": "Records"})
+
+    if prefix not in (">", "@") and len(q) >= 2:
+        if has_permission(user, "crm", "view"):
+            sees_pipeline = is_pipeline_admin_user(user)
+            for r in query_all(
+                "SELECT l.id, l.lead_name, l.brand_name, l.stage FROM leads l "
+                "WHERE (l.lead_name ILIKE %s OR l.brand_name ILIKE %s) AND (%s OR l.owner_id = %s OR l.owner_id IS NULL) "
+                "ORDER BY l.id DESC LIMIT 5",
+                (like, like, sees_pipeline, user["id"]),
+            ):
+                results.append({"label": f"Lead: {r['brand_name'] or r['lead_name']}", "meta": r["stage"], "href": "/crm", "section": "Records"})
+        if has_permission(user, "clients", "view"):
+            for r in query_all("SELECT id, company_name FROM clients WHERE company_name ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
+                results.append({"label": f"Client: {r['company_name']}", "meta": "Client", "href": "/clients", "section": "Records"})
+        if has_permission(user, "production", "view"):
+            scope_emp = editor_scope_employee_id(user)
+            if scope_emp is not None:
+                for r in query_all("SELECT id, title, stage FROM deliverables WHERE assigned_editor_id = %s AND title ILIKE %s ORDER BY id DESC LIMIT 5", (scope_emp, like)):
+                    results.append({"label": f"Deliverable: {r['title']}", "meta": r["stage"], "href": "/production", "section": "Records"})
+            else:
+                for r in query_all("SELECT id, title, stage FROM deliverables WHERE title ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
+                    results.append({"label": f"Deliverable: {r['title']}", "meta": r["stage"], "href": "/production", "section": "Records"})
+        if has_permission(user, "accounting", "view"):
+            for r in query_all("SELECT id, invoice_number, status FROM invoices WHERE invoice_number ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
+                results.append({"label": f"Invoice: {r['invoice_number']}", "meta": r["status"], "href": "/accounting", "section": "Records"})
+        if has_permission(user, "wiki", "view"):
+            for r in query_all("SELECT slug, title FROM wiki_pages WHERE title ILIKE %s ORDER BY id DESC LIMIT 4", (like,)):
+                results.append({"label": f"Wiki: {r['title']}", "meta": "SOP", "href": f"/wiki?page={r['slug']}", "section": "Records"})
+        # Search across custom_field_values (filtered by module RBAC)
+        cf_mod_map = {"lead": ("crm", "/crm"), "client": ("clients", "/clients"), "contract": ("clients", "/clients"), "project": ("production", "/production"), "deliverable": ("production", "/production"), "asset": ("assets", "/assets"), "ticket": ("helpdesk", "/helpdesk")}
+        allowed_types = [et for et, (m, _) in cf_mod_map.items() if has_permission(user, m, "view")]
+        if allowed_types:
+            cf_scope = editor_scope_employee_id(user)
+            cf_sql = (
+                "SELECT entity_type, entity_id, field_key, value_text FROM custom_field_values "
+                "WHERE entity_type = ANY(%s) AND value_text ILIKE %s"
+            )
+            cf_params: tuple = (allowed_types, like)
+            if cf_scope is not None:
+                cf_sql += (
+                    " AND (entity_type NOT IN ('deliverable', 'project')"
+                    " OR (entity_type = 'deliverable' AND entity_id IN (SELECT id FROM deliverables WHERE assigned_editor_id = %s))"
+                    " OR (entity_type = 'project' AND entity_id IN (SELECT project_id FROM deliverables WHERE assigned_editor_id = %s)))"
+                )
+                cf_params = (allowed_types, like, cf_scope, cf_scope)
+            cf_sql += (
+                " AND (entity_type <> 'lead' OR %s OR entity_id IN (SELECT cfl.id FROM leads cfl WHERE cfl.owner_id = %s OR cfl.owner_id IS NULL))"
+            )
+            cf_params = (*cf_params, is_pipeline_admin_user(user), user["id"])
+            for cf in query_all(cf_sql + " ORDER BY updated_at DESC LIMIT 5", cf_params):
+                _, href = cf_mod_map[cf["entity_type"]]
+                results.append({"label": f"{cf['entity_type'].title()} #{cf['entity_id']} ({cf['field_key']}): {cf['value_text'][:40]}", "meta": "Custom Field", "href": href, "section": "Records"})
+
+    sections = []
+    if prefix == ">":
+        sections.append({"title": "Actions", "items": actions[:8]})
+    elif prefix in ("#", "@"):
+        if results:
+            sections.append({"title": "Records", "items": results[:15]})
+    else:
+        if go_to:
+            sections.append({"title": "Go to", "items": go_to[:6]})
+        if results:
+            sections.append({"title": "Records", "items": results[:10]})
+        if actions:
+            sections.append({"title": "Actions", "items": actions[:5]})
+    return jsonify({"results": results[:15], "sections": sections})
 
 
 @core_bp.route("/admin")
@@ -427,14 +499,18 @@ def admin_panel():
     user = g.current_user
     employees = []
     approvals = []
-    designations = query_all("SELECT * FROM designations ORDER BY id")
-    if user["designation_code"] in (ROLE_OWNER, "pm", "accounts"):
+    designations = query_all("SELECT * FROM designations WHERE code <> 'client' ORDER BY id")
+    people_dec = decide(user, "people", "view")
+    can_unmask_bank = is_superadmin_user(user) or has_permission(user, "payroll", "view") or has_permission(user, "accounting", "view")
+    if is_superadmin_user(user) or people_dec.scope in ("all", "team") or has_permission(user, "admin", "edit"):
         employees = query_all(
             """
-            SELECT e.*, u.email AS login_email, u.status AS user_status, d.code AS designation_code, d.name AS designation_name
+            SELECT e.*, u.email AS login_email, u.status AS user_status,
+                   COALESCE(r.name, d.name) AS designation_name
             FROM employees e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             ORDER BY e.id
             """
         )
@@ -443,13 +519,13 @@ def admin_panel():
         for e in employees:
             if e.get("bank_account_number"):
                 v = decrypt_sensitive_field(str(e["bank_account_number"]))
-                if user["designation_code"] not in (ROLE_OWNER, "accounts"):
+                if not can_unmask_bank:
                     e["bank_account_number"] = ("••••" + v[-4:]) if len(v) > 4 else "••••"
                 else:
                     e["bank_account_number"] = v
             if e.get("wallet_number"):
                 v = decrypt_sensitive_field(str(e["wallet_number"]))
-                if user["designation_code"] not in (ROLE_OWNER, "accounts"):
+                if not can_unmask_bank:
                     e["wallet_number"] = ("••••" + v[-4:]) if len(v) > 4 else "••••"
                 else:
                     e["wallet_number"] = v
@@ -473,37 +549,39 @@ def admin_panel():
 
 
 @core_bp.route("/admin/access")
-@require_roles(ROLE_OWNER)
+@require_superadmin
 def admin_access():
     return render_template("admin_access.html")
 
 
 @core_bp.route("/admin/api/access", methods=["GET"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 def api_access_matrix():
     modules = query_all(
         """
         SELECT DISTINCT ON (module_key)
             module_key, module_title, module_group, route_path, icon_key, sort_order
         FROM access_rules
+        WHERE module_key <> 'portal'
         ORDER BY module_key, sort_order
         """
     )
     modules.sort(key=lambda m: (m["sort_order"], m["module_title"]))
-    designations = query_all("SELECT id, code, name FROM designations WHERE code <> 'owner' ORDER BY id")
+    designations = query_all("SELECT id, code, name FROM designations WHERE code NOT IN ('owner', 'client') ORDER BY id")
     rules = query_all(
         """
-        SELECT ar.*, d.code AS designation_code, u.full_name AS user_name
+        SELECT ar.*, d.code AS role_code, u.full_name AS user_name
         FROM access_rules ar
         LEFT JOIN designations d ON d.id = ar.designation_id
         LEFT JOIN users u ON u.id = ar.user_id
+        WHERE ar.module_key <> 'portal'
         """
     )
     users = query_all(
         """
-        SELECT u.id, u.full_name, d.code AS designation_code
+        SELECT u.id, u.full_name, d.code AS role_code
         FROM users u JOIN designations d ON d.id = u.designation_id
-        WHERE u.status = 'active' AND d.code <> 'owner'
+        WHERE u.status = 'active' AND d.code NOT IN ('owner', 'client')
         ORDER BY u.full_name
         """
     )
@@ -511,9 +589,11 @@ def api_access_matrix():
 
 
 @core_bp.route("/admin/api/access/<module_key>", methods=["POST"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 @require_recent_auth
 def api_access_update(module_key: str):
+    if module_key == "portal":
+        return jsonify({"error": "Client portal module is retired in v2.0"}), 410
     data = get_json_object()
     meta = query_one(
         "SELECT module_title, module_group, route_path, icon_key, sort_order FROM access_rules WHERE module_key = %s LIMIT 1",
@@ -529,15 +609,13 @@ def api_access_update(module_key: str):
     for desig_code, perms in desig_updates.items():
         if not isinstance(perms, dict):
             return jsonify({"error": f"Permissions for '{desig_code}' must be an object"}), 400
-        if (desig_code == "client") != (module_key == "portal") and any(perms.get(f) for f in flags):
-            return jsonify({"error": "Only the client designation may hold portal access, and it may hold nothing else"}), 400
+        if desig_code == "client" and any(perms.get(f) for f in flags):
+            return jsonify({"error": "Client designation is retired and cannot be granted permissions"}), 400
     applied = []
     with db_cursor(commit=True) as cur:
         for desig_code, perms in desig_updates.items():
             drow = query_one("SELECT id FROM designations WHERE code = %s", (desig_code,))
-            if not drow or desig_code == ROLE_OWNER:
-                continue
-            if (desig_code == "client") != (module_key == "portal"):
+            if not drow or desig_code in ("owner", "client"):
                 continue
             cur.execute(
                 """
@@ -631,9 +709,9 @@ def api_approvals_list():
 
 
 @core_bp.route("/admin/api/approvals/<int:approval_id>/payload", methods=["GET"])
-@require_roles(ROLE_OWNER, "accounts")
+@require_login
 def api_approval_payload(approval_id: int):
-    """Full (decrypted) payload for owner/accounts review; every access is audited."""
+    """Full (decrypted) payload for Super Admin / module approvers / accounting; every access is audited."""
     from app.crypto_vault import decrypt_sensitive_field
     from app.approvals import _SENSITIVE_AUDIT_KEYS
 
@@ -641,7 +719,10 @@ def api_approval_payload(approval_id: int):
     if not row:
         return jsonify({"error": "Pending approval not found"}), 404
     mod = APPROVAL_ENTITY_MODULE.get(row["entity_type"], "admin")
-    if not (has_permission(g.current_user, mod, "view") or has_permission(g.current_user, mod, "approve")):
+    u = g.current_user
+    if not (is_superadmin_user(u) or has_permission(u, mod, "approve") or has_permission(u, "accounting", "view")):
+        return jsonify({"error": "Forbidden"}), 403
+    if not (has_permission(u, mod, "view") or has_permission(u, mod, "approve")):
         return jsonify({"error": "Forbidden"}), 403
     payload = row["payload_json"] if isinstance(row["payload_json"], dict) else {}
     clear = {k: (decrypt_sensitive_field(str(v)) if k in _SENSITIVE_AUDIT_KEYS and v else v) for k, v in payload.items()}
@@ -652,7 +733,7 @@ def api_approval_payload(approval_id: int):
 _APPROVAL_ENTITY_MODULE = APPROVAL_ENTITY_MODULE
 
 STEP_UP_APPROVAL_ENTITIES = frozenset(
-    {"employee_bank", "employee", "pay_profile", "pay_item", "payroll_run", "payroll_run_void", "system_setting", "module_settings", "fx_rate_change"}
+    {"employee_bank", "employee_payout_method", "employee", "pay_profile", "pay_item", "payroll_run", "payroll_run_void", "system_setting", "module_settings", "fx_rate_change"}
 )
 
 
@@ -664,7 +745,7 @@ def api_approvals_decide(approval_id: int):
         return jsonify({"error": "Approval request not found"}), 404
     req_mod = APPROVAL_ENTITY_MODULE.get(appr_row["entity_type"], "admin")
     user = g.current_user
-    if user["designation_code"] != ROLE_OWNER and not has_permission(user, req_mod, "approve"):
+    if not is_superadmin_user(user) and not has_permission(user, req_mod, "approve"):
         return jsonify({"error": f"Forbidden: {req_mod}.approve permission required"}), 403
     if appr_row["entity_type"] in STEP_UP_APPROVAL_ENTITIES and not recent_auth_ok():
         return step_up_required_response()
@@ -696,8 +777,11 @@ def api_approvals_cancel(approval_id: int):
 
 
 @core_bp.route("/admin/api/settings", methods=["POST"])
-@require_roles(ROLE_OWNER, "accounts")
+@require_login
 def api_settings_update():
+    u = g.current_user
+    if not (is_superadmin_user(u) or has_permission(u, "settings", "manage_settings") or has_permission(u, "accounting", "view")):
+        return jsonify({"error": "Forbidden"}), 403
     data = get_json_object()
     key = str(data.get("key") or "").strip()
     if not key:
@@ -736,7 +820,7 @@ def audit_view():
 
 
 @core_bp.route("/admin/api/users/<int:uid>/reset-password", methods=["POST"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 @require_recent_auth
 def api_admin_reset_password(uid: int):
     from app.auth import hash_password, revoke_user_sessions
@@ -763,7 +847,7 @@ def api_admin_reset_password(uid: int):
 
 
 @core_bp.route("/admin/api/users/<int:uid>/reset-mfa", methods=["POST"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 @require_recent_auth
 def api_admin_reset_mfa(uid: int):
     """Owner-only recovery path for lost authenticators: clears TOTP + recovery codes and revokes all sessions."""
@@ -796,7 +880,7 @@ def api_admin_reset_mfa(uid: int):
 
 
 @core_bp.route("/admin/api/users/<int:uid>/clear-login-throttle", methods=["POST"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 @require_recent_auth
 def api_admin_clear_login_throttle(uid: int):
     """Owner action: lift login/MFA/re-auth throttling for one account (e.g. after a lockout attack)."""
@@ -811,7 +895,7 @@ def api_admin_clear_login_throttle(uid: int):
 
 
 @core_bp.route("/admin/api/users/<int:uid>/deactivate", methods=["POST"])
-@require_roles(ROLE_OWNER)
+@require_superadmin
 @require_recent_auth
 def api_admin_deactivate_user(uid: int):
     """Offboard user: mark inactive, invalidate sessions via session_version, and revoke all API/bot tokens atomically."""

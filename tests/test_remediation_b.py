@@ -1176,11 +1176,10 @@ def test_b42_chatter_requires_edit_and_helpdesk_ids_are_validated(app, client):
     with app.app_context():
         cl = query_one("SELECT id FROM clients ORDER BY id LIMIT 1")
         other_deliv = query_one("SELECT id FROM deliverables WHERE client_id <> %s ORDER BY id LIMIT 1", (cl["id"],))
-        client_user = query_one("SELECT u.id FROM users u JOIN designations d ON d.id = u.designation_id WHERE d.code = 'client' ORDER BY u.id LIMIT 1")
     base = {"client_id": cl["id"], "subject": "Help", "description": "needed"}
     if other_deliv:
         assert client.post("/helpdesk/api/tickets", headers=hdr_pm, json={**base, "deliverable_id": other_deliv["id"]}).status_code == 400
-    assert client.post("/helpdesk/api/tickets", headers=hdr_pm, json={**base, "assigned_to": client_user["id"]}).status_code == 400
+    assert client.post("/helpdesk/api/tickets", headers=hdr_pm, json={**base, "assigned_to": 99999999}).status_code == 400
     assert client.post("/helpdesk/api/tickets", headers=hdr_pm, json={**base, "assigned_to": "zzz"}).status_code == 400
     assert client.post("/helpdesk/api/tickets", headers=hdr_pm, json=base).status_code == 201
 

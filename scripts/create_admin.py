@@ -54,13 +54,19 @@ def create_owner_account(
             if cur.fetchone():
                 raise ValueError(f"User with email '{email_clean}' already exists.")
             pw_hash = generate_password_hash(password, method="scrypt")
+            cur.execute("SELECT to_regclass('public.roles') AS t")
+            role_id = None
+            if (cur.fetchone() or {}).get("t"):
+                cur.execute("SELECT id FROM roles WHERE code = 'super_admin'")
+                rrow = cur.fetchone()
+                role_id = rrow["id"] if rrow else None
             cur.execute(
                 """
-                INSERT INTO users (email, password_hash, full_name, designation_id, status, force_pw_change)
-                VALUES (%s, %s, %s, %s, 'active', %s)
+                INSERT INTO users (email, password_hash, full_name, designation_id, role_id, status, force_pw_change)
+                VALUES (%s, %s, %s, %s, %s, 'active', %s)
                 RETURNING id
                 """,
-                (email_clean, pw_hash, full_name.strip(), desig["id"], bool(force_pw_change)),
+                (email_clean, pw_hash, full_name.strip(), desig["id"], role_id, bool(force_pw_change)),
             )
             uid = cur.fetchone()["id"]
             cur.execute(

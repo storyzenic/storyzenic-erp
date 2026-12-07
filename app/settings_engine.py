@@ -53,6 +53,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_rollover_rule": "none",
         "default_extra_revision_fee": 150,
         "burn_over_servicing_percent": 85,
+        "hide_editor_names_default": True,
     },
     "accounting": {
         "invoice_prefix": "INV",
@@ -102,11 +103,6 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "assets": {
         "categories": ["Workstation", "Camera", "Audio", "Lighting", "Storage NAS", "Display", "Software Seat"],
     },
-    "portal": {
-        "hide_editor_names_default": True,
-        "allow_brief_submissions": True,
-        "welcome_message": "Welcome to your StoryZenic Client Studio Portal.",
-    },
     "automations": {
         "max_retries": 3,
         "retry_backoff_minutes": 5,
@@ -114,19 +110,19 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
-_ADMIN_SCOPED_SETTING_MODULES = ("automations", "portal")
+_ADMIN_SCOPED_SETTING_MODULES = ("automations",)
 
 
 def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bool:
-    """Owner, or a holder of the module's own view right (admin.view for modules without an access-matrix row)."""
-    from app.rbac import ROLE_OWNER, has_permission
+    """Super Admin / owner, or a holder of the module's own view right (settings/admin.view for automations)."""
+    from app.rbac import has_permission, is_superadmin_user
 
     if not user:
         return False
-    if user.get("designation_code") == ROLE_OWNER:
+    if is_superadmin_user(user):
         return True
     if module_key in _ADMIN_SCOPED_SETTING_MODULES:
-        return has_permission(user, "admin", "view")
+        return has_permission(user, "admin", "view") or has_permission(user, "settings", "view")
     return has_permission(user, module_key, "view")
 
 
@@ -223,9 +219,7 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("attendance", "duplicate_punch_merge_minutes"),
     ("helpdesk", "priority_slas_hours"),
     ("assets", "categories"),
-    ("portal", "welcome_message"),
-    ("portal", "hide_editor_names_default"),
-    ("portal", "allow_brief_submissions"),
+    ("clients", "hide_editor_names_default"),
     ("automations", "max_retries"),
     ("automations", "retry_backoff_minutes"),
 }
@@ -478,9 +472,7 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("attendance", "duplicate_punch_merge_minutes"): _v_num(0, 60, True),
     ("helpdesk", "priority_slas_hours"): _v_str_num_map(4, 1, 2160, _PRIORITY_KEYS),
     ("assets", "categories"): _v_list(50, lambda lbl, v: _v_str(60)(lbl, v)),
-    ("portal", "hide_editor_names_default"): _v_bool,
-    ("portal", "allow_brief_submissions"): _v_bool,
-    ("portal", "welcome_message"): _v_str(500, allow_empty=True),
+    ("clients", "hide_editor_names_default"): _v_bool,
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
 }

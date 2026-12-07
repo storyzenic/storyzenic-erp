@@ -4,7 +4,7 @@ Scope: every site in `app/` that ruff's bandit rule `S608` (string-built SQL) fl
 Reproduce the list with:
 
 ```bash
-ruff check --isolated --select S608 app          # 42 sites; --isolated bypasses the project-wide S608 ignore in pyproject.toml
+ruff check --isolated --select S608 app          # 46 sites; --isolated bypasses the project-wide S608 ignore in pyproject.toml
 ```
 
 `tests/test_remediation2_e.py::test_r_e_sql_review_table_matches_ruff_s608` compares the `file:line` locations in section A with that command and fails when they differ, so the table cannot drift silently.
@@ -22,7 +22,7 @@ order was compared with the placeholders. Date and range inputs are additionally
 The project-wide `S608` ignore in `pyproject.toml` and the bandit annotations both rely on this document. Every bandit `B608` finding carries `# nosec B608  # <reason>` (the reason is a second comment; words after the test id make bandit log warnings), the committed `.bandit-baseline.json` is empty, and the CI command
 `bandit -q -r app worker.py sync_agent scripts migrate.py seed.py wsgi.py gunicorn.conf.py -ll --baseline .bandit-baseline.json` exits 0. If you add or change a site, add it to the table below, annotate it, and re-run the commands above.
 
-## A. Sites flagged by ruff `S608` (42)
+## A. Sites flagged by ruff `S608` (46)
 Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says how values reach the database.
 
 | # | Location | Function | Dynamic part (source) | Values | Why it is safe |
@@ -48,27 +48,31 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 19 | `app/blueprints/attendance.py:899` | `attendance_home` (register, count/list/overtime) | `base_where` (`FROM attendance_days ... WHERE ad.work_date BETWEEN %s AND %s` plus optional `scope_sql`) | range dates, `scope_params` (employee id or `-1`), `REGISTER_PAGE_SIZE`/offset | `base_where` is a literal; `scope_sql` is `""` or the literal `" AND ad.employee_id = %s"` chosen by `_is_attendance_manager`; dates come from `date.fromisoformat` via `_query_date`; page is a clamped integer. Three statements share this fragment (the bandit annotations sit on each) |
 | 20 | `app/blueprints/attendance.py:984` | `api_upsert_device` (GET) | `_DEVICE_PUBLIC_COLUMNS` | none | Same constant as #18 |
 | 21 | `app/blueprints/attendance.py:1074` | `api_upsert_device` (update) | `', '.join(sets)` | `params` list in the same order | `sets` is built only from literals (`"name = %s"`, `"ip_address = %s"`, ..., `"comm_key = %s"`, `"comm_key_encrypted = %s"`, `"api_token_hash = %s"`); column names never come from the request; name/IP/port/token are validated before binding |
-| 21 | `app/blueprints/crm.py:86` | `_client_scope` | `{client_alias}` | owner user id bound | Called only with literals (`"c"`, `"cl"`); returns `"TRUE"` for owner/accounts/pm or the EXISTS fragment for BD users |
-| 22 | `app/blueprints/crm.py:106` | `crm_home` (leads) | `lead_where` from `lead_visibility_clause(user, "l")` | `lead_params` (user id) + limit/offset | Returns the literal `"TRUE"` (owner/accounts) or `"(l.owner_id = %s OR l.owner_id IS NULL)"` with the identifier-validated alias; the user id is bound |
-| 23 | `app/blueprints/crm.py:117` | `crm_home` (proposals) | `lead_where` | `lead_params` | Same as #22 |
-| 24 | `app/blueprints/crm.py:136` | `crm_home` (commissions) | `comm_scope` | `comm_params` | One of two literals: `"TRUE"` or `"c.bd_user_id = %s"` (user id bound), chosen by `_is_pipeline_admin(user)` |
-| 25 | `app/blueprints/crm.py:156` | `crm_home` (source summary) | `lead_where` | `lead_params` | Same as #22 |
-| 26 | `app/blueprints/crm.py:183` | `crm_home` (onboarding checklists) | `client_where` from `_client_scope(user, "c")` | `client_params` | Same fragment as #21 with the literal alias `"c"` |
-| 27 | `app/blueprints/crm.py:265` | `api_bulk_assign_leads` | `lead_where` from `_lead_scope("leads")` | `owner_id`, `lead_ids` (list cast to `int`, `= ANY(%s)`), `lead_params` | Literal alias `"leads"`; ids are digit-validated and bound as an array |
-| 28 | `app/blueprints/crm.py:1118` | `api_lead_journey` (converted lead) | `TOUCHPOINT_PUBLIC_COLUMNS`, `client_touch` | `lead_id`, converted client id bound | Module-level constant column list (no tracking tokens or metadata); `client_touch` is one of two literals chosen by `_is_pipeline_admin` |
-| 29 | `app/blueprints/crm.py:1130` | `api_lead_journey` (lead only) | `TOUCHPOINT_PUBLIC_COLUMNS` | `lead_id` bound | Same constant as #28 |
-| 30 | `app/blueprints/crm.py:1393` | `api_enroll_sequence` | `lead_where` from `_lead_scope("leads")` (the consent clause is part of the literal) | `sequence_id`, lead id (digit-validated), `lead_params` | Literal alias; all values bound; the consent predicate (`consent_confirmed_at IS NOT NULL OR email_unverified = FALSE`) is literal SQL |
-| 31 | `app/blueprints/crm.py:1446` | `api_toggle_onboarding_step` | `client_where` from `_client_scope(user, "cl")` | acting user id, item id, `client_params` | Literal alias `"cl"`; values bound |
-| 32 | `app/blueprints/production.py:76` | `production_board` (count) | `where_clause` | `params` (employee id, or `-1`) | `""` or the literal `"WHERE d.assigned_editor_id = %s"` chosen from the viewer's designation |
-| 33 | `app/blueprints/production.py:84` | `production_board` (list) | `where_clause` | `params` + `per_page`/offset (clamped integers) | Same as #32 |
-| 34 | `app/calendar_sync.py:670` | `_upsert_external_events` | `conflict` | row tuples via `executemany` | One of two literal `ON CONFLICT (...)` clauses selected by `feed_id is None` |
-| 35 | `app/crm_journey.py:390` | `_recipient_base_query` (active clients) | `not_suppressed.format(col=...)`, `already.format(col=...)` | `campaign_id`, `CAMPAIGN_MAX_ATTEMPTS` bound when present | `not_suppressed` and `already` are literals (the latter or `""`); `col` is a literal column (`c.primary_email`). The caller-supplied `segment` is only compared (`if seg == ...`), never interpolated; non-admin creators get a constant `WHERE FALSE` query |
-| 36 | `app/crm_journey.py:415` | `_recipient_base_query` (leads) | `where_extra` (literal chosen by `seg`), `CONSENT_OK_SQL` (module constant), `not_suppressed`/`already` with `col='l.contact_email'`, `vis_sql` from `lead_visibility_clause(creator, "l")` | creator id and `campaign_id` bound when present | Every `where_extra` branch is a literal and unknown segments fall into the default literal branch; `vis_sql` is `"TRUE"` or the visibility literal with the validated alias |
-| 37 | `app/crm_journey.py:438` | `_select_campaign_recipients` | `base` (the statement returned by `_recipient_base_query`, #35/#36) | `params` returned with it, plus `LIMIT %s` (int) | `base` is built only from the fragments reviewed above; the outer `SELECT * FROM (...) q ORDER BY sort_id DESC` is a literal |
-| 38 | `app/crm_journey.py:466` | `_count_campaign_recipients` | `base` and the literal `extra` filter | `params`, `campaign_id`, `skip_failed_since` bound | Same `base` as #37; `extra` is a literal `WHERE NOT EXISTS (...)` or `""` |
-| 39 | `app/mcp_server.py:312` | `_run_mcp_tool` (`list_leads`) | `where` from `lead_visibility_clause(user, "l")` | `params` (user id), `limit`/`offset` from `bounded_int` | Literal alias; limits are clamped integers (<= 50) |
-| 40 | `app/mcp_server.py:341` | `_run_mcp_tool` (`get_production_board`) | `where` joined from `"d.assigned_editor_id = %s"` and `"d.stage = %s"` | employee id, stage, limit, offset bound | Clauses are literals; `stage` is additionally checked against `STAGE_KEYS` and bound, not interpolated |
-| 41 | `app/mcp_server.py:355` | `_run_mcp_tool` (`get_sla_risks`) | `editor_clause` | employee id bound, limit/offset clamped | `""` or the literal `"AND d.assigned_editor_id = %s"` |
+| 21 | `app/blueprints/crm.py:88` | `_client_scope` | `{client_alias}` | owner user id bound | Called only with literals (`"c"`, `"cl"`); returns `"TRUE"` for pipeline admins/approvers or the EXISTS fragment for BD users |
+| 22 | `app/blueprints/crm.py:108` | `crm_home` (leads) | `lead_where` from `lead_visibility_clause(user, "l")` | `lead_params` (user id) + limit/offset | Returns the literal `"TRUE"` or `"(l.owner_id = %s OR l.owner_id IS NULL)"` with the identifier-validated alias; the user id is bound |
+| 23 | `app/blueprints/crm.py:119` | `crm_home` (proposals) | `lead_where` | `lead_params` | Same as #22 |
+| 24 | `app/blueprints/crm.py:138` | `crm_home` (commissions) | `comm_scope` | `comm_params` | One of two literals: `"TRUE"` or `"c.bd_user_id = %s"` (user id bound), chosen by `_is_pipeline_admin(user)` |
+| 25 | `app/blueprints/crm.py:160` | `crm_home` (source summary) | `lead_where` | `lead_params` | Same as #22 |
+| 26 | `app/blueprints/crm.py:187` | `crm_home` (onboarding checklists) | `client_where` from `_client_scope(user, "c")` | `client_params` | Same fragment as #21 with the literal alias `"c"` |
+| 27 | `app/blueprints/crm.py:269` | `api_bulk_assign_leads` | `lead_where` from `_lead_scope("leads")` | `owner_id`, `lead_ids` (list cast to `int`, `= ANY(%s)`), `lead_params` | Literal alias `"leads"`; ids are digit-validated and bound as an array |
+| 28 | `app/blueprints/crm.py:1122` | `api_lead_journey` (converted lead) | `TOUCHPOINT_PUBLIC_COLUMNS`, `client_touch` | `lead_id`, converted client id bound | Module-level constant column list (no tracking tokens or metadata); `client_touch` is one of two literals chosen by `_is_pipeline_admin` |
+| 29 | `app/blueprints/crm.py:1134` | `api_lead_journey` (lead only) | `TOUCHPOINT_PUBLIC_COLUMNS` | `lead_id` bound | Same constant as #28 |
+| 30 | `app/blueprints/crm.py:1397` | `api_enroll_sequence` | `lead_where` from `_lead_scope("leads")` (the consent clause is part of the literal) | `sequence_id`, lead id (digit-validated), `lead_params` | Literal alias; all values bound; the consent predicate (`consent_confirmed_at IS NOT NULL OR email_unverified = FALSE`) is literal SQL |
+| 31 | `app/blueprints/crm.py:1450` | `api_toggle_onboarding_step` | `client_where` from `_client_scope(user, "cl")` | acting user id, item id, `client_params` | Literal alias `"cl"`; values bound |
+| 32 | `app/blueprints/people.py:93` | `people_directory` | `final_where` (`scope_sql` + literal filter clauses) | bound scope/dept/search params | Built from `scope_sql` and literal predicates only; values bound via `%s` |
+| 33 | `app/blueprints/people.py:311` | `api_update_employee` | `set_parts` (`{col} = %s`) | validated `updates` dict values + `employee_id` | Column names checked against explicit `allowed_keys` set; values bound |
+| 34 | `app/blueprints/production.py:73` | `production_board` (count) | `where_clause` | `params` (`scope_emp`) | `""` or the literal `"WHERE d.assigned_editor_id = %s"` chosen by `editor_scope_employee_id` |
+| 35 | `app/blueprints/production.py:81` | `production_board` (list) | `where_clause` | `params` + `per_page`/offset (clamped integers) | Same as #34 |
+| 36 | `app/calendar_sync.py:670` | `_upsert_external_events` | `conflict` | row tuples via `executemany` | One of two literal `ON CONFLICT (...)` clauses selected by `feed_id is None` |
+| 37 | `app/crm_journey.py:402` | `_recipient_base_query` (active clients) | `not_suppressed.format(col=...)`, `already.format(col=...)` | `campaign_id`, `CAMPAIGN_MAX_ATTEMPTS` bound when present | `not_suppressed` and `already` are literals (the latter or `""`); `col` is a literal column (`c.primary_email`). The caller-supplied `segment` is only compared (`if seg == ...`), never interpolated; non-admin creators get a constant `WHERE FALSE` query |
+| 38 | `app/crm_journey.py:427` | `_recipient_base_query` (leads) | `where_extra` (literal chosen by `seg`), `CONSENT_OK_SQL` (module constant), `not_suppressed`/`already` with `col='l.contact_email'`, `vis_sql` from `lead_visibility_clause(creator, "l")` | creator id and `campaign_id` bound when present | Every `where_extra` branch is a literal and unknown segments fall into the default literal branch; `vis_sql` is `"TRUE"` or the visibility literal with the validated alias |
+| 39 | `app/crm_journey.py:450` | `_select_campaign_recipients` | `base` (the statement returned by `_recipient_base_query`, #37/#38) | `params` returned with it, plus `LIMIT %s` (int) | `base` is built only from the fragments reviewed above; the outer `SELECT * FROM (...) q ORDER BY sort_id DESC` is a literal |
+| 40 | `app/crm_journey.py:478` | `_count_campaign_recipients` | `base` and the literal `extra` filter | `params`, `campaign_id`, `skip_failed_since` bound | Same `base` as #39; `extra` is a literal `WHERE NOT EXISTS (...)` or `""` |
+| 41 | `app/mcp_server.py:322` | `_run_mcp_tool` (`list_leads`) | `where` from `lead_visibility_clause(user, "l")` | `params` (user id), `limit`/`offset` from `bounded_int` | Literal alias; limits are clamped integers (<= 50) |
+| 42 | `app/mcp_server.py:353` | `_run_mcp_tool` (`get_production_board`) | `where` joined from `"d.assigned_editor_id = %s"` and `"d.stage = %s"` | employee id, stage, limit, offset bound | Clauses are literals; `stage` is additionally checked against `STAGE_KEYS` and bound, not interpolated |
+| 43 | `app/mcp_server.py:369` | `_run_mcp_tool` (`get_sla_risks`) | `editor_clause` | employee id bound, limit/offset clamped | `""` or the literal `"AND d.assigned_editor_id = %s"` |
+| 44 | `app/permissions.py:278` | `scope_sql` (production team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 45 | `app/permissions.py:287` | `scope_sql` (time team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
 
 ## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
 These execute a variable or compose the statement another way, so the rule does not see them. All were read.

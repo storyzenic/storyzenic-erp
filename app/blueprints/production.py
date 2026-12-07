@@ -9,7 +9,7 @@ from flask import Blueprint, g, jsonify, render_template, request
 
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
-from app.rbac import ROLE_OWNER, has_permission, require_module
+from app.rbac import editor_scope_employee_id, has_permission, is_superadmin_user, require_module
 from app.safe_input import bounded_decimal, bounded_int, clean_text, json_body, register_input_error_handlers, validate_asset_link
 from app.settings_engine import get_setting
 from app.utils import d2, utc_now
@@ -40,28 +40,25 @@ _EDITOR_STAGE_TRANSITIONS: dict[str, set[str]] = {
 
 
 def can_access_deliverable(user: dict[str, Any] | None, deliv: dict[str, Any] | None) -> bool:
-    """Enforce assignment scoping for editors and client scoping for portal users."""
+    """Enforce assignment scoping based on production.view data_scope."""
     if not user or not deliv:
         return False
-    role = user.get("designation_code")
-    if role == "editor":
-        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
-        return bool(emp and deliv.get("assigned_editor_id") == emp["id"])
-    if role == "client":
-        return bool(user.get("client_id") and deliv.get("client_id") == user["client_id"])
-    return True
+    scope_emp = editor_scope_employee_id(user)
+    if scope_emp is not None:
+        return deliv.get("assigned_editor_id") == scope_emp
+    return has_permission(user, "production", "view")
 
 
 @production_bp.route("/production")
 @require_module("production", "view")
 def production_board():
     user = g.current_user
-    emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+    scope_emp = editor_scope_employee_id(user)
     where_clause = ""
     params: tuple = ()
-    if user["designation_code"] == "editor":
+    if scope_emp is not None:
         where_clause = "WHERE d.assigned_editor_id = %s"
-        params = (emp["id"] if emp else -1,)
+        params = (scope_emp,)
 
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -360,13 +357,6 @@ def _validate_stage_transition_for_actor(
 ) -> tuple[dict, int] | None:
     if not actor:
         return {"error": "Forbidden: actor user not found"}, 403
-    role = actor.get("designation_code")
-    if role == "client":
-        if not can_access_deliverable(actor, deliv):
-            return {"error": "Forbidden: deliverable belongs to another client"}, 403
-        if from_stage != "client_review" or to_stage not in ("final_delivery", "revisions"):
-            return {"error": f"Clients can only decide deliverables during 'client_review' (currently '{from_stage}')."}, 409
-        return None
     if has_permission(actor, "production", "approve"):
         return None
     if not can_access_deliverable(actor, deliv):
@@ -402,9 +392,11 @@ def execute_stage_transition(
     else:
         actor = query_one(
             """
-            SELECT u.id, u.designation_id, u.client_id, d.code AS designation_code
+            SELECT u.id, u.designation_id, u.role_id, u.client_id, u.status, u.totp_enabled,
+                   r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+                   r.archived_at AS role_archived_at
             FROM users u
-            JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             WHERE u.id = %s AND u.status = 'active'
             """,
             (actor_user_id,),
@@ -632,7 +624,7 @@ def api_approve_overage(deliv_id: int):
         return jsonify({"error": f"overage_fee cannot exceed the contract rate ({contract_fee})"}), 400
     is_waiver = (not bill_client) or fee < contract_fee
     if is_waiver:
-        if actor["designation_code"] != ROLE_OWNER:
+        if not is_superadmin_user(actor):
             return jsonify({"error": "Only the owner can waive or reduce an overage fee"}), 403
         if len(reason) < 5:
             return jsonify({"error": "A reason is required when waiving or reducing an overage fee"}), 400

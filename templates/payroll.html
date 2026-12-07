@@ -11,7 +11,7 @@
   <button class="sz-tab" data-tab="profiles">Pay Profiles ({{ profiles | length }})</button>
   <button class="sz-tab" data-tab="bonuses">Bonuses &amp; Deductions</button>
   <button class="sz-tab" data-tab="payslips">Payslip Archive ({{ payslips | length }})</button>
-  {% if current_user.designation_code in ['owner', 'accounts'] %}
+  {% if is_superadmin() or can('payroll', 'approve') or can('payroll', 'edit') %}
   <button class="br-btn" style="margin-left:auto;" type="button" data-click="window.szOpenModuleSettings('payroll')">Settings</button>
   <button class="br-btn" data-modal-open="prof-modal">+ Pay Profile</button>
   <button class="br-btn" data-modal-open="item-modal">+ Bonus / Deduction</button>
@@ -34,7 +34,7 @@
           <td>{% if i.budget_flag_triggered %}<span class="br-badge bad">CEILING EXCEEDED</span>{% else %}<span class="br-badge ok">OK</span>{% endif %}</td>
           <td><span class="br-badge {% if i.status == 'paid' %}ok{% elif i.status == 'approved' %}accent{% else %}warn{% endif %}">{{ i.status.upper() }}</span></td>
           <td>
-            {% if current_user.designation_code in ['owner', 'accounts'] %}
+            {% if is_superadmin() or can('payroll', 'approve') %}
               {% if i.status == 'pending' and i.creator_id != current_user.id %}
               <button class="br-btn br-btn-success" data-click="approveItem({{ i.id }})">Approve</button>
               {% elif i.status == 'approved' %}
@@ -64,7 +64,7 @@
           <td><span class="br-badge {{ 'ok' if r.status == 'paid' else 'accent' }}">{{ r.status.upper() }}</span></td>
           <td>{{ r.finalized_at | dhaka if r.finalized_at else '—' }}</td>
           <td>
-            {% if current_user.designation_code in ['owner', 'accounts'] and r.status == 'finalized' %}
+            {% if (is_superadmin() or can('payroll', 'approve')) and r.status == 'finalized' %}
               {% if not r.approved_by and r.created_by != current_user.id %}
               <button class="br-btn br-btn-success" data-click="approveRun({{ r.id }})">Approve</button>
               {% endif %}

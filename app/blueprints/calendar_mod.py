@@ -15,7 +15,8 @@ from psycopg.types.json import Jsonb
 from app.audit import log_audit
 from app.calendar_sync import feed_url_hint, get_feed_url, encrypt_feed_url, safe_external_url
 from app.db import db_cursor, query_all, query_one
-from app.rbac import ROLE_OWNER, has_permission, require_module
+from app.permissions import decide
+from app.rbac import editor_scope_employee_id, has_permission, is_superadmin_user, require_module
 from app.throttle import SharedFailureThrottle
 from app.utils import DHAKA_TZ, get_json_object, utc_now
 
@@ -29,7 +30,6 @@ FEED_TOKEN_LAYERS = {"studio", "production", "assets", "people", "external"}
 FEED_VISIBILITIES = ("shared", "restricted")
 PUSH_EXCLUDED_CATEGORIES = ("personal_reminder", "payment_milestone")
 FEED_TOKEN_OVERLAP_DAYS = 7
-HR_ROLES = (ROLE_OWNER, "pm", "accounts")
 LINKED_ENTITY_TYPES = ("", "deliverable", "lead", "client", "invoice")
 MAX_TITLE_LEN = 240
 MAX_LOCATION_LEN = 500
@@ -93,7 +93,7 @@ def _safe_source_url(url: Any) -> str:
 def can_manage_integrations(user: dict[str, Any] | None) -> bool:
     if not user:
         return False
-    return user.get("designation_code") in (ROLE_OWNER, "pm") or has_permission(user, "integrations", "edit")
+    return is_superadmin_user(user) or has_permission(user, "calendar", "manage_settings") or has_permission(user, "integrations", "edit")
 
 
 def _require_integration_manager():
@@ -110,7 +110,12 @@ def collect_unified_events(
     warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect role-scoped unified calendar events across all ERP modules."""
-    role = user.get("designation_code", "editor")
+    is_admin = is_superadmin_user(user)
+    can_cal_appr = is_admin or has_permission(user, "calendar", "approve")
+    can_hr = is_admin or has_permission(user, "attendance", "approve") or has_permission(user, "people", "approve")
+    can_fin = is_admin or has_permission(user, "accounting", "view")
+    scope_emp = editor_scope_employee_id(user)
+    cal_own = decide(user, "calendar", "view").scope == "own" or (scope_emp is not None and not can_fin)
     use_all = not layers
     def want(k):
         return use_all or (k in layers)
@@ -131,7 +136,7 @@ def collect_unified_events(
         for r in rows:
             if r["category"] == "personal_reminder" and r["created_by"] != user["id"]:
                 continue
-            if role == "editor" and r["category"] == "payment_milestone":
+            if cal_own and r["category"] == "payment_milestone":
                 continue
             link_url = "/"
             if r["linked_entity_type"] == "deliverable":
@@ -155,19 +160,19 @@ def collect_unified_events(
                 "location": r["location_or_link"],
                 "notes": r["notes"],
                 "source_url": link_url,
-                "editable": (role in (ROLE_OWNER, "pm") or r["created_by"] == user["id"]),
+                "editable": (can_cal_appr or r["created_by"] == user["id"]),
             }
             if r["all_day"]:
                 ev_item["date"] = _dhaka_date(r["start_at"]).isoformat()
             items.append(ev_item)
 
     # 2. Deliverable Deadlines & SLA Due Dates
-    if want("production") and (role in (ROLE_OWNER, "pm", "editor") or has_permission(user, "production", "view")):
-        if role == "editor":
+    if want("production") and has_permission(user, "production", "view"):
+        if scope_emp is not None:
             drows = query_all(
                 "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.assigned_editor_id = %s AND d.due_at BETWEEN %s AND %s",
-                (emp_id, start_dt, end_dt),
-            ) if emp_id else []
+                (scope_emp, start_dt, end_dt),
+            ) if scope_emp > 0 else []
         else:
             drows = query_all(
                 "SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.due_at BETWEEN %s AND %s",
@@ -191,8 +196,8 @@ def collect_unified_events(
                 "editable": False,
             })
 
-    # 3. CRM Scheduled Activities & Follow-ups (Hidden from Editors)
-    if want("crm") and role in (ROLE_OWNER, "pm", "bd"):
+    # 3. CRM Scheduled Activities & Follow-ups (Hidden when CRM view denied)
+    if want("crm") and has_permission(user, "crm", "view"):
         arows = query_all(
             "SELECT id, entity_type, entity_id, activity_type, summary, due_date, status FROM scheduled_activities WHERE due_date BETWEEN %s AND %s ORDER BY due_date ASC",
             (start_d, end_d),
@@ -216,8 +221,8 @@ def collect_unified_events(
             })
 
     # 4. Workstation & Hardware Bookings
-    if want("assets") and role in (ROLE_OWNER, "pm", "accounts", "editor"):
-        if role == "editor" and emp_id:
+    if want("assets") and has_permission(user, "assets", "view"):
+        if scope_emp is not None and emp_id:
             brows = query_all(
                 "SELECT ab.id, ab.project_title, ab.start_at, ab.end_at, ab.status, h.asset_tag, e.full_name FROM asset_bookings ab JOIN hardware_assets h ON h.id = ab.asset_id JOIN employees e ON e.id = ab.employee_id WHERE ab.employee_id = %s AND ab.status <> 'cancelled' AND ab.start_at <= %s AND ab.end_at >= %s",
                 (emp_id, end_dt, start_dt),
@@ -251,7 +256,7 @@ def collect_unified_events(
         )
         for lr in lrows:
             s_iso, e_iso, d_iso = _all_day_anchor(lr["leave_date"])
-            leave_label = f"Leave ({lr['leave_type']})" if role in HR_ROLES else "Leave"
+            leave_label = f"Leave ({lr['leave_type']})" if can_hr else "Leave"
             items.append({
                 "id": f"leave-{lr['id']}",
                 "layer": "people",
@@ -311,8 +316,8 @@ def collect_unified_events(
                 })
             cur_d += timedelta(days=1)
 
-    # 6. Finance Dates: Invoice Due Dates & Subscription Renewals (STRICTLY Owner & Accounts only!)
-    if want("finance") and role in (ROLE_OWNER, "accounts"):
+    # 6. Finance Dates: Invoice Due Dates & Subscription Renewals
+    if want("finance") and can_fin:
         irows = query_all(
             "SELECT i.id, i.invoice_number, i.due_date, i.total_amount, i.currency, c.company_name FROM invoices i JOIN clients c ON c.id = i.client_id WHERE i.status IN ('sent', 'partial') AND i.due_date BETWEEN %s AND %s",
             (start_d, end_d),
@@ -371,7 +376,7 @@ def collect_unified_events(
                 """,
                 (end_dt, start_dt),
             )
-            show_detail = role in HR_ROLES
+            show_detail = can_hr
             for er in erows:
                 restricted = (er.get("visibility") or "shared") == "restricted" and not show_detail
                 ext_item = {
@@ -405,7 +410,6 @@ def collect_unified_events(
 @require_module("calendar", "view")
 def calendar_home():
     user = g.current_user
-    role = user.get("designation_code", "editor")
     clients = query_all("SELECT id, company_name FROM clients ORDER BY company_name")
     deliverables = query_all("SELECT id, title FROM deliverables WHERE stage <> 'final_delivery' ORDER BY id DESC LIMIT 40")
     employees = query_all("SELECT id, full_name FROM employees WHERE status = 'active' ORDER BY full_name")
@@ -416,8 +420,8 @@ def calendar_home():
         clients=clients,
         deliverables=deliverables,
         employees=employees,
-        can_finance_layer=(role in (ROLE_OWNER, "accounts")),
-        can_crm_layer=(role in (ROLE_OWNER, "pm", "bd")),
+        can_finance_layer=(is_superadmin_user(user) or has_permission(user, "accounting", "view")),
+        can_crm_layer=has_permission(user, "crm", "view"),
         can_manage_integrations=can_manage_integrations(user),
         feed_token_prefix=tok_row["token_prefix"] if tok_row and tok_row["is_active"] else "",
     )
@@ -549,10 +553,9 @@ def api_create_event():
 
 
 def _can_modify_event(user: dict[str, Any], row: dict[str, Any]) -> bool:
-    role = user.get("designation_code")
     if row["created_by"] == user["id"]:
         return True
-    return row["category"] != "personal_reminder" and role in (ROLE_OWNER, "pm")
+    return row["category"] != "personal_reminder" and (is_superadmin_user(user) or has_permission(user, "calendar", "approve"))
 
 
 @calendar_bp.route("/calendar/api/events/<int:ev_id>", methods=["POST", "PATCH"])
@@ -953,10 +956,11 @@ def public_ics_feed(raw_token: str):
     hashed = hashlib.sha256(f"sz-cal:{raw_token.strip()}".encode("utf-8")).hexdigest()
     row = query_one(
         """
-        SELECT u.*, d.code AS designation_code, cft.id AS feed_token_id
+        SELECT u.*, r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+               r.archived_at AS role_archived_at, cft.id AS feed_token_id
         FROM calendar_feed_tokens cft
         JOIN users u ON u.id = cft.user_id
-        JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
         WHERE (cft.token_hash = %s OR (cft.prev_token_hash = %s AND cft.prev_valid_until > NOW()))
           AND cft.is_active = TRUE AND u.status = 'active'
           AND (cft.expires_at IS NULL OR cft.expires_at > NOW())

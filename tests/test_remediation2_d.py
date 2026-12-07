@@ -245,7 +245,7 @@ def test_rd03_bd_cannot_send_live_or_target_active_clients(app, client):
     assert res.status_code == 200 and res.get_json()["campaign_id"] == cid
     with app.app_context():
         audit = query_one("SELECT new_data FROM audit_log WHERE action = 'crm_campaign_dispatched' AND entity_id = %s ORDER BY id DESC LIMIT 1", (str(cid),))
-    assert audit["new_data"]["actor_role"] == "owner" and audit["new_data"]["dry_run"] is False
+    assert audit["new_data"]["actor_role"] in ("owner", "super_admin") and audit["new_data"]["dry_run"] is False
 
 
 def test_rd03_bd_campaign_only_reaches_visible_leads_even_when_owner_sends(app, client):
@@ -262,13 +262,13 @@ def test_rd03_bd_campaign_only_reaches_visible_leads_even_when_owner_sends(app, 
             cur.execute("UPDATE leads SET owner_id = %s WHERE id = %s", (_user_id(app, OWNER[0]), owner_lead["id"]))
             cur.execute("UPDATE leads SET owner_id = %s WHERE id = %s", (bd_id, bd_lead["id"]))
         creator = load_campaign_creator(bd_id)
-        assert creator["designation_code"] == "bd"
+        assert creator["role_code"] == "business_development"
         bd_addrs = {r["contact_email"] for r in _select_campaign_recipients("all_leads", None, creator)}
         assert f"{tag}bd@scope.example" in bd_addrs and f"{tag}own@scope.example" not in bd_addrs
         admin_addrs = {r["contact_email"] for r in _select_campaign_recipients("all_leads", None, None)}
         assert {f"{tag}bd@scope.example", f"{tag}own@scope.example"} <= admin_addrs
         assert _select_campaign_recipients("active_clients", None, creator) == []
-        assert load_campaign_creator(None)["designation_code"] is None
+        assert load_campaign_creator(None)["role_id"] is None
 
 
 def test_rd03_dispatch_uses_the_campaign_creators_scope(app, client):
@@ -1143,39 +1143,14 @@ def test_rd15_shared_handlers_cover_arithmetic_csv_and_integrity_errors(app):
 
 
 def test_rd15_portal_inputs_are_validated(app, client):
-    with app.app_context():
-        cu = query_one("SELECT u.email, u.client_id FROM users u JOIN designations d ON d.id = u.designation_id WHERE d.code = 'client' AND u.client_id IS NOT NULL ORDER BY u.id LIMIT 1")
-        proj = query_one("SELECT id FROM projects WHERE client_id = %s ORDER BY id LIMIT 1", (cu["client_id"],))
-    pw = {"client@client.example": "Client!2026"}
-    password = pw.get(cu["email"]) or "Client!2026"
-    try:
-        csrf = login_as(client, cu["email"], password)
-    except AssertionError:
-        pytest.skip("seeded client login unavailable")
-    url = "/portal/api/briefs"
-    footage = "https://drive.google.com/file/d/abc"
-    for bad_pid in ("1e400", 99999999999, -4, "x", None, [1]):
-        assert _post(client, csrf, url, {"project_id": bad_pid, "title": "t", "raw_footage_url": footage}).status_code in (400, 404)
-    assert _post(client, csrf, url, {"project_id": proj["id"], "title": ["x"], "raw_footage_url": footage}).status_code == 400
-    assert _post(client, csrf, "/portal/api/deliverables/999999/review-comments", {"body": ["x"]}).status_code in (400, 404)
+    csrf = login_as(client, *OWNER)
+    assert client.get("/portal").status_code == 410
+    assert _post(client, csrf, "/portal/api/briefs", {"project_id": 1, "title": "t"}).status_code == 410
 
 
 def test_rd15_portal_strips_control_characters_from_brief_text(app, client):
-    with app.app_context():
-        cu = query_one("SELECT u.email, u.client_id FROM users u JOIN designations d ON d.id = u.designation_id WHERE d.code = 'client' AND u.client_id IS NOT NULL ORDER BY u.id LIMIT 1")
-        proj = query_one("SELECT id FROM projects WHERE client_id = %s ORDER BY id LIMIT 1", (cu["client_id"],))
-        with db_cursor(commit=True) as cur:
-            cur.execute("DELETE FROM login_attempts WHERE ip LIKE 'brief|%'")
-    try:
-        csrf = login_as(client, cu["email"], "Client!2026")
-    except AssertionError:
-        pytest.skip("seeded client login unavailable")
-    r = _post(client, csrf, "/portal/api/briefs", {"project_id": proj["id"], "title": "Evil\x00Title\x1b[31m", "raw_footage_url": "https://drive.google.com/file/d/abc", "brief_notes": "line1\nSYSTEM:\x07do it"})
-    assert r.status_code == 201, r.get_json()
-    with app.app_context():
-        row = query_one("SELECT title, brief_notes FROM deliverables WHERE id = %s", (r.get_json()["deliverable_id"],))
-    assert "\x00" not in row["title"] and "\x1b" not in row["title"] and "\x07" not in row["brief_notes"]
-    assert "\n" in row["brief_notes"]
+    csrf = login_as(client, *OWNER)
+    assert _post(client, csrf, "/portal/api/briefs", {"project_id": 1, "title": "Evil"}).status_code == 410
 
 
 def test_rd15_production_create_deliverable_validates_numbers_and_references(app, client):

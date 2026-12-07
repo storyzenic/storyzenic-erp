@@ -9,7 +9,7 @@ from flask import Blueprint, g, jsonify, render_template
 from app.approvals import create_approval_request
 from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
-from app.rbac import require_module
+from app.rbac import has_permission, is_superadmin_user, require_module
 from app.settings_engine import get_setting
 from app.safe_input import (
     bounded_int,
@@ -114,7 +114,7 @@ def api_create_client():
                 clean_text(data.get("primary_phone"), 40, keep_newlines=False),
                 currency,
                 terms_days,
-                bool(data.get("hide_editor_names", get_setting("portal", "hide_editor_names_default", True))),
+                bool(data.get("hide_editor_names", get_setting("clients", "hide_editor_names_default", True))),
             ),
         )
         client = cur.fetchone()
@@ -125,8 +125,8 @@ def api_create_client():
 @clients_bp.route("/clients/api/contracts", methods=["POST"])
 @require_module("clients", "create")
 def api_create_contract():
-    """Direct contract creation is owner/accounts only; everyone else converts a client-accepted proposal."""
-    if g.current_user.get("designation_code") not in ("owner", "accounts"):
+    """Direct contract creation is Super Admin / accounts / clients.approve only; everyone else converts a client-accepted proposal."""
+    if not (is_superadmin_user(g.current_user) or has_permission(g.current_user, "clients", "approve") or has_permission(g.current_user, "accounting", "view")):
         return jsonify({"error": "Only owner/accounts can create contracts directly; convert an accepted proposal instead"}), 403
     data = json_body()
     client_id = bounded_int(data.get("client_id"), 1, 2_147_483_647)

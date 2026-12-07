@@ -5,11 +5,21 @@ import json
 from urllib.parse import urlparse
 
 from flask import Blueprint, Response, abort, g, jsonify, render_template, request
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from app.audit import log_audit
+from app.auth import require_recent_auth
 from app.db import db_cursor, query_all, query_one
-from app.rbac import ROLE_OWNER, has_permission, require_login
+from app.permissions import (
+    archive_role,
+    assign_user_role,
+    create_role,
+    replace_role_permissions,
+    set_user_overrides,
+)
+from app.rbac import has_permission, is_superadmin_user, require_login, require_superadmin
+from app.safe_input import bounded_int
 from app.settings_engine import (
     MODULE_DEFAULTS,
     can_read_module_settings,
@@ -28,7 +38,11 @@ def _default_domains() -> tuple[str, str]:
 
 def _require_settings_access():
     user = getattr(g, "current_user", None)
-    if not user or not has_permission(user, "admin", "view"):
+    if not user or not (
+        is_superadmin_user(user)
+        or has_permission(user, "settings", "view")
+        or has_permission(user, "admin", "view")
+    ):
         abort(403, description="Settings Hub requires admin access.")
     return user
 
@@ -83,7 +97,7 @@ def settings_home():
         recent_audit=recent_audit,
         approvals_pending=approvals_pending,
         db_ok=db_ok,
-        is_owner=(user["designation_code"] == ROLE_OWNER),
+        is_owner=is_superadmin_user(user),
     )
 
 
@@ -147,8 +161,8 @@ def api_save_organization():
 @require_login
 def settings_export_json():
     user = _require_settings_access()
-    if user["designation_code"] != ROLE_OWNER:
-        abort(403, description="Only Owner can export workspace configuration snapshots.")
+    if not is_superadmin_user(user):
+        abort(403, description="Only Super Admin can export workspace configuration snapshots.")
     snapshot = {
         "exported_at_utc": utc_now().isoformat(),
         "system_settings": [dict(r) for r in query_all("SELECT key, value_json, description FROM system_settings ORDER BY key")],
@@ -168,3 +182,167 @@ def settings_export_json():
         mimetype="application/json",
         headers={"Content-Disposition": "attachment; filename=storyzenic-config-snapshot.json"},
     )
+
+
+@settings_hub_bp.route("/settings/roles")
+@require_superadmin
+def settings_roles_page():
+    roles = query_all(
+        """
+        SELECT r.*,
+               (SELECT COUNT(*) FROM users u WHERE u.role_id = r.id AND u.status = 'active') AS active_user_count
+        FROM roles r
+        ORDER BY r.is_superadmin DESC, r.is_system DESC, r.id ASC
+        """
+    )
+    modules = query_all("SELECT * FROM app_modules ORDER BY sort_order ASC, module_key ASC")
+    perms = query_all("SELECT role_id, module_key, action, data_scope FROM role_permissions ORDER BY role_id, module_key, action")
+    users = query_all(
+        """
+        SELECT u.id, u.full_name, u.email, u.role_id, u.status, r.name AS role_name, r.code AS role_code
+        FROM users u
+        LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.status = 'active'
+        ORDER BY u.full_name
+        """
+    )
+    overrides = query_all("SELECT * FROM user_permission_overrides ORDER BY user_id, module_key, action")
+    return render_template(
+        "settings_roles.html",
+        roles=roles,
+        modules=modules,
+        perms=perms,
+        users=users,
+        overrides=overrides,
+    )
+
+
+@settings_hub_bp.route("/settings/api/roles", methods=["POST"])
+@require_superadmin
+@require_recent_auth
+def api_create_role():
+    data = get_json_object()
+    allowed = {"code", "name", "description", "requires_mfa", "is_superadmin", "clone_from_role_id"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    clone_id = bounded_int(data.get("clone_from_role_id"), 1, 2_147_483_647, default=None) if data.get("clone_from_role_id") else None
+    try:
+        role = create_role(
+            code=str(data.get("code") or ""),
+            name=str(data.get("name") or ""),
+            description=str(data.get("description") or ""),
+            requires_mfa=bool(data.get("requires_mfa", False)),
+            is_superadmin=bool(data.get("is_superadmin", False)),
+            clone_from_role_id=clone_id,
+            actor=g.current_user,
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    except pg_errors.UniqueViolation:
+        return jsonify({"error": "Role code or name already exists", "code": "conflict"}), 409
+    return jsonify({"ok": True, "role": role}), 201
+
+
+@settings_hub_bp.route("/settings/api/roles/<int:role_id>/permissions", methods=["PUT"])
+@require_superadmin
+@require_recent_auth
+def api_replace_role_permissions(role_id: int):
+    data = get_json_object()
+    allowed = {"grants", "confirm_sensitive"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    grants = data.get("grants")
+    if not isinstance(grants, list):
+        return jsonify({"error": "grants must be a list", "code": "validation_error"}), 400
+    try:
+        res = replace_role_permissions(
+            role_id,
+            grants,
+            actor=g.current_user,
+            confirm_sensitive=bool(data.get("confirm_sensitive", False)),
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "confirmation_required" if "Confirmation required" in str(exc) else "validation_error"}), 400
+    return jsonify({"ok": True, **res})
+
+
+@settings_hub_bp.route("/settings/api/roles/<int:role_id>/archive", methods=["POST"])
+@require_superadmin
+@require_recent_auth
+def api_archive_role(role_id: int):
+    try:
+        updated = archive_role(role_id, actor=g.current_user)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except (RuntimeError, pg_errors.RaiseException) as exc:
+        return jsonify({"error": str(exc).splitlines()[0], "code": "conflict"}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "role": updated})
+
+
+@settings_hub_bp.route("/settings/api/roles/<int:role_id>/preview", methods=["GET"])
+@require_superadmin
+def api_preview_role(role_id: int):
+    role = query_one("SELECT * FROM roles WHERE id = %s", (role_id,))
+    if not role:
+        return jsonify({"error": "Role not found", "code": "not_found"}), 404
+    if role.get("is_superadmin"):
+        nav = query_all("SELECT module_key, title, nav_group, route_path, icon_key FROM app_modules ORDER BY sort_order ASC")
+        grants = [{"module_key": m["module_key"], "action": "all", "data_scope": "all"} for m in nav]
+    else:
+        grants = query_all("SELECT module_key, action, data_scope FROM role_permissions WHERE role_id = %s ORDER BY module_key, action", (role_id,))
+        view_keys = {g_row["module_key"] for g_row in grants if g_row["action"] == "view"}
+        nav = query_all("SELECT module_key, title, nav_group, route_path, icon_key FROM app_modules WHERE module_key = ANY(%s) ORDER BY sort_order ASC", (list(view_keys) or [""],))
+    return jsonify({"ok": True, "role": role, "nav": nav, "grants": grants})
+
+
+@settings_hub_bp.route("/settings/api/users/<int:user_id>/role", methods=["PUT"])
+@require_superadmin
+@require_recent_auth
+def api_assign_user_role(user_id: int):
+    data = get_json_object()
+    role_id = bounded_int(data.get("role_id"), 1, 2_147_483_647, default=None)
+    if role_id is None:
+        return jsonify({"error": "role_id is required", "code": "validation_error"}), 400
+    try:
+        updated = assign_user_role(user_id, role_id, actor=g.current_user)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except (pg_errors.RaiseException, pg_errors.CheckViolation) as exc:
+        return jsonify({"error": str(exc).splitlines()[0], "code": "conflict"}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "user": updated})
+
+
+@settings_hub_bp.route("/settings/api/users/<int:user_id>/overrides", methods=["PUT"])
+@require_superadmin
+@require_recent_auth
+def api_set_user_overrides(user_id: int):
+    data = get_json_object()
+    overrides = data.get("overrides")
+    if not isinstance(overrides, list):
+        return jsonify({"error": "overrides must be a list", "code": "validation_error"}), 400
+    try:
+        res = set_user_overrides(user_id, overrides, actor=g.current_user)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, **res})
+

@@ -75,7 +75,10 @@ HAVING count(*) > 0
 -- The app reads an existing rate with a plain SELECT plus pg_advisory_xact_lock: FOR UPDATE needs UPDATE.
 SELECT format('REVOKE UPDATE ON %s FROM %I', string_agg(format('%I.%I', schemaname, tablename), ', '), :'app_role')
 FROM pg_tables
-WHERE schemaname = 'public' AND tablename IN ('fx_rates', 'document_counters')
+WHERE schemaname = 'public' AND tablename IN (
+    'fx_rates', 'document_counters', 'attendance_raw_events', 'hr_policy_versions',
+    'payroll_run_lines', 'goal_checkins', 'lead_score_snapshots', 'lead_stage_history'
+)
 HAVING count(*) > 0
 \gexec
 

@@ -106,7 +106,13 @@ def execute_plugin(plugin_id: int, actor_id: int | None, input_payload: dict[str
     if actor_id is not None:
         from app.rbac import has_permission
         actor = query_one(
-            "SELECT u.*, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active'",
+            """
+            SELECT u.*, r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+                   r.archived_at AS role_archived_at
+            FROM users u
+            LEFT JOIN roles r ON r.id = u.role_id
+            WHERE u.id = %s AND u.status = 'active'
+            """,
             (actor_id,),
         )
         for perm in spec.get("required_permissions") or []:

@@ -40,7 +40,7 @@ from app.db import db_cursor, query_all, query_one
 from app.mcp_server import MCP_READ_ONLY_TOOLS, MCP_TOOLS, generate_mcp_token
 from app.plugin_registry import ALLOWLISTED_HANDLERS, execute_plugin
 from app.rate_limit import hit as rate_hit
-from app.rbac import ROLE_OWNER, require_module
+from app.rbac import require_module
 from app.safe_input import (
     as_dict,
     bounded_int,
@@ -317,7 +317,9 @@ def api_save_connection(provider: str):
     existing_live = existing is not None and not bool(existing["sandbox_mode"])
     kill_switch = (not want_enabled) and not new_secrets and config_json == ((existing.get("config_json") or {}) if existing else {})
     if going_live or (existing_live and not want_sandbox and not kill_switch):
-        if g.current_user["designation_code"] != ROLE_OWNER:
+        from app.rbac import is_superadmin_user
+
+        if not is_superadmin_user(g.current_user):
             return jsonify({"error": "Only the owner can switch to or modify a live (non-sandbox) integration"}), 403
         reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
         if reauth == "limited":
@@ -381,7 +383,9 @@ def api_test_connection(provider: str):
         health = run_connection_health_check(provider, dry_run=True)
         return jsonify({"ok": True, "health": health, "adapter_result": _test_preview(provider, cfg)})
 
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    from app.rbac import is_superadmin_user
+
+    if not is_superadmin_user(g.current_user):
         return jsonify({"error": "Only the owner can run a live integration test"}), 403
     reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
     if reauth == "limited":
@@ -445,8 +449,10 @@ def _hash_link_code(code: str) -> str:
 def api_link_telegram_user():
     """Create a PENDING Telegram link; it becomes active only after a one-time code is redeemed (D-28)."""
     data = json_body()
+    from app.rbac import is_superadmin_user
+
     uid = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    if not is_superadmin_user(g.current_user):
         uid = g.current_user["id"]  # non-owners may only bind their own Telegram identity
     tg_id = clean_text(data.get("telegram_user_id"), 32, keep_newlines=False)
     if not tg_id or not re.fullmatch(r"-?[0-9]{3,20}|[A-Za-z0-9_-]{3,32}", tg_id):
@@ -596,14 +602,22 @@ def api_create_mcp_token():
     label = clean_text(data.get("label"), 120, keep_newlines=False)
     if not label:
         return jsonify({"error": "Token label is required"}), 400
+    from app.rbac import is_superadmin_user
+
     user_id = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    if not is_superadmin_user(g.current_user):
         user_id = g.current_user["id"]  # non-owners may only mint tokens for themselves
     target = query_one(
-        "SELECT u.id, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active'",
+        """
+        SELECT u.id, u.status, r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.id = %s AND u.status = 'active' AND d.code <> 'client'
+        """,
         (user_id,),
     )
-    if not target or target["designation_code"] == "client":
+    if not target:
         return jsonify({"error": "user_id must be an active staff user"}), 400
 
     raw_tools = data.get("allowed_tools")
@@ -629,7 +643,7 @@ def api_create_mcp_token():
             except ValueError:
                 return jsonify({"error": f"Invalid CIDR range: {clean_text(c, 64, keep_newlines=False)}"}), 400
 
-    if target["designation_code"] in PRIVILEGED_MCP_ROLES:
+    if is_superadmin_user(target) or bool(target.get("role_requires_mfa")) or target.get("role_code") in ("super_admin", "cfo_acc_hr"):
         reauth = verify_reauth_password(g.current_user, data.get("current_password") or "")
         if reauth == "limited":
             return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
@@ -846,10 +860,12 @@ def webhook_slack_interactive():
     if slack_uid:
         actor = query_one(
             """
-            SELECT u.id, u.full_name, u.designation_id, u.client_id, d.code AS designation_code, sl.team_id AS link_team_id
+            SELECT u.id, u.full_name, u.designation_id, u.role_id, u.client_id, u.status, u.totp_enabled,
+                   r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+                   r.archived_at AS role_archived_at, sl.team_id AS link_team_id
             FROM slack_user_links sl
             JOIN users u ON u.id = sl.user_id
-            JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             WHERE sl.slack_user_id = %s AND sl.is_active = TRUE AND u.status = 'active'
             """,
             (slack_uid,),
@@ -887,11 +903,13 @@ def webhook_slack_interactive():
     if action in ("sla_status", "/sz-sla"):
         if not has_permission(actor, "production", "view"):
             return jsonify({"error": "Forbidden: missing production.view permission"}), 403
-        if actor["designation_code"] == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (actor["id"],))
+        from app.rbac import editor_scope_employee_id
+
+        scope_emp = editor_scope_employee_id(actor)
+        if scope_emp is not None:
             rows = query_all(
                 "SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' AND assigned_editor_id = %s LIMIT 8",
-                (emp["id"] if emp else -1,),
+                (scope_emp,),
             )
         else:
             rows = query_all("SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' LIMIT 8")

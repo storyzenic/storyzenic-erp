@@ -230,11 +230,14 @@ def _authenticate_mcp_token() -> tuple[dict[str, Any] | None, dict[str, Any] | N
         return None, None, "empty_token"
     tok = query_one(
         """
-        SELECT t.*, u.email, u.full_name, u.status AS user_status, u.designation_id, u.client_id,
-               d.code AS designation_code, d.name AS designation_name
+        SELECT t.*, u.email, u.full_name, u.status AS user_status, u.designation_id, u.role_id, u.client_id, u.totp_enabled,
+               d.name AS designation_name,
+               r.code AS role_code, r.name AS role_name, r.is_superadmin,
+               r.requires_mfa AS role_requires_mfa, r.archived_at AS role_archived_at
         FROM mcp_tokens t
         JOIN users u ON u.id = t.user_id
         JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
         WHERE t.token_hash = %s AND t.is_active = TRUE AND u.status = 'active' AND u.force_pw_change = FALSE
           AND t.expires_at IS NOT NULL AND t.expires_at > (NOW() AT TIME ZONE 'UTC')
         """,
@@ -246,9 +249,16 @@ def _authenticate_mcp_token() -> tuple[dict[str, Any] | None, dict[str, Any] | N
         "id": tok["user_id"],
         "email": tok["email"],
         "full_name": tok["full_name"],
+        "status": tok["user_status"],
         "designation_id": tok["designation_id"],
-        "designation_code": tok["designation_code"],
         "designation_name": tok["designation_name"],
+        "role_id": tok.get("role_id"),
+        "role_code": tok.get("role_code"),
+        "role_name": tok.get("role_name"),
+        "is_superadmin": tok.get("is_superadmin"),
+        "role_requires_mfa": tok.get("role_requires_mfa"),
+        "role_archived_at": tok.get("role_archived_at"),
+        "totp_enabled": tok.get("totp_enabled"),
         "client_id": tok.get("client_id"),
     }
     return tok, user, ""
@@ -327,12 +337,14 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
         if stage and stage not in STAGE_KEYS:
             raise ValueError("Unknown stage")
         limit, offset = _page(args, 50, 200)
+        from app.rbac import editor_scope_employee_id
+
         clauses: list[str] = []
         params: list[Any] = []
-        if user.get("designation_code") == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        scope_emp = editor_scope_employee_id(user)
+        if scope_emp is not None:
             clauses.append("d.assigned_editor_id = %s")
-            params.append(emp["id"] if emp else -1)
+            params.append(scope_emp)
         if stage:
             clauses.append("d.stage = %s")
             params.append(stage)
@@ -344,13 +356,15 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
         return {"_notice": UNTRUSTED_NOTICE, "deliverables": [_wrap_deliverable(r) for r in rows], "limit": limit, "offset": offset}
 
     if tool_name == "get_sla_risks":
+        from app.rbac import editor_scope_employee_id
+
         limit, offset = _page(args, 100, 200)
         editor_clause = ""
         params = []
-        if user.get("designation_code") == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        scope_emp = editor_scope_employee_id(user)
+        if scope_emp is not None:
             editor_clause = "AND d.assigned_editor_id = %s"
-            params.append(emp["id"] if emp else -1)
+            params.append(scope_emp)
         rows = query_all(
             f"SELECT d.id, d.title, d.stage, d.sla_status, d.due_at, c.company_name AS client_name FROM deliverables d JOIN clients c ON c.id = d.client_id WHERE d.sla_status IN ('at_risk', 'overdue') AND d.stage <> 'final_delivery' {editor_clause} ORDER BY d.due_at ASC LIMIT %s OFFSET %s",  # nosec B608  # where/editor clauses are fixed literals; values bound, see docs/security/SQL_REVIEW.md
             (*params, limit, offset),
@@ -657,7 +671,7 @@ def mcp_endpoint():
                 "protocolVersion": "2024-11-05",
                 "serverInfo": {"name": "storyzenic-erp-mcp", "version": "1.0.0"},
                 "capabilities": {"tools": {}},
-                "actor": {"email": user["email"], "role": user["designation_code"]},
+                "actor": {"email": user["email"], "role": user.get("role_code")},
             },
         })
 

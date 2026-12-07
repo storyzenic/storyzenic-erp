@@ -116,7 +116,9 @@ def business_today() -> date:
 
 
 def _is_attendance_manager(user: dict) -> bool:
-    return user.get("designation_code") in _PRIVILEGED_ROLES or has_permission(user, "attendance", "approve")
+    from app.rbac import is_superadmin_user
+
+    return is_superadmin_user(user) or has_permission(user, "attendance", "approve")
 
 
 def get_device_comm_key(device: dict) -> int:

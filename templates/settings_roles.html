@@ -1,0 +1,236 @@
+{% extends "base.html" %}
+{% block title %}Role Builder — {{ app_name }}{% endblock %}
+{% block page_title %}ROLE BUILDER &amp; RBAC{% endblock %}
+{% block page_sub %}SUPER ADMIN ONLY · MODULES · DATA SCOPES · USER OVERRIDES{% endblock %}
+{% block back_url %}/settings{% endblock %}
+
+{% block content %}
+<div class="sz-toolbar" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <label for="role-selector" style="font-size:12.5px;color:var(--text-secondary);">Editing Role:</label>
+    <select class="br-select" id="role-selector">
+      {% for r in roles if not r.archived_at %}
+      <option value="{{ r.id }}" data-code="{{ r.code }}" data-super="{{ '1' if r.is_superadmin else '0' }}">
+        {{ r.name }} ({{ r.active_user_count }} users){% if r.is_superadmin %} · Super Admin{% endif %}
+      </option>
+      {% endfor %}
+    </select>
+    <button type="button" class="br-btn" id="btn-preview-role">Preview as role</button>
+    <button type="button" class="br-btn br-btn-danger" id="btn-archive-role">Archive Role</button>
+  </div>
+  <div style="display:flex;gap:8px;">
+    <button type="button" class="br-btn" data-modal-open="user-assign-modal">Assign User Role</button>
+    <button type="button" class="br-btn br-btn-primary" data-modal-open="create-role-modal">+ Create / Clone Role</button>
+  </div>
+</div>
+
+<div class="br-card" id="preview-banner" style="display:none;margin-bottom:14px;border-color:var(--brand-yellow);">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+    <span id="preview-summary"></span>
+    <button type="button" class="br-btn" id="btn-close-preview">Exit Preview</button>
+  </div>
+</div>
+
+<div class="br-table-wrap">
+  <table class="br-table" id="role-matrix-table">
+    <thead>
+      <tr>
+        <th scope="col">Module</th>
+        <th scope="col">View (Scope)</th>
+        <th scope="col">Create</th>
+        <th scope="col">Edit</th>
+        <th scope="col">Approve</th>
+        <th scope="col">Delete</th>
+        <th scope="col">Export</th>
+        <th scope="col">Settings</th>
+      </tr>
+    </thead>
+    <tbody id="role-matrix-body">
+      {% for m in modules %}
+      <tr data-module="{{ m.module_key }}">
+        <td>
+          <strong>{{ m.title }}</strong>
+          <div style="font-size:11px;color:var(--text-muted);">{{ m.nav_group }} · <code>{{ m.module_key }}</code></div>
+        </td>
+        {% for act in ['view', 'create', 'edit', 'approve', 'delete', 'export', 'manage_settings'] %}
+        <td>
+          {% if act in m.supported_actions %}
+            {% if act == 'view' and m.module_key in ('people', 'attendance', 'payroll', 'production', 'time', 'crm', 'outreach') %}
+            <select class="br-select rb-perm" data-mod="{{ m.module_key }}" data-act="view" aria-label="{{ m.title }} view scope">
+              <option value="none">None</option>
+              {% for sc in ['all', 'team', 'own'] %}
+              <option value="{{ sc }}">{{ sc | title }}</option>
+              {% endfor %}
+            </select>
+            {% else %}
+            <input type="checkbox" class="rb-perm" data-mod="{{ m.module_key }}" data-act="{{ act }}" data-scope="all" aria-label="{{ m.title }} {{ act }}">
+            {% endif %}
+          {% else %}
+          <span style="color:var(--text-muted);">—</span>
+          {% endif %}
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;">
+  <button type="button" class="br-btn br-btn-primary" id="btn-save-grants">Save Role Permissions</button>
+</div>
+
+<div class="sz-modal-backdrop" id="create-role-modal">
+  <div class="sz-modal">
+    <div class="sz-modal-hdr">
+      <h3>Create or Clone Role</h3>
+      <button type="button" class="br-btn" data-modal-close="create-role-modal">Close</button>
+    </div>
+    <form id="create-role-form" class="sz-form-grid">
+      <div class="sz-field"><label for="new-role-code">Role Code</label><input class="br-input" id="new-role-code" name="code" required pattern="[a-z][a-z0-9_]{1,40}" placeholder="lead_editor"></div>
+      <div class="sz-field"><label for="new-role-name">Role Name</label><input class="br-input" id="new-role-name" name="name" required minlength="2" maxlength="60" placeholder="Lead Video Editor"></div>
+      <div class="sz-field"><label for="new-role-clone">Clone Permissions From</label>
+        <select class="br-select" id="new-role-clone" name="clone_from_role_id">
+          <option value="">Empty (Blank Role)</option>
+          {% for r in roles if not r.archived_at %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field"><label for="new-role-desc">Description</label><input class="br-input" id="new-role-desc" name="description"></div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="create-role-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Create Role</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="sz-modal-backdrop" id="user-assign-modal">
+  <div class="sz-modal">
+    <div class="sz-modal-hdr">
+      <h3>Assign User Role</h3>
+      <button type="button" class="br-btn" data-modal-close="user-assign-modal">Close</button>
+    </div>
+    <form id="user-assign-form" class="sz-form-grid">
+      <div class="sz-field"><label for="assign-user-id">Staff User</label>
+        <select class="br-select" id="assign-user-id" name="user_id">
+          {% for u in users %}
+          <option value="{{ u.id }}">{{ u.full_name }} ({{ u.role_name or 'Unassigned' }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field"><label for="assign-role-id">Target Role</label>
+        <select class="br-select" id="assign-role-id" name="role_id">
+          {% for r in roles if not r.archived_at %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="user-assign-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Assign Role</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+var ALL_GRANTS = {{ perms | tojson }};
+document.addEventListener('DOMContentLoaded', function () {
+  var sel = document.getElementById('role-selector');
+  function loadMatrix() {
+    var rid = parseInt(sel.value, 10);
+    var opt = sel.options[sel.selectedIndex];
+    var isSuper = opt && opt.dataset.super === '1';
+    var map = {};
+    ALL_GRANTS.forEach(function (g) {
+      if (g.role_id === rid) map[g.module_key + '.' + g.action] = g.data_scope;
+    });
+    document.querySelectorAll('.rb-perm').forEach(function (el) {
+      var k = el.dataset.mod + '.' + el.dataset.act;
+      if (el.tagName === 'SELECT') {
+        el.value = isSuper ? 'all' : (map[k] || 'none');
+      } else {
+        el.checked = isSuper || !!map[k];
+      }
+      el.disabled = isSuper;
+    });
+    document.getElementById('btn-save-grants').disabled = isSuper;
+  }
+  sel.addEventListener('change', loadMatrix);
+  loadMatrix();
+
+  document.getElementById('btn-save-grants').addEventListener('click', function () {
+    var rid = parseInt(sel.value, 10);
+    var grants = [];
+    document.querySelectorAll('.rb-perm').forEach(function (el) {
+      if (el.tagName === 'SELECT') {
+        if (el.value !== 'none') grants.push({ module_key: el.dataset.mod, action: el.dataset.act, data_scope: el.value });
+      } else if (el.checked) {
+        grants.push({ module_key: el.dataset.mod, action: el.dataset.act, data_scope: el.dataset.scope || 'all' });
+      }
+    });
+    window.szFetch('/settings/api/roles/' + rid + '/permissions', {
+      method: 'PUT',
+      body: JSON.stringify({ grants: grants, confirm_sensitive: true })
+    }).then(function (r) {
+      if (r.ok) { window.szToast('Role permissions saved'); location.reload(); }
+      else r.json().then(function (d) { window.szToast(d.error || 'Save failed', 'error'); });
+    });
+  });
+
+  document.getElementById('btn-preview-role').addEventListener('click', function () {
+    var rid = parseInt(sel.value, 10);
+    window.szFetch('/settings/api/roles/' + rid + '/preview').then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.ok) return;
+      var names = d.nav.map(function (n) { return n.title; }).join(', ');
+      document.getElementById('preview-summary').textContent = 'Previewing "' + d.role.name + '" — Sidebar modules (' + d.nav.length + '): ' + (names || 'None');
+      document.getElementById('preview-banner').style.display = 'block';
+    });
+  });
+  document.getElementById('btn-close-preview').addEventListener('click', function () {
+    document.getElementById('preview-banner').style.display = 'none';
+  });
+
+  document.getElementById('btn-archive-role').addEventListener('click', function () {
+    var rid = parseInt(sel.value, 10);
+    window.szFetch('/settings/api/roles/' + rid + '/archive', { method: 'POST', body: '{}' }).then(function (r) {
+      if (r.ok) { window.szToast('Role archived'); location.reload(); }
+      else r.json().then(function (d) { window.szToast(d.error || 'Cannot archive role', 'error'); });
+    });
+  });
+
+  document.getElementById('create-role-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var fd = new FormData(ev.target);
+    var payload = {
+      code: fd.get('code'),
+      name: fd.get('name'),
+      description: fd.get('description') || '',
+      clone_from_role_id: fd.get('clone_from_role_id') ? parseInt(fd.get('clone_from_role_id'), 10) : null
+    };
+    window.szFetch('/settings/api/roles', { method: 'POST', body: JSON.stringify(payload) }).then(function (r) {
+      if (r.ok) location.reload();
+      else r.json().then(function (d) { window.szToast(d.error || 'Failed', 'error'); });
+    });
+  });
+
+  document.getElementById('user-assign-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var fd = new FormData(ev.target);
+    var uid = parseInt(fd.get('user_id'), 10);
+    var rid = parseInt(fd.get('role_id'), 10);
+    window.szFetch('/settings/api/users/' + uid + '/role', {
+      method: 'PUT',
+      body: JSON.stringify({ role_id: rid })
+    }).then(function (r) {
+      if (r.ok) { window.szToast('User role updated'); location.reload(); }
+      else r.json().then(function (d) { window.szToast(d.error || 'Failed', 'error'); });
+    });
+  });
+});
+</script>
+{% endblock %}

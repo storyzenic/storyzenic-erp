@@ -12,6 +12,7 @@ from datetime import date, timedelta
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any
@@ -873,10 +874,34 @@ def write_heartbeat(stats: dict[str, int] | None = None, standby: bool = False) 
         logger.warning("Could not write worker heartbeat: %s", exc)
 
 
+def run_identity_backfill() -> dict[str, int]:
+    """Idempotently encrypt legacy employee NID/emergency contacts and backfill payout last4."""
+    from app.people_service import migrate_legacy_identity, migrate_payout_last4
+
+    has_tbl = query_one("SELECT to_regclass('public.employee_identity_docs') AS tbl")
+    if not has_tbl or not has_tbl.get("tbl"):
+        return {"employees_processed": 0, "nids_migrated": 0, "emergency_contacts_migrated": 0, "payout_methods_updated": 0}
+    res = migrate_legacy_identity()
+    res.update(migrate_payout_last4())
+    return res
+
+
 def main() -> None:
     from app import create_app
 
     app = create_app()
+    if "--migrate-identity" in sys.argv[1:]:
+        with app.app_context():
+            res = run_identity_backfill()
+        logger.info("Identity backfill completed: %s", res)
+        return
+    try:
+        with app.app_context():
+            res = run_identity_backfill()
+            if res.get("employees_processed") or res.get("payout_methods_updated"):
+                logger.info("Startup identity backfill completed: %s", res)
+    except Exception:
+        logger.exception("Startup identity backfill failed")
     poll_sec = _env_int("WORKER_POLL_SECONDS", 60, minimum=5)
     logger.info("Starting StoryZenic Digital background worker (interval=%ss)", poll_sec)
     start_watchdog()

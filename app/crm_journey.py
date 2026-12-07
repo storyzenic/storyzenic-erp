@@ -26,7 +26,7 @@ logger = logging.getLogger("storyzenic.crm_journey")
 ONBOARDING_DEFAULT_STEPS = [
     ("drive_folder", "Google Drive Raw Footage & Export Folders Provisioned", 10),
     ("brand_style_memory", "Brand Guidelines, LUTs & Editing Style Memory Captured", 20),
-    ("portal_access", "White-Labeled Client Portal Access Sent", 30),
+    ("review_channel", "Client Review Channel & Drive Access Shared", 30),
     ("kickoff_call", "Creative Kickoff Call Scheduled on Master Calendar", 40),
     ("deposit_settled", "Deposit Invoice Settled & Producer Assigned", 50),
 ]
@@ -118,18 +118,21 @@ def recompute_lead_score(lead_id: int, cur: Any = None) -> dict[str, Any] | None
 
 
 def lead_visibility_clause(user: dict[str, Any] | None, alias: str = "l") -> tuple[str, tuple]:
-    """BD users see only their own and unassigned leads; owner/accounts see the whole pipeline."""
+    """Sales users see only their own and unassigned leads; pipeline admins see the whole pipeline."""
+    from app.rbac import is_pipeline_admin_user
+
     alias = sql_identifier(alias)
-    role = (user or {}).get("designation_code")
-    if role in ("owner", "accounts"):
+    if is_pipeline_admin_user(user):
         return "TRUE", ()
     return f"({alias}.owner_id = %s OR {alias}.owner_id IS NULL)", (int((user or {}).get("id") or 0),)
 
 
 def lead_in_scope(user: dict[str, Any] | None, lead: dict[str, Any] | None) -> bool:
+    from app.rbac import is_pipeline_admin_user
+
     if not lead:
         return False
-    if (user or {}).get("designation_code") in ("owner", "accounts"):
+    if is_pipeline_admin_user(user):
         return True
     return lead.get("owner_id") in (None, (user or {}).get("id"))
 
@@ -360,12 +363,19 @@ def load_campaign_creator(user_id: int | None) -> dict[str, Any]:
     """Scope identity for a campaign: the creating user's role (unknown creators get the narrowest scope)."""
     if user_id:
         row = query_one(
-            "SELECT u.id, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active'",
+            """
+            SELECT u.id, u.role_id, u.designation_id, u.status, u.totp_enabled,
+                   r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+                   r.archived_at AS role_archived_at
+            FROM users u
+            LEFT JOIN roles r ON r.id = u.role_id
+            WHERE u.id = %s AND u.status = 'active'
+            """,
             (user_id,),
         )
         if row:
             return dict(row)
-    return {"id": 0, "designation_code": None}
+    return {"id": 0, "role_id": None}
 
 
 def _recipient_base_query(segment: str, campaign_id: int | None, creator: dict[str, Any] | None) -> tuple[str, tuple]:
@@ -377,8 +387,10 @@ def _recipient_base_query(segment: str, campaign_id: int | None, creator: dict[s
         if campaign_id is not None
         else ""
     )
+    from app.rbac import is_pipeline_admin_user
+
     already_params: tuple = (campaign_id, campaign_id, CAMPAIGN_MAX_ATTEMPTS) if campaign_id is not None else ()
-    is_admin = creator is None or creator.get("designation_code") in PIPELINE_ADMIN_ROLES
+    is_admin = creator is None or is_pipeline_admin_user(creator)
     if seg == "active_clients":
         if not is_admin:
             return (

@@ -197,11 +197,7 @@ def test_portal_hides_internal_comments_working_links_and_iqc_buttons(app, clien
         json={"link_kind": "working_project", "version_label": "prproj", "url": "https://drive.google.com/secret-working-project"},
     ).status_code == 201
 
-    login_as(client, "client@creatorhub.example", "Client!2026")
-    portal_html = client.get("/portal").get_data(as_text=True)
-    assert "INTERNAL_SECRET_QC_NOTE_XYZ" not in portal_html
-    assert "secret-working-project" not in portal_html
-    assert "decideCut(" not in portal_html.split("Portal Leak Guard Cut", 1)[1].split("</tr>", 1)[0]
+    assert client.get("/portal").status_code == 410
 
 
 def test_chatter_activity_rbac_and_force_pw_change_enforcement(app, client):

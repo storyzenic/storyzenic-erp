@@ -64,8 +64,9 @@ APPROVAL_ENTITY_MODULE = {
     "attendance_correction": "attendance",
     "deliverable": "production",
     "revision_overage": "production",
-    "employee": "admin",
-    "employee_bank": "admin",
+    "employee": "people",
+    "employee_bank": "people",
+    "employee_payout_method": "people",
     "punch_correction": "attendance",
     "device_user_map": "attendance",
     "retainer_adjustment": "clients",
@@ -487,9 +488,18 @@ def decide_approval(
 def _is_owner(cur: Any, user_id: int | None) -> bool:
     if user_id is None:
         return False
-    cur.execute("SELECT d.code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s", (user_id,))
+    cur.execute(
+        """
+        SELECT d.code, r.is_superadmin
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.id = %s AND u.status = 'active'
+        """,
+        (user_id,),
+    )
     row = cur.fetchone()
-    return bool(row and row["code"] == "owner")
+    return bool(row and (row.get("is_superadmin") or row["code"] == "owner"))
 
 
 def _require_owner_in_pair(cur: Any, approval: dict[str, Any], approver_id: int, what: str) -> None:
@@ -538,6 +548,11 @@ def _apply_rejected_payload(cur: Any, approval: dict[str, Any], approver_id: int
     elif etype == "pay_profile" and eid:
         cur.execute(
             "UPDATE pay_profiles SET status = 'rejected', approved_by = %s WHERE id = %s AND status = 'pending'",
+            (approver_id, eid),
+        )
+    elif etype == "employee_payout_method" and eid:
+        cur.execute(
+            "UPDATE employee_payout_methods SET status = 'rejected', approved_by = %s WHERE id = %s AND status = 'pending'",
             (approver_id, eid),
         )
 
@@ -590,6 +605,43 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
                 eid,
             ),
         )
+    elif etype == "employee_payout_method" and eid:
+        cur.execute("SELECT * FROM employee_payout_methods WHERE id = %s AND status = 'pending' FOR UPDATE", (eid,))
+        pm = cur.fetchone()
+        if not pm:
+            raise ValueError("Payout method is no longer pending")
+        forbid_beneficiary_approval(cur, pm["employee_id"], approver_id, "a payout method change")
+        if pm["is_primary"]:
+            cur.execute(
+                "UPDATE employee_payout_methods SET is_primary = FALSE WHERE employee_id = %s AND is_primary AND status = 'active' AND id <> %s",
+                (pm["employee_id"], eid),
+            )
+        cur.execute(
+            "UPDATE employee_payout_methods SET status = 'active', approved_by = %s WHERE id = %s AND status = 'pending'",
+            (approver_id, eid),
+        )
+        if pm["is_primary"]:
+            if pm["method"] == "bank":
+                cur.execute(
+                    """
+                    UPDATE employees
+                    SET bank_name = %s, bank_account_name = %s, bank_account_number = %s,
+                        bank_routing_number = %s, updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (
+                        pm["provider_name"],
+                        pm["account_name"],
+                        pm["account_number_encrypted"],
+                        pm["routing_number_encrypted"],
+                        pm["employee_id"],
+                    ),
+                )
+            elif pm["method"] in ("bkash", "nagad", "rocket"):
+                cur.execute(
+                    "UPDATE employees SET wallet_provider = %s, wallet_number = %s, updated_at = NOW() WHERE id = %s",
+                    (pm["method"], pm["account_number_encrypted"], pm["employee_id"]),
+                )
     elif etype == "pay_profile" and eid:
         cur.execute("SELECT employee_id, effective_from FROM pay_profiles WHERE id = %s AND status = 'pending' FOR UPDATE", (eid,))
         prof = cur.fetchone()
@@ -827,6 +879,8 @@ def cancel_approval(approval_id: int, user_id: int, note: str = "") -> dict[str,
             cur.execute("UPDATE pay_profiles SET status = 'rejected' WHERE id = %s AND status = 'pending'", (eid,))
         elif eid and etype == "punch_correction":
             cur.execute("UPDATE punch_corrections SET status = 'rejected' WHERE id = %s AND status = 'pending'", (eid,))
+        elif eid and etype == "employee_payout_method":
+            cur.execute("UPDATE employee_payout_methods SET status = 'rejected' WHERE id = %s AND status = 'pending'", (eid,))
         log_audit(
             action="approval_cancelled",
             entity_type=etype,
@@ -845,7 +899,7 @@ def list_pending_approvals(viewer: dict[str, Any] | None = None, limit: int = 20
 
     When `viewer` is given, rows are limited to entity modules the viewer may view or approve.
     """
-    from app.rbac import ROLE_OWNER, has_permission
+    from app.rbac import has_permission, is_superadmin_user
 
     with db_cursor(commit=True) as reap_cur:
         reap_expired_approvals(reap_cur)
@@ -862,7 +916,7 @@ def list_pending_approvals(viewer: dict[str, Any] | None = None, limit: int = 20
     )
     out = []
     for row in rows:
-        if viewer is not None and viewer.get("designation_code") != ROLE_OWNER:
+        if viewer is not None and not is_superadmin_user(viewer):
             mod = APPROVAL_ENTITY_MODULE.get(row["entity_type"], "admin")
             if not (has_permission(viewer, mod, "view") or has_permission(viewer, mod, "approve")):
                 continue

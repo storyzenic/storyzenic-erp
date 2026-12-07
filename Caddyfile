@@ -28,7 +28,7 @@
 		Cross-Origin-Resource-Policy "same-site"
 		?X-Frame-Options "SAMEORIGIN"
 		?Referrer-Policy "strict-origin-when-cross-origin"
-		?Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; font-src 'self' https://fonts.gstatic.com data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self';"
+		?Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; script-src-attr 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self';"
 		-Server
 		-X-Powered-By
 	}

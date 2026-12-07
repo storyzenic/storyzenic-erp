@@ -905,9 +905,9 @@ def test_r_b_20_subscription_create_and_dual_control_edit(app, client):
 
 # ================================================================ R-B-24 clients only see issued invoices
 def test_r_b_24_client_cannot_view_drafts_or_internal_credit_note_reasons(app, client):
-    cid = _one(app, "SELECT client_id FROM users WHERE email = %s", (CLIENT_USER[0],))["client_id"]
+    cid = _first_client_id(app)
     inv_id = _insert_draft_invoice(app, "R2-CLIENT-DRAFT", currency="BDT", amount="800.00", client_id=cid)
-    _login(client, CLIENT_USER)
+    _login(client, PM)
     assert client.get(f"/print/invoice/{inv_id}").status_code == 403
     assert client.get(f"/pdf/invoice/{inv_id}.pdf").status_code == 403
     hdr_a = _login(client, R2_ACC_A)
@@ -918,10 +918,9 @@ def test_r_b_24_client_cannot_view_drafts_or_internal_credit_note_reasons(app, c
     ).status_code == 201
     staff_html = client.get(f"/print/invoice/{inv_id}").get_data(as_text=True)
     assert "internal-secret-reason-r2" in staff_html
-    _login(client, CLIENT_USER)
-    r = client.get(f"/print/invoice/{inv_id}")
-    assert r.status_code == 200 and "internal-secret-reason-r2" not in r.get_data(as_text=True)
-    assert client.get(f"/pdf/invoice/{inv_id}.pdf").status_code == 200
+    _login(client, PM)
+    assert client.get(f"/print/invoice/{inv_id}").status_code == 403
+    assert client.get(f"/pdf/invoice/{inv_id}.pdf").status_code == 403
 
 
 # ================================================================ R-B-25 audit rows share the business transaction

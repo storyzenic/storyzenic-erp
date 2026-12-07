@@ -8,7 +8,7 @@ from flask import Blueprint, g, jsonify, request
 from app.approvals import create_approval_request
 from app.db import query_one
 from app.entity_access import can_access_entity
-from app.rbac import ROLE_OWNER, has_permission, require_login
+from app.rbac import has_permission, is_superadmin_user, require_login
 from app.settings_engine import (
     MODULE_DEFAULTS,
     can_read_module_settings,
@@ -29,7 +29,7 @@ settings_bp = Blueprint("settings_api", __name__)
 
 
 def _can_modify_module_settings(user: dict, module_key: str) -> bool:
-    return user["designation_code"] == ROLE_OWNER or has_permission(user, module_key, "approve")
+    return is_superadmin_user(user) or has_permission(user, module_key, "approve") or has_permission(user, module_key, "manage_settings")
 
 
 @settings_bp.route("/settings/api/<module_key>", methods=["GET", "POST"])
@@ -84,8 +84,6 @@ def api_module_settings(module_key: str):
 @require_login
 def api_custom_fields():
     user = g.current_user
-    if user["designation_code"] == "client":
-        return jsonify({"error": "Forbidden"}), 403
     if request.method == "GET":
         etype = (request.args.get("entity_type") or "lead").strip()
         if etype not in VALID_CUSTOM_FIELD_ENTITIES:
@@ -164,10 +162,8 @@ def api_entity_custom_values(entity_type: str, entity_id: int):
     if not mod:
         return jsonify({"error": f"Unsupported entity_type: {entity_type}"}), 400
     user = g.current_user
-    if user["designation_code"] == "client":
-        return jsonify({"error": "Forbidden"}), 403
     action = "view" if request.method == "GET" else "edit"
-    if user["designation_code"] != ROLE_OWNER and not has_permission(user, mod, action):
+    if not is_superadmin_user(user) and not has_permission(user, mod, action):
         return jsonify({"error": f"Forbidden: {mod}.{action} permission required"}), 403
     access = entity_access(user, entity_type, entity_id)
     if access == "missing":

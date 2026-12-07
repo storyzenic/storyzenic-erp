@@ -65,7 +65,9 @@ _TRANSPARENT_GIF = (
 
 
 def _is_pipeline_admin(user: dict | None) -> bool:
-    return bool(user) and user.get("designation_code") in ("owner", "accounts")
+    from app.rbac import is_pipeline_admin_user
+
+    return is_pipeline_admin_user(user)
 
 
 def client_idempotency_key(user_id: int, raw: object) -> str | None:
@@ -79,8 +81,8 @@ def client_idempotency_key(user_id: int, raw: object) -> str | None:
 
 
 def _client_scope(user: dict | None, client_alias: str) -> tuple[str, tuple]:
-    """Clients visible to a CRM user: owner/accounts/pm see all; BD users only clients converted from their own leads."""
-    if _is_pipeline_admin(user) or (user or {}).get("designation_code") == "pm":
+    """Clients visible to a CRM user: pipeline admins / clients.view / production approvers see all; sales-only see own leads."""
+    if _is_pipeline_admin(user) or has_permission(user, "clients", "approve") or has_permission(user, "production", "approve"):
         return "TRUE", ()
     return (
         f"EXISTS (SELECT 1 FROM leads lsc WHERE lsc.converted_client_id = {client_alias}.id AND lsc.owner_id = %s)",  # nosec B608  # scope fragment is a fixed literal from a server-side helper; values bound, see docs/security/SQL_REVIEW.md
@@ -146,9 +148,11 @@ def crm_home():
     )
     bd_users = query_all(
         """
-        SELECT u.id, u.full_name, d.code AS designation_code
-        FROM users u JOIN designations d ON d.id = u.designation_id
-        WHERE u.status = 'active' AND d.code IN ('bd', 'owner')
+        SELECT u.id, u.full_name, COALESCE(r.code, d.code) AS role_code
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.status = 'active' AND (d.code IN ('bd', 'owner') OR r.code IN ('business_development', 'super_admin'))
         ORDER BY u.full_name
         """
     )
@@ -234,7 +238,7 @@ def crm_home():
         can_edit=has_permission(user, "crm", "edit"),
         can_approve=has_permission(user, "crm", "approve"),
         can_toggle_onboarding=has_permission(user, "crm", "edit") or has_permission(user, "clients", "edit"),
-        show_commissions=_is_pipeline_admin(user) or user.get("designation_code") == "bd",
+        show_commissions=_is_pipeline_admin(user) or has_permission(user, "crm", "create"),
     )
 
 
@@ -1270,7 +1274,7 @@ def api_send_email_campaign(campaign_id: int):
     res = dispatch_email_campaign(campaign_id, actor_id=g.current_user["id"], dry_run=dry_run)
     if not res.get("ok"):
         return jsonify(res), int(res.get("code") or 400)
-    log_audit("crm_campaign_dispatched", "email_campaign", campaign_id, new_data={**res, "dry_run": dry_run is True, "actor_role": g.current_user.get("designation_code")})
+    log_audit("crm_campaign_dispatched", "email_campaign", campaign_id, new_data={**res, "dry_run": dry_run is True, "actor_role": g.current_user.get("role_code")})
     return jsonify(res)
 
 

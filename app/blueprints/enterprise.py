@@ -34,7 +34,7 @@ from app.crm_journey import lead_in_scope
 from app.db import db_cursor, query_all, query_one
 from app.entity_access import can_access_entity
 from app.pdf_engine import build_invoice_pdf, build_payslip_pdf, build_proposal_pdf
-from app.rbac import has_permission, require_login, require_module
+from app.rbac import has_permission, is_superadmin_user, require_login, require_module
 from app.safe_input import bounded_int, clean_email, clean_text, json_body, register_input_error_handlers
 from app.site_urls import app_base_url
 from app.settings_engine import get_setting
@@ -69,11 +69,10 @@ _CHATTER_ENTITY_MODULE = {
 
 
 def _check_chatter_access(entity_type: str, action: str = "view") -> bool:
-    from app.rbac import ROLE_OWNER, has_permission
     user = g.current_user
-    if not user or user["designation_code"] == "client":
+    if not user:
         return False
-    if user["designation_code"] == ROLE_OWNER:
+    if is_superadmin_user(user):
         return True
     mod = _CHATTER_ENTITY_MODULE.get(entity_type, "admin")
     return has_permission(user, mod, action)
@@ -89,8 +88,6 @@ def _entity_row_allowed(entity_type: str, entity_id: int):
 @enterprise_bp.route("/api/chatter/<entity_type>/<int:entity_id>", methods=["GET"])
 @require_login
 def api_get_chatter(entity_type: str, entity_id: int):
-    if g.current_user["designation_code"] == "client":
-        return jsonify({"error": "Forbidden"}), 403
     if entity_type not in CHATTER_ENTITIES:
         return jsonify({"error": "Invalid entity_type"}), 400
     if not _check_chatter_access(entity_type, "view"):
@@ -127,8 +124,6 @@ def api_get_chatter(entity_type: str, entity_id: int):
 @enterprise_bp.route("/api/chatter/<entity_type>/<int:entity_id>/message", methods=["POST"])
 @require_login
 def api_post_chatter_message(entity_type: str, entity_id: int):
-    if g.current_user["designation_code"] == "client":
-        return jsonify({"error": "Clients cannot post internal chatter"}), 403
     if entity_type not in CHATTER_ENTITIES:
         return jsonify({"error": "Invalid entity_type"}), 400
     if not _check_chatter_access(entity_type, "edit"):
@@ -191,8 +186,6 @@ def api_post_chatter_message(entity_type: str, entity_id: int):
 @enterprise_bp.route("/api/chatter/<entity_type>/<int:entity_id>/activity", methods=["POST"])
 @require_login
 def api_create_activity(entity_type: str, entity_id: int):
-    if g.current_user["designation_code"] == "client":
-        return jsonify({"error": "Forbidden"}), 403
     if entity_type not in CHATTER_ENTITIES:
         return jsonify({"error": "Invalid entity_type"}), 400
     if not _check_chatter_access(entity_type, "edit"):
@@ -235,8 +228,6 @@ def api_create_activity(entity_type: str, entity_id: int):
 @enterprise_bp.route("/api/activities/<int:activity_id>/done", methods=["POST"])
 @require_login
 def api_mark_activity_done(activity_id: int):
-    if g.current_user["designation_code"] == "client":
-        return jsonify({"error": "Forbidden"}), 403
     act = query_one("SELECT * FROM scheduled_activities WHERE id = %s", (activity_id,))
     if not act:
         return jsonify({"error": "Activity not found"}), 404
@@ -376,16 +367,11 @@ CLIENT_VISIBLE_INVOICE_STATUSES = ("sent", "partial", "paid")
 
 def _can_view_invoice(inv: dict) -> bool:
     u = g.current_user
-    if has_permission(u, "accounting", "view"):
-        return True
-    return u["designation_code"] == "client" and u.get("client_id") == inv["client_id"] and inv["status"] in CLIENT_VISIBLE_INVOICE_STATUSES
+    return has_permission(u, "accounting", "view")
 
 
 def _client_safe_credit_notes(credit_notes: list[dict]) -> list[dict]:
-    """Internal credit-note reasons and refund references are never shown to portal clients."""
-    if g.current_user["designation_code"] != "client":
-        return credit_notes
-    return [{**cn, "reason": "Credit note", "refund_reference": ""} for cn in credit_notes]
+    return credit_notes
 
 
 def _can_view_payslip(ps: dict) -> bool:
@@ -588,7 +574,7 @@ def api_create_esign():
     if override_email is None:
         return jsonify({"error": "recipient_email must be a single valid e-mail address"}), 400
     if override_email and override_email.lower() != (canonical_email or "").lower():
-        if g.current_user.get("designation_code") != "owner" or not recent_auth_ok():
+        if not is_superadmin_user(g.current_user) or not recent_auth_ok():
             return jsonify({"error": "recipient_email must match the address already stored on the lead or client"}), 403
         recipient_email = override_email
     else:
@@ -626,7 +612,7 @@ def api_create_esign():
             ),
             idempotency_key=f"esign:{req_row['id']}",
         )
-    reveal_link = g.current_user.get("designation_code") in ("owner", "accounts")
+    reveal_link = is_superadmin_user(g.current_user) or has_permission(g.current_user, "accounting", "view") or has_permission(g.current_user, "clients", "approve")
     live_delivery = _esign_delivery_is_live(delivery)
     log_audit(
         "esign_link_created",
@@ -667,7 +653,7 @@ def public_esign(token: str):
             return render_template("esign_public.html", esign=req_row, error="Please enter your full legal name to sign."), 400
 
         viewer = getattr(g, "current_user", None)
-        if viewer and viewer.get("designation_code") != "client":
+        if viewer:
             return render_template("esign_public.html", esign=req_row, error="Staff accounts cannot sign on behalf of a client. Ask the client to open the link."), 403
         creator = query_one("SELECT full_name FROM users WHERE id = %s", (req_row.get("created_by"),)) if req_row.get("created_by") else None
         if action == "signed" and creator and signer_name.strip().lower() == (creator["full_name"] or "").strip().lower():
@@ -821,16 +807,11 @@ def helpdesk_home():
 def api_create_ticket():
     u = g.current_user
     data = request.get_json(silent=True) or {}
-    if u["designation_code"] == "client":
-        if not u.get("client_id"):
-            return jsonify({"error": "No client profile linked"}), 403
-        client_id = u["client_id"]
-    else:
-        if not has_permission(u, "helpdesk", "create"):
-            return jsonify({"error": "Forbidden"}), 403
-        client_id = data.get("client_id")
-        if not query_one("SELECT id FROM clients WHERE id = %s", (client_id,)):
-            return jsonify({"error": "Client not found"}), 404
+    if not has_permission(u, "helpdesk", "create"):
+        return jsonify({"error": "Forbidden"}), 403
+    client_id = data.get("client_id")
+    if not query_one("SELECT id FROM clients WHERE id = %s", (client_id,)):
+        return jsonify({"error": "Client not found"}), 404
 
     subject = (data.get("subject") or "").strip()
     description = (data.get("description") or "").strip()
@@ -838,7 +819,7 @@ def api_create_ticket():
         return jsonify({"error": "subject and description required"}), 400
 
     deliverable_id = data.get("deliverable_id") or None
-    assigned_to = None if u["designation_code"] == "client" else (data.get("assigned_to") or None)
+    assigned_to = data.get("assigned_to") or None
     try:
         if deliverable_id is not None:
             deliverable_id = int(deliverable_id)
@@ -886,19 +867,15 @@ def api_reply_ticket(ticket_id: int):
     tkt = query_one("SELECT * FROM support_tickets WHERE id = %s", (ticket_id,))
     if not tkt:
         return jsonify({"error": "Ticket not found"}), 404
-    is_client = u["designation_code"] == "client"
-    if is_client:
-        if u.get("client_id") != tkt["client_id"]:
-            return jsonify({"error": "Forbidden"}), 403
-    elif not has_permission(u, "helpdesk", "edit"):
+    if not has_permission(u, "helpdesk", "edit"):
         return jsonify({"error": "Forbidden"}), 403
 
     data = request.get_json(silent=True) or {}
     body = (data.get("body") or "").strip()
     if not body:
         return jsonify({"error": "Reply body required"}), 400
-    is_internal = False if is_client else bool(data.get("is_internal", False))
-    label = u["full_name"] if is_client else f"{u['full_name']} ({u['designation_name']})"
+    is_internal = bool(data.get("is_internal", False))
+    label = f"{u['full_name']} ({u.get('role_name') or u['designation_name']})"
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -1506,9 +1483,9 @@ def api_void_po(po_id: int):
 @require_login
 def api_create_leave_request():
     data = request.get_json(silent=True) or {}
-    role = g.current_user.get("designation_code")
+    can_proxy = is_superadmin_user(g.current_user) or has_permission(g.current_user, "attendance", "approve")
     own_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
-    emp_id = data.get("employee_id") if role in ("owner", "pm", "accounts") and data.get("employee_id") else (own_emp["id"] if own_emp else None)
+    emp_id = data.get("employee_id") if can_proxy and data.get("employee_id") else (own_emp["id"] if own_emp else None)
     leave_date = (data.get("leave_date") or "").strip()
     leave_type = (data.get("leave_type") or "casual").strip().lower()
     if leave_type not in ("casual", "sick", "annual", "unpaid"):

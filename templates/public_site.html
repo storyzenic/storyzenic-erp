@@ -43,7 +43,7 @@
           {
             "@type": "Question",
             "name": "How do clients review cuts and request revisions?",
-            "acceptedAnswer": { "@type": "Answer", "text": "Clients use our dedicated studio portal to review cuts, pin timecoded notes, and approve final deliveries." }
+            "acceptedAnswer": { "@type": "Answer", "text": "Clients receive private Frame.io / Google Drive review links, submit feedback through their dedicated producer, and sign off final deliveries." }
           }
         ]
       }
@@ -51,11 +51,8 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" data-async-css>
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ url_for('static', filename='fonts/inter/InterVariable-latin.woff2') }}">
   <script src="{{ url_for('static', filename='js/csp-actions.js') }}" defer></script>
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet"></noscript>
   <style>
     :root {
       --site-bg: {{ settings.style_json.bg_canvas }};

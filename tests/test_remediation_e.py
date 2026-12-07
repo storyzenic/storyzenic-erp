@@ -1116,7 +1116,7 @@ def test_e23_cli_seed_issues_random_policy_compliant_passwords(scratch_db, test_
         init_pool(test_db_url)
     out = capsys.readouterr().out
     issued = re.findall(r"^\s{2}(\S+@\S+): (\S+)$", out, flags=re.M)
-    assert len(issued) == 7 and all(len(pw) >= 10 for _, pw in issued)
+    assert len(issued) == 6 and all(len(pw) >= 10 for _, pw in issued)
     assert "StoryZenic!2026" not in out
     from werkzeug.security import check_password_hash
 
@@ -1189,7 +1189,7 @@ def test_e26_every_state_changing_route_enforces_csrf(app):
 
 
 def test_e26_anonymous_requests_cannot_reach_protected_state_changing_routes(app):
-    public = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/", "/login", "/logout", "/sign/", "/crm/email/", "/api/theme")
+    public = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/", "/login", "/logout", "/sign/", "/crm/email/", "/api/theme", "/portal")
     client = app.test_client()
     token = get_csrf_from_html(client.get("/login").get_data(as_text=True))
     checked = 0

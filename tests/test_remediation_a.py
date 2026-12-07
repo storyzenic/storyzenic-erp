@@ -820,20 +820,18 @@ def test_a17_client_designation_is_hard_denied_outside_portal(app):
         """,
     )
     try:
-        c = app.test_client()
-        login_as(c, *CLIENT)
-        nav = {i["key"] for i in c.get("/api/nav").get_json()["items"]}
-        assert nav == {"portal"}
-        assert c.get("/crm").status_code == 403
-        assert c.get("/settings/api/custom-fields?entity_type=lead").status_code == 403
         from app.rbac import has_permission
 
+        c = app.test_client()
+        login_as(c, *OWNER)
+        assert c.get("/portal").status_code == 410
+        assert c.get("/portal/api/briefs").status_code == 410
+
         with app.app_context():
-            client_user = query_one("SELECT u.*, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.email = %s", (CLIENT[0],))
-            owner_user = query_one("SELECT u.*, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.email = %s", (OWNER[0],))
-            assert not has_permission(client_user, "crm", "view")
-            assert has_permission(client_user, "portal", "view")
+            owner_user = query_one("SELECT u.*, r.code AS role_code, r.is_superadmin FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.email = %s", (OWNER[0],))
             assert not has_permission(owner_user, "portal", "view")
+            assert not has_permission({"id": 999, "status": "retired", "role_id": None}, "crm", "view")
+            assert not has_permission({"id": 999, "status": "retired", "role_id": None}, "portal", "view")
     finally:
         _exec(app, "DELETE FROM access_rules WHERE module_key = 'crm' AND designation_id = (SELECT id FROM designations WHERE code = 'client')")
 
@@ -843,7 +841,7 @@ def test_a17_access_matrix_rejects_cross_grants(app):
     csrf = login_as(owner, *OWNER)
     h = _json_headers(csrf)
     assert owner.post("/admin/api/access/crm", headers=h, json={"designations": {"client": {"can_view": True}}}).status_code == 400
-    assert owner.post("/admin/api/access/portal", headers=h, json={"designations": {"pm": {"can_view": True}}}).status_code == 400
+    assert owner.post("/admin/api/access/portal", headers=h, json={"designations": {"pm": {"can_view": True}}}).status_code == 410
     assert owner.post("/admin/api/access/crm", headers=h, json={"designations": {"client": {"can_view": False}}}).status_code == 200
     assert _one(app, "SELECT COUNT(*) AS c FROM access_rules ar JOIN designations d ON d.id = ar.designation_id WHERE d.code = 'client' AND ar.module_key = 'crm'")["c"] == 0
 
@@ -851,51 +849,12 @@ def test_a17_access_matrix_rejects_cross_grants(app):
 # ---------------------------------------------------------------- A-18
 
 
-def _client_project(app):
-    with app.app_context():
-        user = query_one("SELECT id, client_id FROM users WHERE email = %s", (CLIENT[0],))
-        proj = query_one("SELECT id, contract_id FROM projects WHERE client_id = %s ORDER BY id LIMIT 1", (user["client_id"],))
-        if proj["contract_id"]:
-            with db_cursor(commit=True) as cur:
-                cur.execute(
-                    "UPDATE contract_versions cv SET retainer_credits_remaining = 50 FROM contracts c WHERE cv.contract_id = c.id AND c.id = %s AND cv.version_number = c.current_version",
-                    (proj["contract_id"],),
-                )
-    return user["id"], proj["id"]
-
-
 def test_a18_portal_inputs_bounded_links_restricted_and_briefs_rate_limited(app):
-    uid, pid = _client_project(app)
     c = app.test_client()
-    csrf = login_as(c, *CLIENT)
-    h = _json_headers(csrf)
-    url = "https://drive.google.com/drive/folders/a18"
-
-    def brief(**over):
-        body = {"project_id": pid, "title": "A18 brief", "raw_footage_url": url, "brief_notes": "ok"}
-        body.update(over)
-        return c.post("/portal/api/briefs", headers=h, json=body)
-
-    assert brief(title="T" * 201).status_code == 400
-    assert brief(brief_notes="N" * 5001).status_code == 400
-    for bad in ("http://localhost/x", "http://169.254.169.254/latest", "http://drive.google.com@evil.example.com/x", "https://evil.example.com/x", "javascript:alert(1)"):
-        assert brief(raw_footage_url=bad).status_code == 400, bad
-    assert brief(raw_footage_url="https://sub.drive.google.com/a").status_code == 201
-
-    _exec(app, "DELETE FROM login_attempts WHERE ip = %s", (f"brief|{uid}",))
-    with app.app_context():
-        with db_cursor(commit=True) as cur:
-            for _ in range(20):
-                cur.execute("INSERT INTO login_attempts (ip) VALUES (%s)", (f"brief|{uid}",))
-    assert brief().status_code == 429
-    _exec(app, "DELETE FROM login_attempts WHERE ip = %s", (f"brief|{uid}",))
-    _exec(app, "DELETE FROM asset_links WHERE added_by = %s AND url LIKE 'https://%%drive.google.com/%%'", (uid,))
-
-    deliv = _one(app, "SELECT id FROM deliverables WHERE client_id = (SELECT client_id FROM users WHERE id = %s) ORDER BY id LIMIT 1", (uid,))
-    r = c.post(f"/portal/api/deliverables/{deliv['id']}/review-comments", headers=h, json={"body": "C" * 2001})
-    assert r.status_code == 400
-    r2 = c.post(f"/portal/api/deliverables/{deliv['id']}/decision", headers=h, json={"decision": "revision", "notes": "N" * 2001})
-    assert r2.status_code == 400
+    csrf = login_as(c, *OWNER)
+    assert c.post("/portal/api/briefs", headers=_json_headers(csrf), json={"project_id": 1, "title": "T"}).status_code == 410
+    assert c.post("/portal/api/deliverables/1/review-comments", headers=_json_headers(csrf), json={"body": "x"}).status_code == 410
+    assert c.post("/portal/api/deliverables/1/decision", headers=_json_headers(csrf), json={"decision": "approve"}).status_code == 410
 
 
 def test_a18_external_link_validator():

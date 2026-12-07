@@ -7,15 +7,16 @@
 {% block content %}
 <div class="sz-tabs">
   <button class="sz-tab active" data-tab="profile">My Profile &amp; Bank</button>
-  {% if current_user.designation_code in ['owner', 'pm', 'accounts'] %}
+  {% if is_superadmin() or can('admin', 'approve') or can('people', 'view') %}
   <button class="sz-tab" data-tab="approvals">Pending Approvals ({{ approvals | length }})</button>
   <button class="sz-tab" data-tab="directory">Team Directory ({{ employees | length }})</button>
   {% endif %}
-  {% if current_user.designation_code in ['owner', 'accounts'] %}
+  {% if is_superadmin() or can('settings', 'view') or can('accounting', 'view') %}
   <button class="sz-tab" data-tab="settings">Office &amp; Policy Settings</button>
   {% endif %}
-  {% if current_user.designation_code == 'owner' %}
+  {% if is_superadmin() %}
   <a class="br-btn" href="/automations" style="margin-left:auto;">Workflow Automations</a>
+  <a class="br-btn" href="/settings/roles">Role Builder</a>
   <a class="br-btn br-btn-primary" href="/admin/access">Access Rules Matrix</a>
   {% endif %}
 </div>
@@ -78,7 +79,7 @@
   </div>
 </div>
 
-{% if current_user.designation_code in ['owner', 'pm', 'accounts'] %}
+{% if is_superadmin() or can('admin', 'approve') or can('people', 'view') %}
 <div class="sz-panel" id="tab-approvals">
   <div class="br-table-wrap">
     <table class="br-table">
@@ -114,7 +115,7 @@
 <div class="sz-panel" id="tab-directory">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Designation</th><th scope="col">Dept</th><th scope="col">Type</th><th scope="col">Mode</th><th scope="col">Device ID</th><th scope="col" class="sz-num">Capacity</th>{% if current_user.designation_code == 'owner' %}<th scope="col">Action</th>{% endif %}</tr></thead>
+      <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Designation</th><th scope="col">Dept</th><th scope="col">Type</th><th scope="col">Mode</th><th scope="col">Device ID</th><th scope="col" class="sz-num">Capacity</th>{% if is_superadmin() %}<th scope="col">Action</th>{% endif %}</tr></thead>
       <tbody>
         {% for e in employees %}
         <tr>
@@ -126,7 +127,7 @@
           <td>{{ e.attendance_mode }}</td>
           <td>{{ e.device_user_id or '—' }}</td>
           <td class="sz-num">{{ e.weekly_capacity_hours }}h/wk</td>
-          {% if current_user.designation_code == 'owner' %}
+          {% if is_superadmin() %}
           <td>
             {% if e.user_id and e.user_id != current_user.id %}
             <button class="br-btn br-btn-danger" type="button" style="padding:3px 8px;font-size:11px;" data-click='deactivateUser({{ e.user_id }}, {{ e.full_name|tojson }})'>Offboard</button>
@@ -141,7 +142,7 @@
 </div>
 {% endif %}
 
-{% if current_user.designation_code in ['owner', 'accounts'] %}
+{% if is_superadmin() or can('settings', 'view') or can('accounting', 'view') %}
 <div class="sz-panel" id="tab-settings">
   <div class="br-table-wrap">
     <table class="br-table">

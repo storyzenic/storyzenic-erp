@@ -2095,7 +2095,9 @@ def api_accounting_periods():
         if clash:
             return jsonify({"error": f"Period overlaps existing fiscal period '{clash['period_key']}'"}), 409
         if existing and existing["status"] == "closed" and status == "open":
-            if g.current_user.get("designation_code") != "owner":
+            from app.rbac import is_superadmin_user
+
+            if not is_superadmin_user(g.current_user):
                 return jsonify({"error": "Only Owner can reopen a closed fiscal period"}), 403
             if existing.get("closed_by") == g.current_user["id"]:
                 return jsonify({"error": "Dual-control violation: the user who closed a fiscal period cannot reopen it"}), 403

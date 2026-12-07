@@ -630,11 +630,14 @@ def api_create_payroll_run():
                      "Run payroll after month end, or an Owner may pass allow_open_month=true to accept that risk.",
             "open_month": True,
         }), 400
-    if open_month and g.current_user.get("designation_code") != "owner":
-        return jsonify({
-            "error": "allow_open_month pays a full month before it ends and must be requested by an Owner. Run payroll after month end.",
-            "open_month": True,
-        }), 403
+    if open_month:
+        from app.rbac import is_superadmin_user
+
+        if not is_superadmin_user(g.current_user):
+            return jsonify({
+                "error": "allow_open_month pays a full month before it ends and must be requested by an Owner. Run payroll after month end.",
+                "open_month": True,
+            }), 403
     try:
         tax_pct = _load_tax_flat_pct()
     except PayrollConfigError as exc:
@@ -913,8 +916,10 @@ def _attendance_finalise_warnings(cur, month_start: date, month_end: date) -> li
 
 
 def _approver_is_payee(cur, run_id: int) -> bool:
-    """A non-owner approver/disburser must not be paid by the run they sign off (collusion of two people is the residual risk)."""
-    if g.current_user.get("designation_code") == "owner":
+    """A non-superadmin approver/disburser must not be paid by the run they sign off (collusion of two people is the residual risk)."""
+    from app.rbac import is_superadmin_user
+
+    if is_superadmin_user(g.current_user):
         return False
     cur.execute(
         "SELECT 1 FROM payslips ps JOIN employees e ON e.id = ps.employee_id WHERE ps.payroll_run_id = %s AND e.user_id = %s LIMIT 1",

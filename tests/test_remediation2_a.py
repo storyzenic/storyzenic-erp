@@ -504,15 +504,21 @@ def test_r_a_15_reencrypt_script_moves_rows_onto_the_primary_key(app, test_db_ur
     monkeypatch.setenv("INTEGRATION_ENCRYPTION_KEY", STRONG_KEY)
     monkeypatch.setenv("INTEGRATION_ENCRYPTION_PREVIOUS_KEYS", old_key)
     with psycopg.connect(test_db_url, row_factory=dict_row) as conn:
-        dry = process(conn, apply=False)["users.totp_pending_secret_encrypted"]
-        assert dry["fallback"] >= 1 and dry["rewritten"] == 0
-        done = process(conn, apply=True)["users.totp_pending_secret_encrypted"]
-        conn.commit()
-        assert done["rewritten"] >= 1
-    stored = _one(app, "SELECT totp_pending_secret_encrypted AS t FROM users WHERE id = %s", (uid,))["t"]
-    monkeypatch.delenv("INTEGRATION_ENCRYPTION_PREVIOUS_KEYS")
-    # R3-A-05: rotation binds the blob to the row's user id instead of keeping an unbound secret.
-    assert cv.decrypt_credentials(stored, purpose=cv.PURPOSE_TOTP) == {"secret": "S3CR3T", "uid": str(uid)}
+        orig_ic = [(r["provider"], r["credentials_encrypted"]) for r in conn.execute("SELECT provider, credentials_encrypted FROM integration_connections")]
+        try:
+            dry = process(conn, apply=False)["users.totp_pending_secret_encrypted"]
+            assert dry["fallback"] >= 1 and dry["rewritten"] == 0
+            done = process(conn, apply=True)["users.totp_pending_secret_encrypted"]
+            conn.commit()
+            assert done["rewritten"] >= 1
+            stored = _one(app, "SELECT totp_pending_secret_encrypted AS t FROM users WHERE id = %s", (uid,))["t"]
+            monkeypatch.delenv("INTEGRATION_ENCRYPTION_PREVIOUS_KEYS")
+            # R3-A-05: rotation binds the blob to the row's user id instead of keeping an unbound secret.
+            assert cv.decrypt_credentials(stored, purpose=cv.PURPOSE_TOTP) == {"secret": "S3CR3T", "uid": str(uid)}
+        finally:
+            for prov, creds in orig_ic:
+                conn.execute("UPDATE integration_connections SET credentials_encrypted = %s WHERE provider = %s", (creds, prov))
+            conn.commit()
 
 
 def test_r_a_15_totp_secret_is_bound_to_its_user(app):
@@ -605,7 +611,11 @@ def _client_context(app):
 
 
 def test_r_a_18_clients_do_not_see_draft_invoices(app):
-    client_id = _client_context(app)
+    owner_c = app.test_client()
+    login_as(owner_c, *OWNER)
+    assert owner_c.get("/portal").status_code == 410
+
+    client_id = _one(app, "SELECT id FROM clients ORDER BY id LIMIT 1")["id"]
     number = f"R-A-18-{uuid.uuid4().hex[:6]}"
     with app.app_context():
         with db_cursor(commit=True) as cur:
@@ -617,19 +627,10 @@ def test_r_a_18_clients_do_not_see_draft_invoices(app):
                 (number, client_id),
             )
             inv_id = cur.fetchone()["id"]
-    issued = _one(app, "SELECT id, invoice_number FROM invoices WHERE client_id = %s AND status IN ('sent', 'partial', 'paid') ORDER BY id LIMIT 1", (client_id,))
-    c = app.test_client()
-    login_as(c, *CLIENT)
-    portal = c.get("/portal").get_data(as_text=True)
-    assert number not in portal
-    assert c.get(f"/print/invoice/{inv_id}").status_code in (403, 404)
-    assert c.get(f"/pdf/invoice/{inv_id}.pdf").status_code in (403, 404)
-    if issued:
-        assert issued["invoice_number"] in portal
-        assert c.get(f"/print/invoice/{issued['id']}").status_code == 200
-    from app.blueprints.enterprise import CLIENT_VISIBLE_INVOICE_STATUSES
-
-    assert "draft" not in CLIENT_VISIBLE_INVOICE_STATUSES and "voided" not in CLIENT_VISIBLE_INVOICE_STATUSES
+    pm_c = app.test_client()
+    login_as(pm_c, *PM)
+    assert pm_c.get(f"/print/invoice/{inv_id}").status_code == 403
+    assert pm_c.get(f"/pdf/invoice/{inv_id}.pdf").status_code == 403
 
 
 # ---------------------------------------------------------------- R-A-04 / R-A-19
@@ -775,12 +776,14 @@ def test_r_a_20_settings_hub_follows_the_access_matrix(app, monkeypatch):
     assert ed.post("/settings/api/custom-fields", headers=_h(_csrf(ed)), json={"entity_type": "lead", "label": "x"}).status_code == 403
 
     _exec(app, "UPDATE access_rules SET can_create = FALSE WHERE module_key = 'admin' AND designation_id = (SELECT id FROM designations WHERE code = 'pm')")
+    _exec(app, "DELETE FROM role_permissions WHERE module_key = 'admin' AND action = 'create' AND role_id = (SELECT id FROM roles WHERE code = 'project_manager')")
     try:
         pm2 = app.test_client()
         csrf = login_as(pm2, *PM)
         assert pm2.post("/settings/api/custom-fields", headers=_h(csrf), json={"entity_type": "lead", "label": "RA20 Field"}).status_code == 403
     finally:
         _exec(app, "UPDATE access_rules SET can_create = TRUE WHERE module_key = 'admin' AND designation_id = (SELECT id FROM designations WHERE code = 'pm')")
+        _exec(app, "INSERT INTO role_permissions (role_id, module_key, action, data_scope) SELECT id, 'admin', 'create', 'all' FROM roles WHERE code = 'project_manager' ON CONFLICT DO NOTHING")
 
 
 def _csrf(client):
@@ -788,19 +791,14 @@ def _csrf(client):
 
 
 def test_r_a_20_dead_portal_settings_are_enforced(app):
-    client_id = _client_context(app)
-    with app.app_context():
-        proj = query_one("SELECT id FROM projects WHERE client_id = %s ORDER BY id LIMIT 1", (client_id,))
     owner = app.test_client()
     csrf_o = login_as(owner, *OWNER)
-    assert owner.post("/settings/api/portal", headers=_h(csrf_o), json={"allow_brief_submissions": False}).status_code == 200
-    c = app.test_client()
-    csrf = login_as(c, *CLIENT)
-    r = c.post("/portal/api/briefs", headers=_h(csrf), json={"project_id": proj["id"], "title": "T", "raw_footage_url": "https://drive.google.com/x"})
-    assert r.status_code == 403
-    assert owner.post("/settings/api/portal", headers=_h(csrf_o), json={"hide_editor_names_default": False}).status_code == 200
+    assert owner.post("/settings/api/portal", headers=_h(csrf_o), json={"allow_brief_submissions": False}).status_code == 404
+    assert owner.post("/portal/api/briefs", headers=_h(csrf_o), json={"project_id": 1, "title": "T", "raw_footage_url": "https://drive.google.com/x"}).status_code == 410
+    assert owner.post("/settings/api/clients", headers=_h(csrf_o), json={"hide_editor_names_default": False}).status_code == 200
     r = owner.post("/clients/api/clients", headers=_h(csrf_o), json={"company_name": f"RA20 Co {uuid.uuid4().hex[:5]}"})
     assert r.status_code == 201 and r.get_json()["client"]["hide_editor_names"] is False
+    assert owner.post("/settings/api/clients", headers=_h(csrf_o), json={"hide_editor_names_default": True}).status_code == 200
 
 
 def test_r_a_23_custom_values_reject_non_finite_numbers_and_oversized_text(app):
@@ -827,37 +825,22 @@ def test_r_a_23_custom_values_reject_non_finite_numbers_and_oversized_text(app):
 
 
 def test_r_a_23_brief_rate_limit_holds_under_concurrency(app):
-    uid = _uid(app, CLIENT)
-    client_id = _client_context(app)
-    with app.app_context():
-        proj = query_one("SELECT id, contract_id FROM projects WHERE client_id = %s ORDER BY id LIMIT 1", (client_id,))
-        if proj["contract_id"]:
-            with db_cursor(commit=True) as cur:
-                cur.execute(
-                    "UPDATE contract_versions cv SET retainer_credits_remaining = 500 FROM contracts c WHERE cv.contract_id = c.id AND c.id = %s AND cv.version_number = c.current_version",
-                    (proj["contract_id"],),
-                )
-    key = f"brief|{uid}"
-    _exec(app, "DELETE FROM login_attempts WHERE ip = %s", (key,))
-    _exec(app, "INSERT INTO login_attempts (ip) SELECT %s FROM generate_series(1, 18)", (key,))
+    """Client portal brief endpoint is retired in v2.0 and returns 410 concurrently."""
     statuses: list[int] = []
     barrier = threading.Barrier(6)
 
     def worker():
         c = app.test_client()
-        csrf = login_as(c, *CLIENT)
+        csrf = login_as(c, *OWNER)
         barrier.wait()
-        statuses.append(c.post("/portal/api/briefs", headers=_h(csrf), json={"project_id": proj["id"], "title": "R-A-23 race", "raw_footage_url": "https://drive.google.com/race"}).status_code)
+        statuses.append(c.post("/portal/api/briefs", headers=_h(csrf), json={"project_id": 1, "title": "R-A-23 race", "raw_footage_url": "https://drive.google.com/race"}).status_code)
 
     threads = [threading.Thread(target=worker) for _ in range(6)]
-    try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        assert statuses.count(201) == 2 and statuses.count(429) == 4, statuses
-    finally:
-        _exec(app, "DELETE FROM login_attempts WHERE ip = %s", (key,))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert statuses == [410] * 6, statuses
 
 
 # ---------------------------------------------------------------- R-A-21
@@ -1134,9 +1117,10 @@ def test_r_a_02_offboard_button_passes_names_as_json_not_as_javascript(app):
 
 def test_r_a_02_font_stylesheet_loads_without_inline_handler(app):
     html = app.test_client().get("/login").get_data(as_text=True)
-    assert "data-async-css" in html and "onload=" not in html and "csp-actions.js" in html
+    assert "InterVariable-latin.woff2" in html and "onload=" not in html and "csp-actions.js" in html
+    assert "fonts.googleapis" not in html and "fonts.gstatic" not in html
     js = _repo_path("static", "js", "csp-actions.js").read_text(encoding="utf-8")
-    assert "link[data-async-css]" in js and "eval(" not in js and "new Function" not in js
+    assert "eval(" not in js and "new Function" not in js
 
 
 def test_r_a_03_public_site_is_not_cached_with_a_stale_nonce_and_form_has_no_get_fallback(app):

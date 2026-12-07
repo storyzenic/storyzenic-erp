@@ -12,7 +12,7 @@
   <button class="sz-tab" data-tab="shifts">Shifts &amp; Holiday Rules</button>
   <button class="sz-tab" data-tab="overtime">Overtime Summary</button>
   <a class="br-btn" style="margin-left:auto;" href="/leave-calendar">Leave &amp; Shift Calendar</a>
-  {% if current_user.designation_code in ['owner', 'pm'] %}
+  {% if is_superadmin() or can('attendance', 'manage_settings') or can('attendance', 'approve') %}
   <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('attendance')">Settings</button>
   {% endif %}
 </div>

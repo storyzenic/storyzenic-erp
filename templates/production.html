@@ -19,7 +19,7 @@
       {% if page < total_pages %}<a class="br-btn" href="/production?page={{ page + 1 }}&amp;per_page={{ per_page }}">Next</a>{% endif %}
     </div>
     {% endif %}
-    {% if current_user.designation_code in ['owner', 'pm'] %}
+    {% if is_superadmin() or can('production', 'approve') or can('production', 'create') %}
     <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('production', 'deliverable')">Settings</button>
     <button class="br-btn br-btn-primary" data-modal-open="deliv-modal">+ New Deliverable</button>
     {% endif %}
@@ -68,7 +68,7 @@
       {% if d.extra_revision_overage_flagged and not d.extra_revision_approved %}
       <div style="background:rgba(248,113,113,.14);border:1px solid var(--br-out);color:var(--br-out);padding:8px 10px;border-radius:9px;font-size:11.5px;margin-bottom:9px;">
         <strong>Overage Flag:</strong> Exceeded contract revisions. PM approval required.
-        {% if current_user.designation_code in ['owner', 'pm'] %}
+        {% if is_superadmin() or can('production', 'approve') %}
         <div style="margin-top:6px;">
           <button class="br-btn br-btn-danger" style="height:26px;font-size:11px;" data-click="approveOverage({{ d.id }}, true)">Approve (+{{ d.extra_revision_fee or 150 }})</button>
         </div>
