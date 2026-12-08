@@ -426,6 +426,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.blueprints.calendar_mod import calendar_bp
     from app.blueprints.goals import goals_bp
     from app.blueprints.work import work_bp
+    from app.blueprints.outreach import outreach_bp
+    from app.blueprints.ai_center import ai_bp
     from app.mcp_server import mcp_bp
 
     app.register_blueprint(crm_bp)
@@ -451,6 +453,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.register_blueprint(calendar_bp)
     app.register_blueprint(goals_bp)
     app.register_blueprint(work_bp)
+    app.register_blueprint(outreach_bp)
+    app.register_blueprint(ai_bp)
     app.register_blueprint(mcp_bp)
 
     return app

@@ -100,8 +100,9 @@ def api_custom_fields():
         return jsonify({"error": "Valid entity_type and label required"}), 400
     fkey = re.sub(r"[^a-z0-9_]", "_", str(data.get("field_key") or label).lower()).strip("_")[:60]
     ftype = str(data.get("field_type") or "text").strip().lower()
-    if ftype not in ("text", "number", "select", "date", "boolean", "url"):
+    if ftype not in ("text", "number", "select", "date", "boolean", "url", "user", "record_ref"):
         return jsonify({"error": f"Invalid field_type '{ftype}'"}), 400
+    ref_kind = str(data.get("ref_entity_kind") or "").strip().lower() or None
     try:
         fld = upsert_custom_field(
             entity_type=etype,
@@ -110,6 +111,7 @@ def api_custom_fields():
             field_type=ftype,
             options_json=data.get("options_json") or [],
             is_required=bool(data.get("is_required", False)),
+            ref_entity_kind=ref_kind,
         )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -129,22 +131,30 @@ def api_toggle_custom_field(field_id: int):
 
 _ENTITY_MODULE_MAP = {
     "lead": "crm",
+    "organization": "crm",
+    "person": "crm",
     "client": "clients",
     "contract": "clients",
     "project": "production",
     "deliverable": "production",
+    "internal_task": "production",
     "asset": "assets",
     "ticket": "helpdesk",
+    "employee": "people",
 }
 
 _ENTITY_EXISTS_SQL = {
     "lead": "SELECT id FROM leads WHERE id = %s",
+    "organization": "SELECT id FROM organizations WHERE id = %s",
+    "person": "SELECT id FROM crm_people WHERE id = %s",
     "client": "SELECT id FROM clients WHERE id = %s",
     "contract": "SELECT id FROM contracts WHERE id = %s",
     "project": "SELECT id FROM projects WHERE id = %s",
     "deliverable": "SELECT id FROM deliverables WHERE id = %s",
+    "internal_task": "SELECT id FROM internal_tasks WHERE id = %s",
     "asset": "SELECT id FROM hardware_assets WHERE id = %s",
     "ticket": "SELECT id FROM support_tickets WHERE id = %s",
+    "employee": "SELECT id FROM employees WHERE id = %s",
 }
 
 def entity_access(user: dict, entity_type: str, entity_id: int) -> str:

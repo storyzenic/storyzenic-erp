@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 
 from app.adapters import FramerWebhookAdapter, get_connection_raw
 from app.audit import log_audit, push_notification
+from app.auth import require_recent_auth
 from app.crm_journey import CAMPAIGN_SEGMENTS, lead_in_scope, lead_visibility_clause, suppress_email, unsubscribe_token_hash
 from app.db import db_cursor, query_all, query_one
 from app.rate_limit import hit as rate_hit
@@ -1575,3 +1576,274 @@ def public_email_unsubscribe(token: str):
             (recipient,),
         )
     return "You have been unsubscribed from email communications.", 200
+
+
+# ---------------------------------------------------------------------------
+# ERP v2.0 Phase 5: Organizations, People, Dedupe, Scoring & Pipeline (4.2.9)
+# ---------------------------------------------------------------------------
+
+
+@crm_bp.route("/crm/organizations")
+@require_module("crm", "view")
+def crm_organizations_page():
+    from app.crm_service import list_dedupe_candidates, list_organizations
+
+    q = (request.args.get("q") or "").strip()
+    lifecycle = (request.args.get("lifecycle") or "").strip()
+    orgs = list_organizations(g.current_user, q=q, lifecycle=lifecycle)
+    dedupe = list_dedupe_candidates("open")
+    users = query_all("SELECT id, full_name FROM users WHERE status = 'active' ORDER BY full_name")
+    return render_template("crm_organizations.html", organizations=orgs, dedupe_candidates=dedupe, users=users, q=q, lifecycle=lifecycle)
+
+
+@crm_bp.route("/crm/organizations/<int:org_id>")
+@require_module("crm", "view")
+def crm_organization_detail_page(org_id: int):
+    from app.crm_service import get_organization_detail
+
+    include_fin = has_permission(g.current_user, "accounting", "view")
+    detail = get_organization_detail(org_id, include_finance=include_fin)
+    if not detail:
+        return "Organization not found", 404
+    users = query_all("SELECT id, full_name FROM users WHERE status = 'active' ORDER BY full_name")
+    return render_template("crm_org_detail.html", detail=detail, include_finance=include_fin, users=users)
+
+
+@crm_bp.route("/crm/api/organizations", methods=["GET", "POST"])
+@require_module("crm", "view")
+def api_v2_organizations():
+    from app.crm_service import DedupeConflictError, create_organization, list_organizations
+
+    if request.method == "GET":
+        q = (request.args.get("q") or "").strip()
+        lifecycle = (request.args.get("lifecycle") or "").strip()
+        return jsonify({"ok": True, "organizations": list_organizations(g.current_user, q=q, lifecycle=lifecycle)})
+
+    if not has_permission(g.current_user, "crm", "create"):
+        return jsonify({"error": "Forbidden"}), 403
+    data = json_body()
+    force = str(request.args.get("force") or data.get("force") or "").strip().lower() in ("1", "true", "yes")
+    reason = str(data.get("reason") or request.args.get("reason") or "").strip()
+    try:
+        org = create_organization(g.current_user["id"], data, force=force, reason=reason)
+    except DedupeConflictError as exc:
+        return jsonify({"error": str(exc), "dedupe_candidates": exc.matches}), 409
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "organization": org}), 201
+
+
+@crm_bp.route("/crm/api/organizations/<int:org_id>", methods=["PATCH"])
+@require_module("crm", "edit")
+def api_v2_update_organization(org_id: int):
+    from app.crm_service import update_organization
+
+    data = json_body()
+    try:
+        org = update_organization(org_id, g.current_user["id"], data)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "organization": org})
+
+
+@crm_bp.route("/crm/api/organizations/<int:org_id>/merge", methods=["POST"])
+@require_module("crm", "approve")
+@require_recent_auth
+def api_v2_merge_organization(org_id: int):
+    from app.crm_service import merge_organizations
+
+    data = json_body()
+    target_id = bounded_int(data.get("target_id"), 1, 10_000_000)
+    reason = clean_text(data.get("reason") or "", 300, keep_newlines=False)
+    try:
+        target = merge_organizations(org_id, target_id, g.current_user["id"], reason=reason)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "organization": target})
+
+
+@crm_bp.route("/crm/people")
+@require_module("crm", "view")
+def crm_people_page():
+    from app.crm_service import list_organizations, list_people
+
+    q = (request.args.get("q") or "").strip()
+    people = list_people(q=q)
+    orgs = list_organizations(g.current_user, limit=200)
+    return render_template("crm_people.html", people=people, organizations=orgs, q=q)
+
+
+@crm_bp.route("/crm/people/<int:person_id>")
+@require_module("crm", "view")
+def crm_person_detail_page(person_id: int):
+    from app.crm_service import get_person_detail
+
+    detail = get_person_detail(person_id)
+    if not detail:
+        return "Person not found", 404
+    return render_template("crm_person_detail.html", detail=detail)
+
+
+@crm_bp.route("/crm/api/people", methods=["GET", "POST"])
+@require_module("crm", "view")
+def api_v2_people():
+    from app.crm_service import create_person, list_people
+
+    if request.method == "GET":
+        return jsonify({"ok": True, "people": list_people(q=(request.args.get("q") or "").strip())})
+    if not has_permission(g.current_user, "crm", "create"):
+        return jsonify({"error": "Forbidden"}), 403
+    try:
+        person = create_person(g.current_user["id"], json_body())
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "person": person}), 201
+
+
+@crm_bp.route("/crm/api/people/<int:person_id>", methods=["GET", "PATCH"])
+@require_module("crm", "view")
+def api_v2_person_detail(person_id: int):
+    from app.crm_service import get_person_detail, update_person
+
+    if request.method == "GET":
+        detail = get_person_detail(person_id)
+        if not detail:
+            return jsonify({"error": "Person not found"}), 404
+        return jsonify({"ok": True, **detail})
+    if not has_permission(g.current_user, "crm", "edit"):
+        return jsonify({"error": "Forbidden"}), 403
+    try:
+        person = update_person(person_id, g.current_user["id"], json_body())
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "person": person})
+
+
+@crm_bp.route("/crm/api/dedupe", methods=["GET"])
+@require_module("crm", "view")
+def api_v2_dedupe_list():
+    from app.crm_service import list_dedupe_candidates
+
+    return jsonify({"ok": True, "candidates": list_dedupe_candidates("open")})
+
+
+@crm_bp.route("/crm/api/dedupe/<int:candidate_id>/decide", methods=["POST"])
+@require_module("crm", "approve")
+def api_v2_dedupe_decide(candidate_id: int):
+    from app.crm_service import decide_dedupe_candidate
+
+    data = json_body()
+    decision = str(data.get("decision") or "").strip().lower()
+    try:
+        res = decide_dedupe_candidate(candidate_id, decision, g.current_user["id"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "candidate": res})
+
+
+@crm_bp.route("/crm/pipeline")
+@require_module("crm", "view")
+def crm_pipeline_page():
+    from app.crm_service import get_pipeline_board, list_organizations
+
+    board = get_pipeline_board(g.current_user)
+    orgs = list_organizations(g.current_user, limit=200)
+    return render_template("crm_pipeline.html", board=board, organizations=orgs)
+
+
+@crm_bp.route("/crm/api/leads/<int:lead_id>/move", methods=["POST"])
+@require_module("crm", "edit")
+def api_v2_move_lead(lead_id: int):
+    from app.crm_service import move_lead
+
+    lead = query_one("SELECT id, owner_id FROM leads WHERE id = %s", (lead_id,))
+    if not lead or not lead_in_scope(g.current_user, lead):
+        return jsonify({"error": "Lead not found"}), 404
+    data = json_body()
+    to_stage = str(data.get("stage") or data.get("to_stage") or "").strip()
+    if not to_stage:
+        return jsonify({"error": "stage is required"}), 400
+    updates = data.get("fields") if isinstance(data.get("fields"), dict) else {}
+    for k in ("organization_id", "estimated_budget", "lost_reason", "primary_person_id"):
+        if k in data and k not in updates:
+            updates[k] = data[k]
+    try:
+        moved = move_lead(
+            lead_id,
+            to_stage,
+            g.current_user["id"],
+            next_action=data.get("next_action"),
+            next_action_due=data.get("next_action_due"),
+            field_updates=updates,
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 422
+    return jsonify({"ok": True, "lead": moved})
+
+
+@crm_bp.route("/crm/api/scoring-rules", methods=["GET", "POST"])
+@require_module("crm", "manage_settings")
+def api_v2_scoring_rules():
+    from app.crm_service import list_scoring_rules, upsert_scoring_rule
+
+    if request.method == "GET":
+        return jsonify({"ok": True, "rules": list_scoring_rules()})
+    try:
+        rule = upsert_scoring_rule(g.current_user["id"], json_body())
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "rule": rule}), 201
+
+
+@crm_bp.route("/crm/api/scoring-rules/<int:rule_id>", methods=["PATCH"])
+@require_module("crm", "manage_settings")
+def api_v2_update_scoring_rule(rule_id: int):
+    from app.crm_service import upsert_scoring_rule
+
+    try:
+        rule = upsert_scoring_rule(g.current_user["id"], json_body(), rule_id=rule_id)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "rule": rule})
+
+
+@crm_bp.route("/crm/api/leads/<int:lead_id>/score", methods=["GET", "POST"])
+@require_module("crm", "view")
+def api_v2_lead_score(lead_id: int):
+    from app.crm_service import score_lead
+
+    lead = query_one("SELECT id, owner_id FROM leads WHERE id = %s", (lead_id,))
+    if not lead or not lead_in_scope(g.current_user, lead):
+        return jsonify({"error": "Lead not found"}), 404
+    if request.method == "POST":
+        if not has_permission(g.current_user, "crm", "edit"):
+            return jsonify({"error": "Forbidden"}), 403
+        res = score_lead(lead_id)
+        return jsonify({"ok": True, **res})
+    snap = query_one(
+        "SELECT id, lead_id, score, breakdown_json, rules_sha256, computed_at FROM lead_score_snapshots WHERE lead_id = %s ORDER BY computed_at DESC, id DESC LIMIT 1",
+        (lead_id,),
+    )
+    if not snap:
+        res = score_lead(lead_id)
+        return jsonify({"ok": True, "lead_id": lead_id, "score": res["score"], "breakdown": res["breakdown"], "rules_sha256": res["rules_sha256"]})
+    return jsonify({
+        "ok": True,
+        "lead_id": lead_id,
+        "score": snap["score"],
+        "breakdown": snap["breakdown_json"],
+        "rules_sha256": snap["rules_sha256"],
+        "computed_at": snap["computed_at"],
+    })

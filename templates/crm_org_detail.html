@@ -1,0 +1,225 @@
+{% extends "base.html" %}
+{% set org = detail.organization %}
+{% block title %}{{ org.name }} — CRM Organization{% endblock %}
+{% block page_title %}{{ org.name|upper }}{% endblock %}
+{% block page_sub %}ORGANIZATION RECORD · {{ org.kind|upper }} · {{ org.lifecycle|replace('_', ' ')|upper }}{% endblock %}
+{% block back_url %}/crm/organizations{% endblock %}
+
+{% block content %}
+<style nonce="{{ csp_nonce }}">
+.sz-attio-grid { display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
+@media (max-width: 980px) { .sz-attio-grid { grid-template-columns: 1fr; } }
+</style>
+
+<div class="sz-attio-grid">
+  <!-- Left: Attributes (280px) -->
+  <div class="br-card">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Attributes</h2>
+    <form id="org-attr-form" style="display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <label for="attr-tier" style="font-size:11px;color:var(--text-secondary);">Subscriber Tier</label>
+        <div id="attr-tier"><span class="br-badge">{{ org.subscriber_tier }}</span></div>
+      </div>
+      <div>
+        <label for="attr-niche" style="font-size:11px;color:var(--text-secondary);">Niche</label>
+        <input id="attr-niche" name="niche" value="{{ org.niche }}" class="br-input">
+      </div>
+      <div>
+        <label for="attr-cadence" style="font-size:11px;color:var(--text-secondary);">Cadence (videos/mo)</label>
+        <input id="attr-cadence" name="upload_cadence_per_month" type="number" step="0.1" value="{{ org.upload_cadence_per_month if org.upload_cadence_per_month is not none else '' }}" class="br-input">
+      </div>
+      <div>
+        <label for="attr-domain" style="font-size:11px;color:var(--text-secondary);">Primary Domain</label>
+        <input id="attr-domain" name="primary_domain" value="{{ org.primary_domain or '' }}" class="br-input">
+      </div>
+      <div>
+        <label for="attr-channel" style="font-size:11px;color:var(--text-secondary);">Channel URL</label>
+        <input id="attr-channel" name="channel_url" value="{{ org.channel_url }}" class="br-input">
+      </div>
+      <div>
+        <label for="attr-owner" style="font-size:11px;color:var(--text-secondary);">Owner</label>
+        <select id="attr-owner" name="owner_user_id" class="br-input">
+          <option value="">Unassigned</option>
+          {% for u in users %}
+          <option value="{{ u.id }}" {{ 'selected' if u.id == org.owner_user_id }}>{{ u.full_name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="attr-lifecycle" style="font-size:11px;color:var(--text-secondary);">Lifecycle</label>
+        <select id="attr-lifecycle" name="lifecycle" class="br-input">
+          {% for lc in ('prospect', 'active_client', 'past_client', 'partner', 'disqualified') %}
+          <option value="{{ lc }}" {{ 'selected' if lc == org.lifecycle }}>{{ lc|replace('_', ' ')|title }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% if can('crm', 'edit') %}
+      <button type="submit" class="br-btn br-btn-primary">Save Attributes</button>
+      {% endif %}
+      <div id="attr-save-status" style="font-size:11px;color:var(--text-secondary);" aria-live="polite"></div>
+    </form>
+
+    {% if detail.custom_fields %}
+    <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
+    <h3 style="margin:0 0 8px 0;font-size:13px;">Custom Fields</h3>
+    <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+      {% for cf in detail.custom_fields %}
+      <div>
+        <span style="color:var(--text-secondary);">{{ cf.label }}:</span>
+        <strong>{{ detail.custom_values.get(cf.field_key) or '-' }}</strong>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  <!-- Center: Activity Timeline -->
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;" role="tablist" aria-label="Timeline filter">
+        <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary tl-filter" data-kind="all">All</button>
+        <button type="button" role="tab" aria-selected="false" class="br-btn tl-filter" data-kind="note">Notes</button>
+        <button type="button" role="tab" aria-selected="false" class="br-btn tl-filter" data-kind="email">Emails</button>
+        <button type="button" role="tab" aria-selected="false" class="br-btn tl-filter" data-kind="stage">Stage</button>
+        <button type="button" role="tab" aria-selected="false" class="br-btn tl-filter" data-kind="ai">AI</button>
+      </div>
+    </div>
+
+    <div id="org-timeline-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+      {% for ev in detail.timeline %}
+      <div class="tl-item" data-kind="{{ ev.kind }}" style="padding:8px 10px;background:var(--surface-2);border-radius:6px;">
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+          <strong>{{ ev.title }}</strong>
+          <span style="font-family:var(--font-mono);color:var(--text-secondary);">{{ ev.ts.strftime('%Y-%m-%d %H:%M') if ev.ts else '' }}</span>
+        </div>
+        {% if ev.detail %}<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">{{ ev.detail }}</div>{% endif %}
+      </div>
+      {% else %}
+      <div style="font-size:13px;color:var(--text-secondary);">No activity recorded yet.</div>
+      {% endfor %}
+    </div>
+
+    {% if can('crm', 'edit') %}
+    <form id="org-note-form" style="display:flex;gap:8px;">
+      <input id="org-note-input" name="body" class="br-input" aria-label="Write a note" placeholder="Write a note on {{ org.name }}..." required>
+      <button type="submit" class="br-btn">Post Note</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <!-- Right: Related Lists (300px) -->
+  <div class="br-card" style="display:flex;flex-direction:column;gap:12px;">
+    <div>
+      <h2 style="margin:0 0 6px 0;font-size:13px;">People ({{ detail.people|length }})</h2>
+      {% for p in detail.people %}
+      <div style="font-size:12px;margin-bottom:4px;">
+        <a href="/crm/people/{{ p.id }}" style="color:var(--text-primary);font-weight:600;">{{ p.full_name }}</a>
+        <span style="color:var(--text-secondary);">· {{ p.relationship }}{% if p.role_title %} ({{ p.role_title }}){% endif %}</span>
+      </div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">No contacts linked.</div>
+      {% endfor %}
+    </div>
+
+    <div>
+      <h2 style="margin:0 0 6px 0;font-size:13px;">Leads ({{ detail.leads|length }})</h2>
+      {% for l in detail.leads %}
+      <div style="font-size:12px;margin-bottom:4px;">
+        <a href="/crm/pipeline" style="color:var(--text-primary);font-weight:600;">{{ l.lead_name }}</a>
+        <span class="br-badge">{{ l.stage }}</span>
+        <span style="font-family:var(--font-mono);">{{ l.currency }} {{ l.estimated_budget }}</span>
+      </div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">No deals yet.</div>
+      {% endfor %}
+    </div>
+
+    <div>
+      <h2 style="margin:0 0 6px 0;font-size:13px;">Contracts ({{ detail.contracts|length }})</h2>
+      {% for c in detail.contracts %}
+      <div style="font-size:12px;margin-bottom:4px;">
+        <strong>{{ c.contract_code }}</strong> · {{ c.billing_type }}
+        {% if include_finance and c.monthly_fee is not none %}
+        <span style="font-family:var(--font-mono);">({{ c.currency }} {{ c.monthly_fee }})</span>
+        {% endif %}
+      </div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">No contracts.</div>
+      {% endfor %}
+    </div>
+
+    {% if include_finance %}
+    <div>
+      <h2 style="margin:0 0 6px 0;font-size:13px;">Invoices ({{ detail.invoices|length }})</h2>
+      {% for inv in detail.invoices %}
+      <div style="font-size:12px;margin-bottom:4px;">
+        <strong>{{ inv.invoice_number }}</strong> · {{ inv.status }} · <span style="font-family:var(--font-mono);">{{ inv.currency }} {{ inv.total_amount }}</span>
+      </div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">No invoices.</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div>
+      <h2 style="margin:0 0 6px 0;font-size:13px;">Deliverables ({{ detail.deliverables|length }})</h2>
+      {% for d in detail.deliverables[:8] %}
+      <div style="font-size:12px;margin-bottom:4px;">{{ d.title }} <span class="br-badge">{{ d.stage }}</span></div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">No deliverables.</div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+
+var attrForm = document.getElementById('org-attr-form');
+if (attrForm) {
+  attrForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fd = new FormData(attrForm);
+    var payload = {};
+    fd.forEach(function (v, k) { payload[k] = v; });
+    fetch('/crm/api/organizations/{{ org.id }}', {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); })
+      .then(function (res) {
+        document.getElementById('attr-save-status').textContent = res.ok ? 'Saved.' : (res.error || 'Error saving.');
+      });
+  });
+}
+
+document.querySelectorAll('.tl-filter').forEach(function (tab) {
+  tab.addEventListener('click', function () {
+    document.querySelectorAll('.tl-filter').forEach(function (t) {
+      t.setAttribute('aria-selected', 'false');
+      t.classList.remove('br-btn-primary');
+    });
+    tab.setAttribute('aria-selected', 'true');
+    tab.classList.add('br-btn-primary');
+    var k = tab.dataset.kind;
+    document.querySelectorAll('.tl-item').forEach(function (el) {
+      el.style.display = (k === 'all' || el.dataset.kind === k) ? '' : 'none';
+    });
+  });
+});
+
+var noteForm = document.getElementById('org-note-form');
+if (noteForm) {
+  noteForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = document.getElementById('org-note-input').value;
+    fetch('/api/chatter/organization/{{ org.id }}/message', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({body: body})
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+}
+</script>
+{% endblock %}

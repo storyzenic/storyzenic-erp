@@ -46,7 +46,7 @@ _PDF_HITS: dict[int, list[float]] = {}
 enterprise_bp = Blueprint("enterprise", __name__)
 register_input_error_handlers(enterprise_bp)
 
-CHATTER_ENTITIES = ("lead", "proposal", "client", "contract", "project", "deliverable", "invoice", "vendor", "support_ticket")
+CHATTER_ENTITIES = ("lead", "proposal", "client", "contract", "project", "deliverable", "invoice", "vendor", "support_ticket", "organization", "person", "internal_task", "email_thread")
 ACTIVITY_TYPES = ("call", "email", "meeting", "follow_up", "qc_review")
 
 
@@ -56,15 +56,19 @@ ACTIVITY_TYPES = ("call", "email", "meeting", "follow_up", "qc_review")
 _CHATTER_ENTITY_MODULE = {
     "lead": "crm",
     "proposal": "crm",
+    "organization": "crm",
+    "person": "crm",
     "client": "clients",
     "contract": "clients",
     "project": "production",
     "deliverable": "production",
+    "internal_task": "production",
     "invoice": "accounting",
     "vendor": "vendors",
     "support_ticket": "helpdesk",
     "ticket": "helpdesk",
     "asset": "assets",
+    "email_thread": "outreach",
 }
 
 

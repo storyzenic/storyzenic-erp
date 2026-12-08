@@ -82,6 +82,9 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 52 | `app/blueprints/attendance.py:2352` | `api_v2_list_off_day_awards` | `sc_sql` from `scope_sql(..., alias="oa")` | scoped ids bound | Alias `"oa"` literal; values bound |
 | 53 | `app/blueprints/work.py:56` | `time_sheet_page` | `pred` from `scope_sql(..., alias="te")` | scoped ids bound | Alias `"te"` literal; values bound |
 | 54 | `app/work_service.py:490` | `_fetch_work_node` | validated `kind` (`project` / `deliverable` / `task`) query branch | integer `node_id` bound | Allow-listed `kind` map; id bound |
+| 55 | `app/crm_service.py:465` | `list_organizations` | `where_sql` from `scope_sql(..., alias="o")` + literal filters | search/lifecycle/limit bound | Alias `"o"` literal; values bound |
+| 56 | `app/crm_service.py:1165` | `get_pipeline_board` | `pred` from `scope_sql(..., alias="l")` | `pipeline_id` & scope ids bound | Alias `"l"` literal; values bound |
+| 57 | `app/outreach_engine.py:740` | `list_inbox_threads` | static `where` fragments joined with `' AND '` | `user_id` & `category` bound | Literal clauses only; values bound |
 
 ## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
 These execute a variable or compose the statement another way, so the rule does not see them. All were read.

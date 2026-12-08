@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}CRM People — {{ app_name }}{% endblock %}
+{% block page_title %}CRM PEOPLE{% endblock %}
+{% block page_sub %}PROSPECT &amp; CLIENT CONTACTS · LINKED TO ORGANIZATIONS{% endblock %}
+{% block back_url %}/crm/organizations{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <form method="get" action="/crm/people" style="display:flex;gap:8px;flex-wrap:wrap;">
+    <input name="q" value="{{ q }}" class="br-input" aria-label="Search people" placeholder="Search name, email, role..." style="min-width:220px;">
+    <button type="submit" class="br-btn">Filter</button>
+    <a href="/crm/organizations" class="br-btn">Organizations</a>
+    <a href="/crm/pipeline" class="br-btn">Pipeline</a>
+  </form>
+  {% if can('crm', 'create') %}
+  <button type="button" class="br-btn br-btn-primary" id="open-new-person-btn">+ New Person</button>
+  {% endif %}
+</div>
+
+<div class="br-card" style="overflow-x:auto;">
+  <table class="br-table">
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">Email</th>
+        <th scope="col">Role</th>
+        <th scope="col">Organizations</th>
+        <th scope="col">Consent</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in people %}
+      <tr>
+        <td><a href="/crm/people/{{ p.id }}" style="font-weight:600;color:var(--text-primary);">{{ p.full_name }}</a></td>
+        <td style="font-family:var(--font-mono);font-size:12px;">{{ p.email or '-' }}</td>
+        <td>{{ p.role_title or '-' }}</td>
+        <td>{{ p.organization_names or '-' }}</td>
+        <td><span class="br-badge">{{ p.consent_basis }}</span></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" style="color:var(--text-secondary);">No CRM contacts found.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if can('crm', 'create') %}
+<div class="sz-modal" id="new-person-modal" hidden>
+  <div class="sz-modal-card">
+    <h3>Create CRM Person</h3>
+    <form id="new-person-form" style="display:flex;flex-direction:column;gap:10px;">
+      <div>
+        <label for="person-name-in" style="font-size:12px;">Full Name</label>
+        <input id="person-name-in" name="full_name" class="br-input" required placeholder="e.g., Sara Khan">
+      </div>
+      <div>
+        <label for="person-email-in" style="font-size:12px;">Email</label>
+        <input id="person-email-in" name="email" type="email" class="br-input" placeholder="sara@northline.studio">
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label for="person-role-in" style="font-size:12px;">Role Title</label>
+          <input id="person-role-in" name="role_title" class="br-input" placeholder="Producer">
+        </div>
+        <div>
+          <label for="person-org-in" style="font-size:12px;">Organization</label>
+          <select id="person-org-in" name="organization_id" class="br-input">
+            <option value="">None</option>
+            {% for o in organizations %}
+            <option value="{{ o.id }}">{{ o.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <div id="person-form-err" style="font-size:12px;color:var(--br-out);" aria-live="polite"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" id="close-new-person-btn">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Person</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+var openBtn = document.getElementById('open-new-person-btn');
+var closeBtn = document.getElementById('close-new-person-btn');
+var modal = document.getElementById('new-person-modal');
+if (openBtn && modal) openBtn.addEventListener('click', function () { modal.hidden = false; modal.classList.add('open'); });
+if (closeBtn && modal) closeBtn.addEventListener('click', function () { modal.hidden = true; modal.classList.remove('open'); });
+var pf = document.getElementById('new-person-form');
+if (pf) {
+  pf.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fd = new FormData(pf);
+    var payload = {};
+    fd.forEach(function (v, k) { if (v !== '') payload[k] = v; });
+    fetch('/crm/api/people', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          document.getElementById('person-form-err').textContent = res.d.error || 'Save failed';
+          return;
+        }
+        window.location.href = '/crm/people/' + res.d.person.id;
+      });
+  });
+}
+</script>
+{% endblock %}

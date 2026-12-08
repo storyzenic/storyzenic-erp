@@ -87,6 +87,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("webflow", "Webflow", "crm", "oauth2", ["client_secret", "access_token"], ["client_id", "site_id"], "https://webflow.com/oauth/authorize", "https://api.webflow.com/oauth/access_token", "sites:read,forms:read"),
     _prov("typeform", "Typeform", "crm", "oauth2", ["client_secret", "access_token"], ["client_id", "workspace_id"], "https://api.typeform.com/oauth/authorize", "https://api.typeform.com/oauth/token", "forms:read,responses:read"),
     _prov("tally", "Tally Forms", "crm", "manual", ["signing_secret", "api_key"], ["workspace_id"]),
+    _prov("youtube_data", "YouTube Data API v3", "crm", "manual", ["api_key"], ["daily_quota_units"]),
     _prov("vercel", "Vercel Deployments", "website", "manual", ["deploy_hook_url", "api_token"], ["project_name", "production_url"]),
     _prov("sanity", "Sanity CMS", "website", "manual", ["api_token"], ["project_id", "dataset"]),
     _prov("indexnow", "IndexNow Search", "website", "manual", ["indexnow_key", "admin_secret"], ["site_url"]),
@@ -1055,6 +1056,180 @@ class AIGatewayAdapter:
             return {"ok": False, "status": "unconfigured", "message": f"{provider.upper()} key is missing."}
         record_integration_event("ai_gateway", task_type, {"provider": provider, "prompt_len": len(prompt)}, status="queued")
         return {"ok": True, "status": "queued", "provider": provider}
+
+    @staticmethod
+    def resolve_provider_key(provider: str) -> tuple[bool, str, str]:
+        """Return (gateway_enabled, api_key, default_model) for provider."""
+        active, sec, cfg = _provider_active("ai_gateway", "AI_GATEWAY_ENABLED")
+        prov = (provider or cfg.get("default_provider") or "claude").strip().lower()
+        if prov not in AIGatewayAdapter.SUPPORTED_PROVIDERS:
+            return False, "", ""
+        key_val = (sec.get(f"{prov}_api_key") or "").strip()
+        if not key_val:
+            p_active, p_sec, p_cfg = _provider_active(prov)
+            if p_active and p_sec.get("api_key"):
+                key_val = str(p_sec["api_key"]).strip()
+                active = True
+                cfg = {**cfg, **p_cfg}
+        if not key_val:
+            key_val = (os.environ.get(f"{prov.upper()}_API_KEY") or "").strip()
+        default_models = {
+            "claude": "claude-3-5-sonnet-latest",
+            "gemini": "gemini-2.5-flash",
+            "grok": "grok-2-latest",
+        }
+        model = str(cfg.get("default_model") or default_models[prov]).strip()
+        return bool(active and key_val), key_val, model
+
+    @staticmethod
+    def generate_structured(
+        provider: str,
+        system_prompt: str,
+        user_prompt: str,
+        model: str = "",
+        timeout: int = 30,
+    ) -> dict[str, Any]:
+        """Execute a bounded single-turn structured JSON prompt via safe_http_request."""
+        prov = (provider or "claude").strip().lower()
+        if prov not in AIGatewayAdapter.SUPPORTED_PROVIDERS:
+            return {"ok": False, "status": "error", "error": f"Unsupported provider: {prov}"}
+        enabled, api_key, default_model = AIGatewayAdapter.resolve_provider_key(prov)
+        if not enabled or not api_key:
+            return {"ok": False, "status": "unconfigured", "error": f"{prov} key missing or AI gateway disabled."}
+        chosen_model = (model or default_model).strip()
+        if prov == "claude":
+            url = "https://api.anthropic.com/v1/messages"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            }
+            payload = {
+                "model": chosen_model,
+                "max_tokens": 1200,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+        elif prov == "gemini":
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen_model}:generateContent?{_urlencode({'key': api_key})}"
+            headers = {"Content-Type": "application/json"}
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+        else:  # grok
+            url = "https://api.x.ai/v1/chat/completions"
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+            payload = {
+                "model": chosen_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+        code, raw = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers, timeout=min(int(timeout), 30))
+        if code >= 400:
+            return {"ok": False, "status": "http_error", "error": f"HTTP {code}", "raw": raw[:300]}
+        parsed = json.loads(raw or "{}")
+        text = ""
+        in_tok = 0
+        out_tok = 0
+        if prov == "claude":
+            text = "".join(str(b.get("text") or "") for b in (parsed.get("content") or []) if isinstance(b, dict))
+            usage = parsed.get("usage") or {}
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+        elif prov == "gemini":
+            cands = parsed.get("candidates") or []
+            if cands:
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            usage = parsed.get("usageMetadata") or {}
+            in_tok = int(usage.get("promptTokenCount") or 0)
+            out_tok = int(usage.get("candidatesTokenCount") or 0)
+        else:
+            choices = parsed.get("choices") or []
+            if choices:
+                text = str(((choices[0].get("message") or {}).get("content")) or "")
+            usage = parsed.get("usage") or {}
+            in_tok = int(usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("completion_tokens") or 0)
+        cost_micros = int(round(in_tok * 3 + out_tok * 15))
+        return {
+            "ok": True,
+            "provider": prov,
+            "model": chosen_model,
+            "text": text,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd_micros": cost_micros,
+        }
+
+
+class YouTubeDataAdapter:
+    """Public channel statistics via YouTube Data API v3 (`safe_http_request`)."""
+
+    @staticmethod
+    def is_configured() -> tuple[bool, str]:
+        active, sec, _ = _provider_active("youtube_data")
+        key = (sec.get("api_key") or os.environ.get("YOUTUBE_DATA_API_KEY") or "").strip()
+        if not key:
+            return False, ""
+        return bool(active or os.environ.get("YOUTUBE_DATA_API_KEY")), key
+
+    @staticmethod
+    def fetch_channel_stats(channel_id: str, timeout: int = 15) -> dict[str, Any]:
+        ok, api_key = YouTubeDataAdapter.is_configured()
+        if not ok:
+            return {"ok": False, "status": "unconfigured", "quota_units": 0}
+        cid = (channel_id or "").strip()
+        if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+            return {"ok": False, "status": "invalid_channel_id", "quota_units": 0}
+        q1 = _urlencode({"part": "statistics,contentDetails", "id": cid, "key": api_key})
+        code, raw = safe_http_request(f"https://www.googleapis.com/youtube/v3/channels?{q1}", timeout=timeout)
+        quota_used = 1
+        if code >= 400:
+            return {"ok": False, "status": "http_error", "error": f"HTTP {code}", "quota_units": quota_used}
+        items = (json.loads(raw or "{}").get("items")) or []
+        if not items:
+            return {"ok": False, "status": "not_found", "quota_units": quota_used}
+        ch = items[0]
+        subs = int(((ch.get("statistics") or {}).get("subscriberCount")) or 0)
+        uploads_pl = (((ch.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")) or ""
+        cadence = None
+        avg_min = None
+        if uploads_pl:
+            q2 = _urlencode({"part": "contentDetails", "playlistId": uploads_pl, "maxResults": 10, "key": api_key})
+            c2, r2 = safe_http_request(f"https://www.googleapis.com/youtube/v3/playlistItems?{q2}", timeout=timeout)
+            quota_used += 1
+            if c2 < 400:
+                v_items = (json.loads(r2 or "{}").get("items")) or []
+                vids = [str((it.get("contentDetails") or {}).get("videoId") or "") for it in v_items]
+                vids = [v for v in vids if v]
+                if vids:
+                    q3 = _urlencode({"part": "contentDetails", "id": ",".join(vids), "key": api_key})
+                    c3, r3 = safe_http_request(f"https://www.googleapis.com/youtube/v3/videos?{q3}", timeout=timeout)
+                    quota_used += 1
+                    if c3 < 400:
+                        durs: list[float] = []
+                        for vrow in (json.loads(r3 or "{}").get("items")) or []:
+                            iso = str((vrow.get("contentDetails") or {}).get("duration") or "")
+                            m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso)
+                            if m:
+                                secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+                                durs.append(secs / 60.0)
+                        if durs:
+                            avg_min = round(sum(durs) / len(durs), 2)
+                        cadence = round(len(vids) * 1.0, 2)
+        return {
+            "ok": True,
+            "subscriber_count": subs,
+            "upload_cadence_per_month": cadence,
+            "avg_video_minutes": avg_min,
+            "quota_units": quota_used,
+        }
 
 
 # ---------------------------------------------------------------------------

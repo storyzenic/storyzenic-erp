@@ -26,12 +26,15 @@ from app.audit import push_notification
 from app.automation_engine import process_pending_automation_runs, run_automation_time_triggers, trigger_automations
 from app.blueprints.attendance import DeviceBusyError, _business_tz, _get_employee_shift, _shift_local_bounds, business_today, recompute_attendance_day
 from app.clickup_sync import run_clickup_reconcile
+from app.crm_service import run_lead_scoring, run_youtube_metrics_refresh, scan_crm_dedupe_candidates
 from app.db import db_cursor, get_pool, query_all, query_one
 from app.goal_metrics import run_goal_rollups
 from app.logging_config import configure_logging
+from app.outreach_engine import run_mailbox_sync, run_outreach_dns_checks, run_outreach_sender
 from app.settings_engine import get_setting
 from app.utils import UTC_TZ, d2, today_dhaka, utc_now
 from app.work_service import run_time_entry_guard
+from app.ai_center import run_ai_jobs
 
 load_dotenv()
 configure_logging()
@@ -420,6 +423,7 @@ PURGE_MAX_BATCHES = 25
 PURGEABLE_TABLES = frozenset({
     "integration_events", "notifications", "raw_punches", "oauth_states", "rate_limit_events", "webhook_idempotency_events",
     "plugin_executions", "email_deliveries", "lead_touchpoints", "website_submissions", "api_idempotency_keys",
+    "ai_jobs", "outreach_drafts",
 })
 
 
@@ -723,6 +727,8 @@ def purge_expired_operational_rows() -> dict[str, int]:
         ("api_idempotency_keys", "api_idempotency_keys", "created_at < NOW() - make_interval(days => %s)", (idem_days,)),
         ("webhook_idempotency_events", "webhook_idempotency_events", "created_at < NOW() - make_interval(days => %s)", (_webhook_events_days(),)),
         ("oauth_states", "oauth_states", "expires_at < NOW() - INTERVAL '1 hour'", ()),
+        ("ai_jobs", "ai_jobs", "status IN ('rejected', 'failed', 'cancelled') AND finished_at IS NOT NULL AND finished_at < NOW() - INTERVAL '180 days'", ()),
+        ("outreach_drafts", "outreach_drafts", "status IN ('rejected', 'cancelled') AND created_at < NOW() - INTERVAL '180 days'", ()),
     )
     for name, table, where_sql, params in statements:
         try:
@@ -730,6 +736,13 @@ def purge_expired_operational_rows() -> dict[str, int]:
         except Exception:
             logger.exception("Operational retention for %s failed", name)
             purged[name] = -1
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE email_messages SET body_text = '' WHERE sent_at < NOW() - INTERVAL '365 days' AND body_text <> ''")
+            purged["email_messages_body_blanked"] = cur.rowcount or 0
+    except Exception:
+        logger.exception("Operational retention for email_messages body blanking failed")
+        purged["email_messages_body_blanked"] = -1
     try:
         purged["automation_runs"] = _purge_automation_runs(outbox_days)
     except Exception:
@@ -886,6 +899,13 @@ def run_once() -> "TickResult | bool":
         int_outbox = step("integration_outbox", process_queued_integration_events)
         cu_rec = step("clickup_reconcile", run_clickup_reconcile)
         g_roll = step("goal_rollups", run_goal_rollups)
+        l_score = step("lead_scoring", run_lead_scoring)
+        crm_dedupe = step("crm_dedupe_scan", scan_crm_dedupe_candidates)
+        yt_sync = step("youtube_metrics_refresh", run_youtube_metrics_refresh)
+        mb_sync = step("mailbox_sync", run_mailbox_sync)
+        out_send = step("outreach_sender", run_outreach_sender)
+        out_dns = step("outreach_dns_checks", run_outreach_dns_checks)
+        ai_q = step("ai_jobs", run_ai_jobs)
         oauth_ref = step("oauth_refresh", refresh_expiring_oauth_tokens)
         from app.crm_journey import process_due_email_sequences, resume_pending_campaigns
         cal_sync = step("calendar_sync", run_calendar_sync)
@@ -896,8 +916,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, auto_time=%s, cu_rec=%s, g_roll=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, auto_time, cu_rec, g_roll, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

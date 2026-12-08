@@ -136,8 +136,8 @@
       <form id="cf-create-form" class="sz-form-grid" style="margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border-subtle);">
         <div class="sz-field"><label>Entity Type</label>
           <select class="br-select" name="entity_type">
-            <option value="lead">Lead (CRM)</option><option value="client">Client</option><option value="contract">Contract</option>
-            <option value="project">Project</option><option value="deliverable">Deliverable</option><option value="asset">Hardware Asset</option><option value="ticket">Helpdesk Ticket</option>
+            <option value="lead">Lead (CRM)</option><option value="organization">Organization (CRM)</option><option value="person">Person (CRM)</option><option value="client">Client</option><option value="contract">Contract</option>
+            <option value="project">Project</option><option value="deliverable">Deliverable</option><option value="internal_task">Internal Task</option><option value="employee">Employee</option><option value="asset">Hardware Asset</option><option value="ticket">Helpdesk Ticket</option>
           </select>
         </div>
         <div class="sz-field"><label>Field Label *</label><input class="br-input" name="label" required placeholder="Channel Niche / Resolution" aria-label="Channel Niche / Resolution"></div>
@@ -145,6 +145,12 @@
           <select class="br-select" name="field_type">
             <option value="text">Text</option><option value="number">Number</option><option value="select">Dropdown Select</option>
             <option value="date">Date</option><option value="url">External URL</option><option value="boolean">Yes / No Checkbox</option>
+            <option value="user">User Picker</option><option value="record_ref">Record Reference</option>
+          </select>
+        </div>
+        <div class="sz-field"><label>Reference Target (for record_ref)</label>
+          <select class="br-select" name="ref_entity_kind">
+            <option value="">None</option><option value="organization">Organization</option><option value="person">Person</option><option value="lead">Lead</option>
           </select>
         </div>
         <div class="sz-field"><label>Select Options (comma-separated)</label><input class="br-input" name="options_csv" placeholder="4K, 1080p, Vertical" aria-label="4K, 1080p, Vertical"></div>
@@ -280,6 +286,7 @@ document.getElementById('cf-create-form').addEventListener('submit', function (e
       entity_type: f.entity_type.value,
       label: f.label.value,
       field_type: f.field_type.value,
+      ref_entity_kind: f.ref_entity_kind ? f.ref_entity_kind.value : '',
       options_json: opts,
       is_required: f.is_required.checked
     })

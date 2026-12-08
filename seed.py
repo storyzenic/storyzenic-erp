@@ -828,6 +828,35 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                         (wt_id, wt_id),
                     )
 
+            cur.execute("SELECT to_regclass('public.lead_scoring_rules') AS lsr, to_regclass('public.organizations') AS org")
+            p5check = cur.fetchone() or {}
+            if p5check.get("lsr"):
+                cur.execute("SELECT COUNT(*) AS c FROM lead_scoring_rules")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO lead_scoring_rules (name, attribute, operator, value_json, points, is_active, sort_order, created_by)
+                        VALUES
+                            ('Mid/Macro/Mega Subscriber Tier', 'organization.subscriber_tier', 'in', '["mid", "macro", "mega"]'::jsonb, 25, TRUE, 10, %s),
+                            ('Budget >= $2,000', 'lead.estimated_budget_usd', 'gte', '2000'::jsonb, 30, TRUE, 20, %s),
+                            ('Verified Contact Email', 'person.email_unverified', 'eq', 'false'::jsonb, 15, TRUE, 30, %s)
+                        """,
+                        (user_ids["owner@storyzenic.com"], user_ids["owner@storyzenic.com"], user_ids["owner@storyzenic.com"]),
+                    )
+            if p5check.get("org"):
+                cur.execute(
+                    """
+                    INSERT INTO organizations (name, kind, primary_domain, channel_url, subscriber_count, niche, owner_user_id, source, lifecycle)
+                    VALUES ('Quant Alpha Media', 'creator', 'quantalpha.example', 'https://youtube.com/@quantalpha', 320000, 'Finance Documentary', %s, 'seed', 'prospect')
+                    ON CONFLICT (primary_domain) WHERE primary_domain IS NOT NULL AND merged_into_id IS NULL DO NOTHING
+                    """,
+                    (user_ids["bd@storyzenic.com"],),
+                )
+                cur.execute("SELECT id FROM organizations WHERE primary_domain = 'quantalpha.example' LIMIT 1")
+                qorg = cur.fetchone()
+                if qorg:
+                    cur.execute("UPDATE leads SET organization_id = %s WHERE brand_name = 'Quant Alpha Media' AND organization_id IS NULL", (qorg["id"],))
+
             conn.commit()
     from app import create_app
 

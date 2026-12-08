@@ -839,74 +839,92 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
         return {"period_id": pid, "objectives": tree}
 
     if tool_name == "search_organizations":
-        has_org = (query_one("SELECT to_regclass('public.crm_organizations') AS t") or {}).get("t")
-        if not has_org:
-            return {"organizations": [], "note": "crm_organizations available after Phase 5 migration"}
         q_str = _text(args, "q", 100)
         limit = min(max(int(args.get("limit") or 20), 1), 50)
         like = f"%{q_str}%" if q_str else "%"
         rows = query_all(
-            "SELECT id, name, domain, youtube_handle, niche, subscriber_tier FROM crm_organizations WHERE name ILIKE %s OR domain ILIKE %s OR youtube_handle ILIKE %s ORDER BY id DESC LIMIT %s",
+            """
+            SELECT id, name, primary_domain, youtube_channel_id, channel_url, niche, subscriber_tier, lifecycle
+            FROM organizations
+            WHERE merged_into_id IS NULL
+              AND (name ILIKE %s OR COALESCE(primary_domain, '') ILIKE %s OR niche ILIKE %s)
+            ORDER BY id DESC LIMIT %s
+            """,
             (like, like, like, limit),
         )
-        return {"organizations": [{**r, "name": _untrusted(r.get("name"))} for r in rows]}
+        return {"organizations": [{**r, "name": _untrusted(r.get("name")), "niche": _untrusted(r.get("niche"))} for r in rows]}
 
     if tool_name == "create_organization":
-        has_org = (query_one("SELECT to_regclass('public.crm_organizations') AS t") or {}).get("t")
-        if not has_org:
-            raise ValueError("crm_organizations available after Phase 5 migration")
-        from app.crm_service import create_or_find_organization_candidates
-        return create_or_find_organization_candidates(args, user)
+        from app.crm_service import DedupeConflictError, create_organization
+
+        try:
+            org = create_organization(user["id"], args)
+            return {"created": True, "organization": {**dict(org), "name": _untrusted(org.get("name"))}}
+        except DedupeConflictError as exc:
+            return {"created": False, "dedupe_candidates": exc.matches}
 
     if tool_name == "get_pipeline_summary":
         from app.permissions import decide
         dec = decide(user, "crm", "view")
         if dec.scope == "own":
             rows = query_all(
-                "SELECT stage, COUNT(*) AS count, COALESCE(SUM(estimated_budget), 0) AS total_budget FROM leads WHERE stage NOT IN ('won', 'lost') AND (owner_id = %s OR owner_id IS NULL) GROUP BY stage",
+                """
+                SELECT l.stage, COUNT(*) AS count, COALESCE(SUM(l.estimated_budget), 0) AS total_budget,
+                       COALESCE(SUM(l.estimated_budget * COALESCE(s.probability_pct, 0) / 100.0), 0) AS weighted_value
+                FROM leads l
+                LEFT JOIN crm_pipeline_stages s ON s.pipeline_id = l.pipeline_id AND s.stage_key = l.stage
+                WHERE l.stage NOT IN ('won', 'lost') AND (l.owner_id = %s OR l.owner_id IS NULL)
+                GROUP BY l.stage
+                """,
                 (user["id"],),
             )
         else:
             rows = query_all(
-                "SELECT stage, COUNT(*) AS count, COALESCE(SUM(estimated_budget), 0) AS total_budget FROM leads WHERE stage NOT IN ('won', 'lost') GROUP BY stage"
+                """
+                SELECT l.stage, COUNT(*) AS count, COALESCE(SUM(l.estimated_budget), 0) AS total_budget,
+                       COALESCE(SUM(l.estimated_budget * COALESCE(s.probability_pct, 0) / 100.0), 0) AS weighted_value
+                FROM leads l
+                LEFT JOIN crm_pipeline_stages s ON s.pipeline_id = l.pipeline_id AND s.stage_key = l.stage
+                WHERE l.stage NOT IN ('won', 'lost')
+                GROUP BY l.stage
+                """
             )
         return {"stages": rows}
 
     if tool_name == "queue_ai_job":
-        has_ai = (query_one("SELECT to_regclass('public.ai_jobs') AS t") or {}).get("t")
-        if not has_ai:
-            raise ValueError("ai_jobs available after Phase 5 migration")
-        from app.ai_center import enqueue_ai_job
-        job = enqueue_ai_job(
-            job_type=_text(args, "job_type", 60),
-            entity_type=_text(args, "entity_type", 60),
-            entity_id=_pos_int(args, "entity_id"),
-            provider=_text(args, "provider", 40) or None,
-            actor_id=user["id"],
+        from app.ai_center import queue_ai_job
+
+        entity_kind = _text(args, "entity_kind", 60) or _text(args, "entity_type", 60)
+        job = queue_ai_job(
+            user["id"],
+            _text(args, "job_type", 60),
+            entity_kind,
+            _pos_int(args, "entity_id"),
+            provider=_text(args, "provider", 40) or "",
         )
         return {"queued": True, "job": dict(job)}
 
     if tool_name == "list_ai_review_queue":
-        has_ai = (query_one("SELECT to_regclass('public.ai_jobs') AS t") or {}).get("t")
-        if not has_ai:
-            return {"jobs": []}
         limit = min(max(int(args.get("limit") or 20), 1), 100)
-        rows = query_all("SELECT id, job_type, entity_type, entity_id, provider, status, created_at FROM ai_jobs WHERE status = 'awaiting_review' ORDER BY created_at DESC LIMIT %s", (limit,))
+        rows = query_all(
+            "SELECT id, job_type, entity_kind, entity_id, provider, status, fit_score, created_at FROM ai_jobs WHERE status IN ('awaiting_review', 'fallback_done') ORDER BY created_at DESC LIMIT %s",
+            (limit,),
+        )
         return {"jobs": rows}
 
     if tool_name == "create_outreach_draft":
-        has_od = (query_one("SELECT to_regclass('public.outreach_drafts') AS t") or {}).get("t")
-        if not has_od:
-            raise ValueError("outreach_drafts available after Phase 5 migration")
-        from app.outreach_engine import create_draft_for_review
-        draft = create_draft_for_review(
-            lead_id=_pos_int(args, "lead_id") if args.get("lead_id") is not None else None,
-            contact_id=_pos_int(args, "contact_id") if args.get("contact_id") is not None else None,
-            subject=_text(args, "subject", 200),
+        from app.outreach_engine import create_draft
+
+        draft = create_draft(
+            user["id"],
+            subject=_text(args, "subject", 300),
             body_text=_text(args, "body_text", 5000, keep_newlines=True),
-            created_by=user["id"],
+            origin="human",
+            channel=_text(args, "channel", 40) or "email",
+            lead_id=_pos_int(args, "lead_id") if args.get("lead_id") is not None else None,
+            person_id=_pos_int(args, "person_id") if args.get("person_id") is not None else (_pos_int(args, "contact_id") if args.get("contact_id") is not None else None),
         )
-        return {"created": True, "draft": dict(draft)}
+        return {"created": True, "draft": {**dict(draft), "subject": _untrusted(draft.get("subject")), "body_text": _untrusted(draft.get("body_text"))}}
 
     if tool_name == "get_time_in_status":
         from app.entity_access import can_access_entity

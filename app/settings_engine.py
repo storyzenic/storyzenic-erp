@@ -30,6 +30,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "lead_sources": ["Website Contact", "Framer Form", "YouTube Inbound", "Referral", "Outbound LinkedIn", "Manual"],
         "followup_sla_days": 2,
         "auto_assign_mode": "round_robin",
+        "youtube_daily_quota_units": 2000,
     },
     "production": {
         "deliverable_stages": [
@@ -153,6 +154,15 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_chain_depth": 3,
         "max_retries": 3,
         "retry_backoff_minutes": 5,
+    },
+    "ai": {
+        "monthly_budget_usd": 25,
+        "default_provider": "claude",
+        "enabled": True,
+    },
+    "outreach": {
+        "global_daily_cap": 150,
+        "sending_enabled": True,
     },
 }
 
@@ -279,6 +289,7 @@ FINANCIAL_MODULE_SETTINGS = {
     ("hr", "reconcile.door_guard_minutes"),
     ("hr", "reconcile.skew_tolerance_minutes"),
     ("hr", "reconcile.require_corroboration_on_office_days"),
+    ("ai", "monthly_budget_usd"),
 }
 
 # Settings that may change immediately. Every MODULE_DEFAULTS key must be in exactly one of the two sets
@@ -317,6 +328,11 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("automations", "max_chain_depth"),
     ("automations", "max_retries"),
     ("automations", "retry_backoff_minutes"),
+    ("crm", "youtube_daily_quota_units"),
+    ("ai", "default_provider"),
+    ("ai", "enabled"),
+    ("outreach", "global_daily_cap"),
+    ("outreach", "sending_enabled"),
 }
 
 
@@ -617,6 +633,12 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("automations", "max_chain_depth"): _v_num(1, 3, True),
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
+    ("crm", "youtube_daily_quota_units"): _v_num(0, 1_000_000, True),
+    ("ai", "monthly_budget_usd"): _v_num(0, 10_000),
+    ("ai", "default_provider"): _v_str(20, choices=("claude", "gemini", "grok")),
+    ("ai", "enabled"): _v_bool,
+    ("outreach", "global_daily_cap"): _v_num(1, 5_000, True),
+    ("outreach", "sending_enabled"): _v_bool,
 }
 
 
@@ -871,27 +893,34 @@ def upsert_custom_field(
     field_type: str = "text",
     options_json: list[str] | None = None,
     is_required: bool = False,
+    ref_entity_kind: str | None = None,
 ) -> dict[str, Any]:
     opts = validate_custom_field_definition(label, field_key, options_json)
+    if field_type == "record_ref":
+        if ref_entity_kind not in ("organization", "person", "lead"):
+            raise ValueError("record_ref custom field requires ref_entity_kind in ('organization', 'person', 'lead').")
+    else:
+        ref_entity_kind = None
     with db_cursor(commit=True) as cur:
         cur.execute(
-            "SELECT label, field_type, options_json, is_required, is_active FROM custom_field_definitions WHERE entity_type = %s AND field_key = %s FOR UPDATE",
+            "SELECT label, field_type, options_json, is_required, is_active, ref_entity_kind FROM custom_field_definitions WHERE entity_type = %s AND field_key = %s FOR UPDATE",
             (entity_type, field_key),
         )
         old = cur.fetchone()
         cur.execute(
             """
-            INSERT INTO custom_field_definitions (entity_type, field_key, label, field_type, options_json, is_required)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO custom_field_definitions (entity_type, field_key, label, field_type, options_json, is_required, ref_entity_kind)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (entity_type, field_key) DO UPDATE SET
                 label = EXCLUDED.label,
                 field_type = EXCLUDED.field_type,
                 options_json = EXCLUDED.options_json,
                 is_required = EXCLUDED.is_required,
+                ref_entity_kind = EXCLUDED.ref_entity_kind,
                 is_active = TRUE
             RETURNING *
             """,
-            (entity_type, field_key, label, field_type, Jsonb(opts), bool(is_required)),
+            (entity_type, field_key, label, field_type, Jsonb(opts), bool(is_required), ref_entity_kind),
         )
         row = cur.fetchone()
         log_audit(
@@ -899,7 +928,7 @@ def upsert_custom_field(
             "custom_field_definition",
             f"{entity_type}.{field_key}",
             old_data=dict(old) if old else None,
-            new_data={"label": label, "field_type": field_type, "options": opts, "is_required": bool(is_required)},
+            new_data={"label": label, "field_type": field_type, "options": opts, "is_required": bool(is_required), "ref_entity_kind": ref_entity_kind},
             cur=cur,
         )
         return row
@@ -934,7 +963,15 @@ def get_custom_values(entity_type: str, entity_id: int) -> dict[str, str]:
 
 
 CUSTOM_VALUE_MAX_LEN = 2000
-VALID_CUSTOM_FIELD_ENTITIES = ("lead", "client", "contract", "project", "deliverable", "asset", "ticket")
+VALID_CUSTOM_FIELD_ENTITIES = (
+    "lead", "client", "contract", "project", "deliverable", "asset", "ticket",
+    "organization", "person", "internal_task", "employee",
+)
+_RECORD_REF_QUERIES = {
+    "organization": "SELECT id FROM organizations WHERE id = %s AND merged_into_id IS NULL",
+    "person": "SELECT id FROM crm_people WHERE id = %s AND merged_into_id IS NULL",
+    "lead": "SELECT id FROM leads WHERE id = %s",
+}
 
 
 def validate_custom_values(entity_type: str, values: dict[str, Any], existing: dict[str, str] | None = None) -> dict[str, str]:
@@ -989,6 +1026,26 @@ def validate_custom_values(entity_type: str, values: dict[str, Any], existing: d
             if val.lower() not in ("true", "false", "1", "0", "yes", "no"):
                 raise ValueError(f"Custom field '{fdef['label']}' must be a boolean.")
             val = "true" if val.lower() in ("true", "1", "yes") else "false"
+        elif ftype == "user":
+            try:
+                uid = int(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"Custom field '{fdef['label']}' must reference a valid active user id.") from None
+            if not query_one("SELECT id FROM users WHERE id = %s AND status = 'active'", (uid,)):
+                raise ValueError(f"Custom field '{fdef['label']}' references unknown or inactive user #{uid}.")
+            val = str(uid)
+        elif ftype == "record_ref":
+            ref_kind = (fdef.get("ref_entity_kind") or "").strip()
+            ref_sql = _RECORD_REF_QUERIES.get(ref_kind)
+            if not ref_sql:
+                raise ValueError(f"Custom field '{fdef['label']}' has unsupported ref_entity_kind.")
+            try:
+                rid = int(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"Custom field '{fdef['label']}' must reference a valid {ref_kind} id.") from None
+            if not query_one(ref_sql, (rid,)):
+                raise ValueError(f"Custom field '{fdef['label']}' references unknown {ref_kind} #{rid}.")
+            val = str(rid)
         cleaned[key] = val
 
     # Preserve any explicitly passed keys only if defined (ignore unknown junk)

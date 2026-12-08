@@ -85,6 +85,10 @@ RECENT_AUTH_REQUIRED_PATHS = frozenset(
         ("POST", "/integrations/api/inbound-webhooks/<int:ep_id>/rotate"),
         ("POST", "/integrations/api/clickup/bindings"),
         ("PATCH", "/integrations/api/clickup/bindings/<int:binding_id>"),
+        # Phase 5 R routes
+        ("POST", "/crm/api/organizations/<int:org_id>/merge"),
+        ("POST", "/outreach/api/mailboxes"),
+        ("PATCH", "/outreach/api/mailboxes/<int:mailbox_id>"),
     }
 )
 

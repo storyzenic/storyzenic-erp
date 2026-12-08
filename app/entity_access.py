@@ -73,4 +73,24 @@ def can_access_entity(user: dict[str, Any] | None, entity_type: str, entity_id: 
             return False
         return decide(user, "people", "view", record=row).allowed
 
+    if entity_type == "organization":
+        row = query_one("SELECT id, owner_user_id AS owner_id FROM organizations WHERE id = %s", (entity_id,))
+        if row is None:
+            return False
+        if is_pipeline_admin_user(user):
+            return True
+        return decide(user, "crm", "view", record=row).allowed
+
+    if entity_type == "person":
+        row = query_one("SELECT id FROM crm_people WHERE id = %s", (entity_id,))
+        if row is None:
+            return False
+        return decide(user, "crm", "view").allowed
+
+    if entity_type == "internal_task":
+        row = query_one("SELECT id, project_id, assignee_employee_id AS assigned_editor_id FROM internal_tasks WHERE id = %s", (entity_id,))
+        if row is None:
+            return False
+        return decide(user, "production", "view", record=row).allowed
+
     return True

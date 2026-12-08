@@ -390,6 +390,12 @@ def api_command_search():
         ("Executive Overview", "overview", "view", "/overview"),
         ("Check In / Attendance", "attendance", "create", "/attendance"),
         ("People Directory", "people", "view", "/people"),
+        ("CRM Organizations", "crm", "view", "/crm/organizations"),
+        ("CRM People", "crm", "view", "/crm/people"),
+        ("Sales Pipeline", "crm", "view", "/crm/pipeline"),
+        ("Outreach Queue", "outreach", "view", "/outreach"),
+        ("Outreach Unibox", "outreach", "view", "/outreach/inbox"),
+        ("AI Command Center", "ai", "view", "/ai"),
         ("Role Builder", "settings", "manage_settings", "/settings/roles"),
         ("Settings Hub", "settings", "view", "/settings"),
         ("Approve Pending Queue", "admin", "approve", "/admin"),
@@ -438,7 +444,17 @@ def api_command_search():
                 "ORDER BY l.id DESC LIMIT 5",
                 (like, like, sees_pipeline, user["id"]),
             ):
-                results.append({"label": f"Lead: {r['brand_name'] or r['lead_name']}", "meta": r["stage"], "href": "/crm", "section": "Records"})
+                results.append({"label": f"Lead: {r['brand_name'] or r['lead_name']}", "meta": r["stage"], "href": "/crm/pipeline", "section": "Records"})
+            for r in query_all(
+                "SELECT id, name, subscriber_tier, niche FROM organizations WHERE merged_into_id IS NULL AND (name ILIKE %s OR niche ILIKE %s OR COALESCE(primary_domain, '') ILIKE %s) ORDER BY id DESC LIMIT 5",
+                (like, like, like),
+            ):
+                results.append({"label": f"Org: {r['name']}", "meta": r["niche"] or r["subscriber_tier"] or "Org", "href": f"/crm/organizations/{r['id']}", "section": "Records"})
+            for r in query_all(
+                "SELECT id, full_name, role_title FROM crm_people WHERE merged_into_id IS NULL AND (full_name ILIKE %s OR email ILIKE %s) ORDER BY id DESC LIMIT 5",
+                (like, like),
+            ):
+                results.append({"label": f"Contact: {r['full_name']}", "meta": r["role_title"] or "CRM Person", "href": f"/crm/people/{r['id']}", "section": "Records"})
         if has_permission(user, "clients", "view"):
             for r in query_all("SELECT id, company_name FROM clients WHERE company_name ILIKE %s ORDER BY id DESC LIMIT 5", (like,)):
                 results.append({"label": f"Client: {r['company_name']}", "meta": "Client", "href": "/clients", "section": "Records"})
@@ -1124,9 +1140,9 @@ def _collect_inbox_items(user: dict) -> list[dict]:
         if has_ai:
             for row in query_all(
                 """
-                SELECT id, job_type, entity_type, entity_id, created_at
+                SELECT id, job_type, entity_kind, entity_id, created_at
                 FROM ai_jobs
-                WHERE status = 'awaiting_review'
+                WHERE status IN ('awaiting_review', 'fallback_done')
                 ORDER BY created_at DESC LIMIT 40
                 """
             ):
@@ -1135,7 +1151,7 @@ def _collect_inbox_items(user: dict) -> list[dict]:
                         "item_key": f"ai_job:{row['id']}",
                         "kind": "ai_job",
                         "title": f"AI review: {row['job_type']}",
-                        "meta": f"{row['entity_type']} #{row['entity_id']}",
+                        "meta": f"{row['entity_kind']} #{row['entity_id']}",
                         "href": f"/ai?job_id={row['id']}",
                         "severity": "info",
                         "created_at": _ts_str(row["created_at"]),

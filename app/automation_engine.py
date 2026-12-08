@@ -17,7 +17,7 @@ from app.adapters import (
     record_integration_event,
     safe_http_request,
 )
-from app.audit import log_audit, push_notification
+from app.audit import push_notification
 from app.db import db_cursor, query_all, query_one
 from app.permissions import decide
 from app.settings_engine import get_setting
@@ -493,14 +493,20 @@ def _execute_single_action(
         return "succeeded", {"entity_id": eid}
 
     if action == "update_lead_stage":
+        from app.crm_service import move_lead
+
         lead_id = int(cfg.get("lead_id") or _get_path(payload, "lead.id") or payload.get("lead_id") or 0)
         to_stage = (cfg.get("to_stage") or "").strip()
         if lead_id <= 0 or not to_stage:
             raise ValueError("lead_id and to_stage required")
-        with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE leads SET stage = %s, updated_at = NOW() WHERE id = %s", (to_stage, lead_id))
-            log_audit("automation_lead_stage", "lead", lead_id, new_data={"to_stage": to_stage, "rule_id": rule["id"]}, actor_id=actor_uid, cur=cur)
-        trigger_automations("lead.stage_changed", {**payload, "lead_id": lead_id, "stage": to_stage, "to": to_stage}, idempotency_key_base=f"auto_chain:{run_id}:{lead_id}:{to_stage}", chain_depth=chain_depth + 1)
+        move_lead(
+            lead_id,
+            to_stage,
+            actor_uid or 1,
+            next_action=cfg.get("next_action"),
+            next_action_due=cfg.get("next_action_due"),
+            field_updates=cfg.get("fields") if isinstance(cfg.get("fields"), dict) else None,
+        )
         return "succeeded", {"lead_id": lead_id, "to_stage": to_stage}
 
     if action == "enroll_in_sequence":
@@ -511,17 +517,24 @@ def _execute_single_action(
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
-                INSERT INTO email_sequence_enrollments (sequence_id, lead_id, status, next_send_at, created_by)
-                VALUES (%s, %s, 'active', NOW() + INTERVAL '1 hour', %s)
-                ON CONFLICT DO NOTHING
+                INSERT INTO email_sequence_enrollments (sequence_id, lead_id, status, next_run_at)
+                VALUES (%s, %s, 'active', NOW() + INTERVAL '1 hour')
+                ON CONFLICT (sequence_id, lead_id) DO NOTHING
                 """,
-                (seq_id, lead_id, actor_uid),
+                (seq_id, lead_id),
             )
         return "succeeded", {"sequence_id": seq_id, "lead_id": lead_id}
 
     if action == "queue_ai_job":
-        record_integration_event("ai_queue_request", rule["trigger_event"], {"config": cfg, "payload": payload}, idempotency_key=idem, status="queued")
-        return "succeeded", {"queued": True}
+        from app.ai_center import queue_ai_job
+
+        jtype = str(cfg.get("job_type") or "outreach_draft").strip()
+        ekind = str(cfg.get("entity_kind") or "lead").strip()
+        eid = int(cfg.get("entity_id") or _get_path(payload, "lead.id") or payload.get("lead_id") or payload.get("entity_id") or 0)
+        if eid <= 0:
+            raise ValueError("entity_id required for queue_ai_job")
+        job = queue_ai_job(actor_uid or 1, jtype, ekind, eid, provider=str(cfg.get("provider") or ""))
+        return "succeeded", {"queued": True, "ai_job_id": job["id"]}
 
     if action == "clickup_push":
         did = int(cfg.get("deliverable_id") or _get_path(payload, "deliverable.id") or payload.get("deliverable_id") or 0)

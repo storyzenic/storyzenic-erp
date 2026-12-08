@@ -223,7 +223,7 @@ def test_phase1_dml_role_privileges(v1_migrated_db):
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"DELETE FROM {tbl} WHERE FALSE")  # noqa: S608
-            for app_tbl in ("payroll_run_lines", "goal_checkins"):
+            for app_tbl in ("payroll_run_lines", "goal_checkins", "lead_score_snapshots", "lead_stage_history"):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"UPDATE {app_tbl} SET id = id WHERE FALSE")  # noqa: S608
             with pytest.raises(psycopg.errors.InsufficientPrivilege):

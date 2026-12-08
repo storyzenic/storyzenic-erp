@@ -1,0 +1,168 @@
+{% extends "base.html" %}
+{% block title %}Sales Pipeline — {{ app_name }}{% endblock %}
+{% block page_title %}SALES PIPELINE{% endblock %}
+{% block page_sub %}{{ board.pipeline.name|upper if board.pipeline else 'CREATOR SALES' }} · WEIGHTED FORECAST &amp; STAGE GUARDRAILS{% endblock %}
+{% block back_url %}/crm{% endblock %}
+
+{% block content %}
+<style nonce="{{ csp_nonce }}">
+.sz-pipeline-wrap { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 10px; max-width: 100%; }
+.sz-pipe-col { min-width: 250px; flex: 1 0 250px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+</style>
+
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a href="/crm" class="br-btn">Lead List</a>
+    <a href="/crm/organizations" class="br-btn">Organizations</a>
+    <a href="/crm/people" class="br-btn">People</a>
+  </div>
+</div>
+
+<div class="sz-pipeline-wrap">
+  {% for st in board.stages %}
+  {% set col_leads = board.leads|selectattr('stage', 'equalto', st.stage_key)|list %}
+  {% set col_weighted = col_leads|sum(attribute='weighted_value') %}
+  <div class="sz-pipe-col" data-stage="{{ st.stage_key }}">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <div>
+        <strong style="font-size:13px;">{{ st.label }} ({{ col_leads|length }})</strong>
+        <div style="font-size:11px;color:var(--text-secondary);font-family:var(--font-mono);">{{ st.probability_pct }}% · Weighted ${{ '%.0f'|format(col_weighted) }}</div>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for l in col_leads %}
+      <div class="br-card sz-deal-card" data-lead-id="{{ l.id }}" style="padding:10px;margin:0;">
+        <div style="display:flex;justify-content:space-between;gap:6px;align-items:flex-start;">
+          <strong style="font-size:13px;">{{ l.lead_name }}</strong>
+          <span class="br-badge">{{ l.v2_score }} pts</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">
+          {% if l.organization_name %}{{ l.organization_name }}{% else %}{{ l.brand_name or 'No Org' }}{% endif %}
+          {% if l.subscriber_tier and l.subscriber_tier != 'unknown' %} · <span class="br-badge">{{ l.subscriber_tier }}</span>{% endif %}
+        </div>
+        <div style="font-size:12px;font-family:var(--font-mono);margin-top:4px;">
+          {{ l.currency }} {{ l.estimated_budget }}
+          {% if l.is_aging %}<span class="br-badge warn">Aging {{ l.days_in_stage }}d</span>{% endif %}
+        </div>
+        {% if l.next_action %}
+        <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">Next: {{ l.next_action }}{% if l.next_action_due %} ({{ l.next_action_due }}){% endif %}</div>
+        {% endif %}
+        {% if can('crm', 'edit') %}
+        <div style="margin-top:8px;">
+          <button
+            type="button"
+            class="br-btn move-deal-btn"
+            style="padding:3px 9px;font-size:11px;"
+            data-id="{{ l.id }}"
+            data-title="{{ l.lead_name }}"
+            data-stage="{{ l.stage }}"
+            data-org-id="{{ l.organization_id or '' }}"
+            data-budget="{{ l.estimated_budget or '' }}"
+            data-next-action="{{ l.next_action or '' }}"
+          >Move to stage...</button>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <div style="font-size:12px;color:var(--text-secondary);">Empty</div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+{% if can('crm', 'edit') %}
+<div class="sz-modal" id="move-deal-modal" hidden>
+  <div class="sz-modal-card">
+    <h3 id="move-deal-heading">Move Deal</h3>
+    <form id="move-deal-form" style="display:flex;flex-direction:column;gap:10px;">
+      <input type="hidden" id="move-lead-id" name="lead_id">
+      <div>
+        <label for="move-stage-sel" style="font-size:12px;">Target Stage</label>
+        <select id="move-stage-sel" name="stage" class="br-input">
+          {% for st in board.stages %}
+          <option value="{{ st.stage_key }}">{{ st.label }} ({{ st.probability_pct }}%)</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="move-org-sel" style="font-size:12px;">Organization (required for Proposal+)</label>
+        <select id="move-org-sel" name="organization_id" class="br-input">
+          <option value="">-- Select Organization --</option>
+          {% for o in organizations %}
+          <option value="{{ o.id }}">{{ o.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="move-budget-in" style="font-size:12px;">Estimated Budget</label>
+        <input id="move-budget-in" name="estimated_budget" type="number" step="0.01" min="0" class="br-input" placeholder="2500">
+      </div>
+      <div>
+        <label for="move-next-in" style="font-size:12px;">Next Action</label>
+        <input id="move-next-in" name="next_action" class="br-input" placeholder="Send proposal deck by Thursday">
+      </div>
+      <div>
+        <label for="move-lost-in" style="font-size:12px;">Lost Reason (required if moving to Lost)</label>
+        <input id="move-lost-in" name="lost_reason" class="br-input" placeholder="Budget frozen">
+      </div>
+      <div id="move-deal-error" style="font-size:12px;color:var(--br-out);" aria-live="polite"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" id="close-move-deal-btn">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Confirm Move</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+var moveModal = document.getElementById('move-deal-modal');
+var closeMove = document.getElementById('close-move-deal-btn');
+if (closeMove && moveModal) closeMove.addEventListener('click', function () { moveModal.hidden = true; moveModal.classList.remove('open'); });
+
+document.querySelectorAll('.move-deal-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    document.getElementById('move-lead-id').value = btn.dataset.id;
+    document.getElementById('move-deal-heading').textContent = 'Move Deal: ' + btn.dataset.title;
+    document.getElementById('move-stage-sel').value = btn.dataset.stage;
+    document.getElementById('move-org-sel').value = btn.dataset.orgId || '';
+    document.getElementById('move-budget-in').value = btn.dataset.budget || '';
+    document.getElementById('move-next-in').value = btn.dataset.nextAction || '';
+    document.getElementById('move-deal-error').textContent = '';
+    moveModal.hidden = false;
+    moveModal.classList.add('open');
+  });
+});
+
+var moveForm = document.getElementById('move-deal-form');
+if (moveForm) {
+  moveForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var lid = document.getElementById('move-lead-id').value;
+    var payload = {
+      stage: document.getElementById('move-stage-sel').value,
+      organization_id: document.getElementById('move-org-sel').value || null,
+      estimated_budget: document.getElementById('move-budget-in').value || null,
+      next_action: document.getElementById('move-next-in').value,
+      lost_reason: document.getElementById('move-lost-in').value
+    };
+    fetch('/crm/api/leads/' + lid + '/move', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          document.getElementById('move-deal-error').textContent = res.d.error || 'Could not move deal.';
+          return;
+        }
+        window.location.reload();
+      });
+  });
+}
+</script>
+{% endblock %}

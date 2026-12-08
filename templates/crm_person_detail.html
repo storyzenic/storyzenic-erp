@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% set p = detail.person %}
+{% block title %}{{ p.full_name }} — CRM Person{% endblock %}
+{% block page_title %}{{ p.full_name|upper }}{% endblock %}
+{% block page_sub %}CRM CONTACT · {{ (p.role_title or 'CONTACT')|upper }}{% endblock %}
+{% block back_url %}/crm/people{% endblock %}
+
+{% block content %}
+<style nonce="{{ csp_nonce }}">
+.sz-attio-grid { display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
+@media (max-width: 980px) { .sz-attio-grid { grid-template-columns: 1fr; } }
+</style>
+
+<div class="sz-attio-grid">
+  <div class="br-card">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Attributes</h2>
+    <form id="person-attr-form" style="display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <label for="p-attr-name" style="font-size:11px;color:var(--text-secondary);">Full Name</label>
+        <input id="p-attr-name" name="full_name" value="{{ p.full_name }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-email" style="font-size:11px;color:var(--text-secondary);">Email</label>
+        <input id="p-attr-email" name="email" value="{{ p.email }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-role" style="font-size:11px;color:var(--text-secondary);">Role Title</label>
+        <input id="p-attr-role" name="role_title" value="{{ p.role_title }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-phone" style="font-size:11px;color:var(--text-secondary);">Phone</label>
+        <input id="p-attr-phone" name="phone" value="{{ p.phone }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-consent" style="font-size:11px;color:var(--text-secondary);">Consent Basis</label>
+        <select id="p-attr-consent" name="consent_basis" class="br-input">
+          {% for cb in ('legitimate_interest', 'consent', 'contract', 'none') %}
+          <option value="{{ cb }}" {{ 'selected' if cb == p.consent_basis }}>{{ cb|replace('_', ' ') }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% if can('crm', 'edit') %}
+      <button type="submit" class="br-btn br-btn-primary">Save</button>
+      {% endif %}
+      <div id="p-attr-status" style="font-size:11px;color:var(--text-secondary);" aria-live="polite"></div>
+    </form>
+  </div>
+
+  <div class="br-card">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Email Threads ({{ detail.threads|length }})</h2>
+    {% for th in detail.threads %}
+    <div style="padding:8px 10px;background:var(--surface-2);border-radius:6px;margin-bottom:8px;">
+      <a href="/outreach/inbox?thread_id={{ th.id }}" style="font-weight:600;color:var(--text-primary);">{{ th.subject or '(no subject)' }}</a>
+      <div style="font-size:12px;color:var(--text-secondary);">
+        {% if th.category %}<span class="br-badge">{{ th.category }}</span>{% endif %}
+        {{ th.last_message_at.strftime('%Y-%m-%d %H:%M') if th.last_message_at else '' }}
+      </div>
+    </div>
+    {% else %}
+    <div style="font-size:13px;color:var(--text-secondary);">No email threads with this contact yet.</div>
+    {% endfor %}
+  </div>
+
+  <div class="br-card">
+    <h2 style="margin:0 0 8px 0;font-size:13px;">Organizations ({{ detail.organizations|length }})</h2>
+    {% for o in detail.organizations %}
+    <div style="font-size:12px;margin-bottom:6px;">
+      <a href="/crm/organizations/{{ o.id }}" style="color:var(--text-primary);font-weight:600;">{{ o.name }}</a>
+      <span class="br-badge">{{ o.relationship }}</span>
+    </div>
+    {% else %}
+    <div style="font-size:12px;color:var(--text-secondary);">No organizations linked.</div>
+    {% endfor %}
+
+    <h2 style="margin:12px 0 8px 0;font-size:13px;">Leads ({{ detail.leads|length }})</h2>
+    {% for l in detail.leads %}
+    <div style="font-size:12px;margin-bottom:4px;">{{ l.lead_name }} <span class="br-badge">{{ l.stage }}</span></div>
+    {% else %}
+    <div style="font-size:12px;color:var(--text-secondary);">No linked leads.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+var f = document.getElementById('person-attr-form');
+if (f) {
+  f.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fd = new FormData(f);
+    var payload = {};
+    fd.forEach(function (v, k) { payload[k] = v; });
+    fetch('/crm/api/people/{{ p.id }}', {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); })
+      .then(function (res) {
+        document.getElementById('p-attr-status').textContent = res.ok ? 'Saved.' : (res.error || 'Error saving.');
+      });
+  });
+}
+</script>
+{% endblock %}

@@ -1,0 +1,183 @@
+{% extends "base.html" %}
+{% block title %}AI Command Center — {{ app_name }}{% endblock %}
+{% block page_title %}AI COMMAND CENTER{% endblock %}
+{% block page_sub %}APPROVE-FIRST AI WORKBENCH · BUDGET-CAPPED &amp; PROMPT-ISOLATED{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<style nonce="{{ csp_nonce }}">
+.sz-ai-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 960px) { .sz-ai-grid { grid-template-columns: 1fr; } }
+</style>
+
+{% set pct = (budget.spent_usd / budget.monthly_budget_usd * 100) if budget.monthly_budget_usd > 0 else 100 %}
+<div class="br-card" style="margin-bottom:14px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div>
+      <strong style="font-size:14px;">Monthly AI Budget</strong>
+      <span style="font-family:var(--font-mono);font-size:13px;margin-left:8px;">${{ '%.2f'|format(budget.spent_usd) }} / ${{ '%.2f'|format(budget.monthly_budget_usd) }}</span>
+      <span class="br-badge {{ 'ok' if budget.enabled else 'warn' }}" style="margin-left:6px;">{{ 'Gateway Active' if budget.enabled else 'Template Fallback' }}</span>
+    </div>
+    {% if can('ai', 'create') %}
+    <form id="queue-ai-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <select name="job_type" class="br-input" aria-label="AI Job Type">
+        <option value="outreach_draft">Outreach Draft</option>
+        <option value="lead_enrichment">Lead Enrichment</option>
+        <option value="channel_audit">Channel Audit</option>
+        <option value="followup_draft">Follow-up Draft</option>
+      </select>
+      <select name="entity_id" class="br-input" aria-label="Target Lead" required>
+        {% for l in leads %}
+        <option value="{{ l.id }}">Lead: {{ l.lead_name }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="br-btn br-btn-primary">Queue Job</button>
+    </form>
+    {% endif %}
+  </div>
+  <div style="height:8px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:8px;" role="progressbar" aria-label="AI monthly spend" aria-valuenow="{{ pct|int }}" aria-valuemin="0" aria-valuemax="100">
+    <div style="height:100%;width:{{ [100, [0, pct]|max]|min }}%;background:var(--accent);"></div>
+  </div>
+</div>
+
+<div class="sz-ai-grid">
+  <div class="br-card" style="overflow-x:auto;">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Job Queue ({{ jobs|length }})</h2>
+    <table class="br-table">
+      <thead>
+        <tr>
+          <th scope="col">Job</th>
+          <th scope="col">Entity</th>
+          <th scope="col">Source</th>
+          <th scope="col">Status</th>
+          <th scope="col">Cost</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr style="{{ 'background:var(--surface-2);' if selected_job and j.id == selected_job.id else '' }}">
+          <td><a href="/ai?job_id={{ j.id }}" style="font-weight:600;color:var(--text-primary);">{{ j.job_type }}</a></td>
+          <td style="font-size:12px;">{{ j.entity_kind }} #{{ j.entity_id }}</td>
+          <td><span class="br-badge">{{ 'Template' if (j.status == 'fallback_done' or j.provider == 'template') else (j.model or j.provider or 'Pending') }}</span></td>
+          <td><span class="br-badge {{ 'ok' if j.status == 'approved' else 'bad' if j.status in ('rejected', 'failed') else 'warn' }}">{{ j.status }}</span></td>
+          <td style="font-family:var(--font-mono);font-size:12px;">${{ '%.4f'|format((j.cost_usd_micros or 0) / 1000000.0) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" style="color:var(--text-secondary);">No AI jobs queued yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="br-card">
+    {% if selected_job %}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+      <h2 style="margin:0;font-size:15px;">#{{ selected_job.id }} · {{ selected_job.job_type }}</h2>
+      <span class="br-badge">{{ 'Template' if (selected_job.status == 'fallback_done' or selected_job.provider == 'template') else (selected_job.model or selected_job.provider) }}</span>
+    </div>
+
+    {% if selected_job.evidence_urls %}
+    <div style="margin-bottom:10px;font-size:12px;">
+      <strong>Evidence Links:</strong>
+      {% for u in selected_job.evidence_urls %}
+      <div><a href="{{ u }}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">{{ u }}</a></div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <label for="ai-output-editor" style="font-size:12px;color:var(--text-secondary);">Structured Output JSON (editable before approval)</label>
+    <textarea id="ai-output-editor" rows="10" class="br-input" style="font-family:var(--font-mono);font-size:12px;margin-top:4px;">{{ selected_job.output_json|tojson(indent=2) }}</textarea>
+
+    {% if selected_job.last_error %}
+    <div style="margin-top:8px;font-size:12px;color:var(--br-out);">Error: {{ selected_job.last_error }}</div>
+    {% endif %}
+
+    {% if can('ai', 'approve') and selected_job.status in ('awaiting_review', 'fallback_done') %}
+    <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <label for="ai-review-note" style="font-size:12px;">Review Note (required for reject)</label>
+        <input id="ai-review-note" class="br-input" placeholder="Reviewed tone and facts">
+      </div>
+      <div id="ai-action-err" style="font-size:12px;color:var(--br-out);" aria-live="polite"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="br-btn br-btn-primary" id="ai-approve-btn" data-id="{{ selected_job.id }}">
+          {{ 'Approve, create outreach draft for review' if selected_job.job_type in ('outreach_draft', 'followup_draft') else 'Approve & Apply Output' }}
+        </button>
+        <button type="button" class="br-btn" id="ai-reject-btn" data-id="{{ selected_job.id }}">Reject</button>
+      </div>
+    </div>
+    {% endif %}
+    {% else %}
+    <p style="margin:0;color:var(--text-secondary);font-size:13px;">Select a job from the queue to inspect output and approve or reject.</p>
+    {% endif %}
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+
+var qForm = document.getElementById('queue-ai-form');
+if (qForm) {
+  qForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fd = new FormData(qForm);
+    fetch('/ai/api/jobs', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({
+        job_type: fd.get('job_type'),
+        entity_kind: 'lead',
+        entity_id: parseInt(fd.get('entity_id'), 10),
+        process_now: true
+      })
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+}
+
+var appBtn = document.getElementById('ai-approve-btn');
+if (appBtn) {
+  appBtn.addEventListener('click', function () {
+    var raw = document.getElementById('ai-output-editor').value;
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (err) {
+      document.getElementById('ai-action-err').textContent = 'Output must be valid JSON.';
+      return;
+    }
+    fetch('/ai/api/jobs/' + appBtn.dataset.id + '/approve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({
+        output_json: parsed,
+        review_note: document.getElementById('ai-review-note').value
+      })
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          document.getElementById('ai-action-err').textContent = res.d.error || 'Approve failed.';
+          return;
+        }
+        window.location.href = res.d.outreach_draft_id ? '/outreach' : '/ai';
+      });
+  });
+}
+
+var rejBtn = document.getElementById('ai-reject-btn');
+if (rejBtn) {
+  rejBtn.addEventListener('click', function () {
+    fetch('/ai/api/jobs/' + rejBtn.dataset.id + '/reject', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({review_note: document.getElementById('ai-review-note').value})
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          document.getElementById('ai-action-err').textContent = res.d.error || 'Reject failed.';
+          return;
+        }
+        window.location.reload();
+      });
+  });
+}
+</script>
+{% endblock %}

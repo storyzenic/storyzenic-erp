@@ -1,0 +1,266 @@
+{% extends "base.html" %}
+{% block title %}Outreach — {{ app_name }}{% endblock %}
+{% block page_title %}OUTREACH{% endblock %}
+{% block page_sub %}DRAFT REVIEW QUEUE · SEQUENCES · MAILBOXES &amp; DNS HEALTH{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;" role="tablist" aria-label="Outreach sections">
+      <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary outreach-tab" data-panel="panel-drafts">Draft Review ({{ drafts|length }})</button>
+      <button type="button" role="tab" aria-selected="false" class="br-btn outreach-tab" data-panel="panel-sequences">Sequences ({{ sequences|length }})</button>
+      <button type="button" role="tab" aria-selected="false" class="br-btn outreach-tab" data-panel="panel-mailboxes">Mailboxes &amp; DNS ({{ mailboxes|length }})</button>
+    </div>
+    <a href="/outreach/inbox" class="br-btn">Unibox</a>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <span class="br-badge {{ 'ok' if sending_enabled else 'warn' }}">Sender: {{ 'Active' if sending_enabled else 'Paused' }} (Cap {{ global_daily_cap }}/d)</span>
+    {% if can('outreach', 'create') %}
+    <button type="button" class="br-btn br-btn-primary" id="open-new-draft-btn">+ New Draft</button>
+    {% endif %}
+  </div>
+</div>
+
+<!-- Tab 1: Draft Review Queue -->
+<div class="br-card outreach-panel" id="panel-drafts">
+  {% if drafts %}
+  <div style="display:flex;flex-direction:column;gap:10px;">
+    {% for d in drafts %}
+    <div class="sz-draft-row" data-draft-id="{{ d.id }}" style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="br-badge {{ 'ok' if d.status in ('queued', 'sent') else 'bad' if d.status in ('rejected', 'failed') else 'warn' }}" data-draft-status>{{ d.status }}</span>
+          <span class="br-badge">{{ d.origin }}</span>
+          <span class="br-badge">{{ d.channel }}</span>
+          <strong>{{ d.subject or '(no subject)' }}</strong>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);">
+          {% if d.lead_name %}Lead: {{ d.lead_name }}{% endif %}
+          {% if d.contact_email %} &lt;{{ d.contact_email }}&gt;{% endif %}
+        </div>
+      </div>
+      <div style="margin-top:8px;font-size:13px;white-space:pre-wrap;">{{ d.body_text }}</div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        {% if can('outreach', 'approve') and d.status == 'pending_review' %}
+        <button type="button" class="br-btn br-btn-primary draft-approve-btn" data-id="{{ d.id }}">Approve &amp; Queue</button>
+        <button type="button" class="br-btn draft-reject-btn" data-id="{{ d.id }}">Reject</button>
+        {% endif %}
+        {% if can('outreach', 'edit') and d.status not in ('sent', 'rejected', 'cancelled') %}
+        <button type="button" class="br-btn draft-edit-btn" data-id="{{ d.id }}" data-subject="{{ d.subject }}" data-body="{{ d.body_text }}">Edit</button>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p style="margin:0;color:var(--text-secondary);font-size:13px;">No outreach drafts in the queue yet.</p>
+  {% endif %}
+</div>
+
+<!-- Tab 2: Sequences -->
+<div class="br-card outreach-panel" id="panel-sequences" hidden style="overflow-x:auto;">
+  <table class="br-table">
+    <thead>
+      <tr>
+        <th scope="col">Sequence</th>
+        <th scope="col">Trigger</th>
+        <th scope="col">Active Enrollments</th>
+        <th scope="col">Stop Rules</th>
+        <th scope="col">Draft Approval</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sequences %}
+      <tr>
+        <td><strong>{{ s.name }}</strong></td>
+        <td>{{ s.trigger_type }}</td>
+        <td style="font-family:var(--font-mono);">{{ s.active_enrollments }}</td>
+        <td>Reply={{ 'yes' if s.stop_on_reply else 'no' }}, Bounce={{ 'yes' if s.stop_on_bounce else 'no' }}</td>
+        <td>{{ 'Required' if s.require_draft_approval else 'Auto' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" style="color:var(--text-secondary);">No email sequences configured yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<!-- Tab 3: Mailboxes & DNS -->
+<div class="br-card outreach-panel" id="panel-mailboxes" hidden style="overflow-x:auto;">
+  <table class="br-table">
+    <thead>
+      <tr>
+        <th scope="col">Mailbox</th>
+        <th scope="col">Provider</th>
+        <th scope="col">Sent / Daily Cap</th>
+        <th scope="col">Health</th>
+        <th scope="col">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in mailboxes %}
+      <tr>
+        <td><strong>{{ m.email_address }}</strong><div style="font-size:11px;color:var(--text-secondary);">{{ m.sending_domain }}</div></td>
+        <td>{{ m.provider }}</td>
+        <td style="font-family:var(--font-mono);">{{ m.sent_today }} / {{ m.daily_cap }}</td>
+        <td><span class="br-badge {{ 'ok' if m.health == 'healthy' else 'bad' if m.health == 'paused' else 'warn' }}">{{ m.health }}</span></td>
+        <td>
+          {% if can('outreach', 'edit') and m.health != 'paused' %}
+          <button type="button" class="br-btn pause-mailbox-btn" data-id="{{ m.id }}" style="padding:3px 8px;font-size:11px;">Pause</button>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" style="color:var(--text-secondary);">No outreach mailboxes configured yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if dns_checks %}
+  <h3 style="margin:14px 0 8px 0;font-size:13px;">Latest DNS Health Checks</h3>
+  <table class="br-table">
+    <thead>
+      <tr><th scope="col">Domain</th><th scope="col">SPF</th><th scope="col">DKIM</th><th scope="col">DMARC</th><th scope="col">MX</th></tr>
+    </thead>
+    <tbody>
+      {% for dc in dns_checks %}
+      <tr>
+        <td>{{ dc.domain }}</td>
+        <td><span class="br-badge {{ 'ok' if dc.spf_status == 'pass' else 'bad' }}">{{ dc.spf_status }}</span></td>
+        <td><span class="br-badge {{ 'ok' if dc.dkim_status == 'pass' else 'warn' }}">{{ dc.dkim_status }}</span></td>
+        <td><span class="br-badge {{ 'ok' if dc.dmarc_status == 'pass' else 'bad' }}">{{ dc.dmarc_status }}</span></td>
+        <td><span class="br-badge {{ 'ok' if dc.mx_status == 'pass' else 'bad' }}">{{ dc.mx_status }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+
+{% if can('outreach', 'create') %}
+<div class="sz-modal" id="new-draft-modal" hidden>
+  <div class="sz-modal-card">
+    <h3 id="draft-modal-title">Create Outreach Draft</h3>
+    <form id="draft-form" style="display:flex;flex-direction:column;gap:10px;">
+      <input type="hidden" id="draft-edit-id" value="">
+      <div id="draft-lead-wrap">
+        <label for="draft-lead-sel" style="font-size:12px;">Lead (optional)</label>
+        <select id="draft-lead-sel" name="lead_id" class="br-input">
+          <option value="">-- Select Lead --</option>
+          {% for l in leads %}
+          <option value="{{ l.id }}">{{ l.lead_name }} ({{ l.contact_email or 'no email' }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="draft-subj-in" style="font-size:12px;">Subject</label>
+        <input id="draft-subj-in" name="subject" class="br-input" required placeholder="Post-production capacity for your Q4 slate">
+      </div>
+      <div>
+        <label for="draft-body-in" style="font-size:12px;">Body</label>
+        <textarea id="draft-body-in" name="body_text" rows="5" class="br-input" required></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" id="close-draft-modal-btn">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Draft</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+
+document.querySelectorAll('.outreach-tab').forEach(function (tab) {
+  tab.addEventListener('click', function () {
+    document.querySelectorAll('.outreach-tab').forEach(function (t) {
+      t.setAttribute('aria-selected', 'false');
+      t.classList.remove('br-btn-primary');
+    });
+    tab.setAttribute('aria-selected', 'true');
+    tab.classList.add('br-btn-primary');
+    document.querySelectorAll('.outreach-panel').forEach(function (p) { p.hidden = (p.id !== tab.dataset.panel); });
+  });
+});
+
+document.querySelectorAll('.draft-approve-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    fetch('/outreach/api/drafts/' + btn.dataset.id + '/approve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: '{}'
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+});
+
+document.querySelectorAll('.draft-reject-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    fetch('/outreach/api/drafts/' + btn.dataset.id + '/reject', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({reason: 'Rejected in review queue'})
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+});
+
+document.querySelectorAll('.pause-mailbox-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    fetch('/outreach/api/mailboxes/' + btn.dataset.id + '/pause', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: '{}'
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+});
+
+var dModal = document.getElementById('new-draft-modal');
+var openDBtn = document.getElementById('open-new-draft-btn');
+var closeDBtn = document.getElementById('close-draft-modal-btn');
+if (openDBtn && dModal) {
+  openDBtn.addEventListener('click', function () {
+    document.getElementById('draft-edit-id').value = '';
+    document.getElementById('draft-modal-title').textContent = 'Create Outreach Draft';
+    document.getElementById('draft-lead-wrap').hidden = false;
+    document.getElementById('draft-subj-in').value = '';
+    document.getElementById('draft-body-in').value = '';
+    dModal.hidden = false; dModal.classList.add('open');
+  });
+}
+if (closeDBtn && dModal) closeDBtn.addEventListener('click', function () { dModal.hidden = true; dModal.classList.remove('open'); });
+
+document.querySelectorAll('.draft-edit-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    document.getElementById('draft-edit-id').value = btn.dataset.id;
+    document.getElementById('draft-modal-title').textContent = 'Edit Draft #' + btn.dataset.id;
+    document.getElementById('draft-lead-wrap').hidden = true;
+    document.getElementById('draft-subj-in').value = btn.dataset.subject || '';
+    document.getElementById('draft-body-in').value = btn.dataset.body || '';
+    dModal.hidden = false; dModal.classList.add('open');
+  });
+});
+
+var df = document.getElementById('draft-form');
+if (df) {
+  df.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var editId = document.getElementById('draft-edit-id').value;
+    var payload = {
+      subject: document.getElementById('draft-subj-in').value,
+      body_text: document.getElementById('draft-body-in').value
+    };
+    if (!editId) {
+      var lid = document.getElementById('draft-lead-sel').value;
+      if (lid) payload.lead_id = parseInt(lid, 10);
+    }
+    fetch(editId ? '/outreach/api/drafts/' + editId : '/outreach/api/drafts', {
+      method: editId ? 'PATCH' : 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+}
+</script>
+{% endblock %}
