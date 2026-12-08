@@ -215,6 +215,138 @@ MCP_TOOLS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "list_my_work": {
+        "description": "List deliverables, tasks, and subtasks assigned to or scoped for the current token holder.",
+        "module": "production",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 25}}},
+    },
+    "start_timer": {
+        "description": "Start a work timer for the current user on a deliverable or internal task.",
+        "module": "time",
+        "action": "create",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "idempotency_key": {"type": "string"},
+                "deliverable_id": {"type": "integer"},
+                "task_id": {"type": "integer"},
+                "notes": {"type": "string"},
+            },
+        },
+    },
+    "stop_timer": {
+        "description": "Stop the current user's active running work timer.",
+        "module": "time",
+        "action": "create",
+        "inputSchema": {"type": "object", "properties": {"notes": {"type": "string"}}},
+    },
+    "get_attendance_summary": {
+        "description": "Return monthly attendance summary (own or scoped) without salary/pay figures.",
+        "module": "attendance",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"month": {"type": "string"}}},
+    },
+    "submit_late_explanation": {
+        "description": "Submit a late explanation for one of the current user's own late attendance days.",
+        "module": "attendance",
+        "action": "create",
+        "inputSchema": {
+            "type": "object",
+            "required": ["attendance_day_id", "reason_code"],
+            "properties": {
+                "idempotency_key": {"type": "string"},
+                "attendance_day_id": {"type": "integer"},
+                "reason_code": {"type": "string"},
+                "explanation_text": {"type": "string"},
+                "evidence_url": {"type": "string"},
+            },
+        },
+    },
+    "list_overtime_queue": {
+        "description": "List pending overtime candidates for review (read-only; approval is not exposed to MCP).",
+        "module": "attendance",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 25}}},
+    },
+    "get_goals_progress": {
+        "description": "Return hierarchical OKR/goal progress for a goal period.",
+        "module": "goals",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"period_id": {"type": "integer"}}},
+    },
+    "search_organizations": {
+        "description": "Search CRM organizations by name or handle.",
+        "module": "crm",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer", "default": 20}}},
+    },
+    "create_organization": {
+        "description": "Create a CRM organization, or return potential duplicates instead of creating on match.",
+        "module": "crm",
+        "action": "create",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "idempotency_key": {"type": "string"},
+                "name": {"type": "string"},
+                "domain": {"type": "string"},
+                "youtube_handle": {"type": "string"},
+                "niche": {"type": "string"},
+            },
+        },
+    },
+    "get_pipeline_summary": {
+        "description": "Return open sales pipeline counts and weighted USD budget by stage.",
+        "module": "crm",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    "queue_ai_job": {
+        "description": "Queue an AI Command Center job for human review (never sends externally).",
+        "module": "ai",
+        "action": "create",
+        "inputSchema": {
+            "type": "object",
+            "required": ["job_type", "entity_type", "entity_id"],
+            "properties": {
+                "idempotency_key": {"type": "string"},
+                "job_type": {"type": "string"},
+                "entity_type": {"type": "string"},
+                "entity_id": {"type": "integer"},
+                "provider": {"type": "string"},
+            },
+        },
+    },
+    "list_ai_review_queue": {
+        "description": "List AI Command Center jobs currently awaiting human review.",
+        "module": "ai",
+        "action": "view",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 20}}},
+    },
+    "create_outreach_draft": {
+        "description": "Create an outreach draft landing in pending_review (never sends directly).",
+        "module": "outreach",
+        "action": "create",
+        "inputSchema": {
+            "type": "object",
+            "required": ["subject", "body_text"],
+            "properties": {
+                "idempotency_key": {"type": "string"},
+                "lead_id": {"type": "integer"},
+                "contact_id": {"type": "integer"},
+                "subject": {"type": "string"},
+                "body_text": {"type": "string"},
+            },
+        },
+    },
+    "get_time_in_status": {
+        "description": "Return time spent per stage for a deliverable.",
+        "module": "production",
+        "action": "view",
+        "inputSchema": {"type": "object", "required": ["deliverable_id"], "properties": {"deliverable_id": {"type": "integer"}}},
+    },
 }
 
 MCP_READ_ONLY_TOOLS = frozenset(name for name, spec in MCP_TOOLS.items() if spec["action"] == "view")
@@ -312,6 +444,10 @@ def _text(args: dict[str, Any], key: str, max_len: int, default: str = "", keep_
 
 def _page(args: dict[str, Any], default_limit: int, max_limit: int) -> tuple[int, int]:
     return bounded_int(args.get("limit"), 1, max_limit, default=default_limit), bounded_int(args.get("offset"), 0, 100000, default=0)
+
+
+def _pos_int(args: dict[str, Any], key: str) -> int:
+    return bounded_int(args.get(key), 1, 10_000_000)
 
 
 def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
@@ -565,10 +701,235 @@ def _run_mcp_tool(tool_name: str, args: dict[str, Any], user: dict[str, Any]) ->
             ev = cur.fetchone()
         return {"created": True, "event": dict(ev)}
 
+    if tool_name == "list_my_work":
+        from app.work_service import query_work_items
+        limit = min(max(int(args.get("limit") or 25), 1), 100)
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        items = query_work_items(user, {}).get("items", [])
+        deliv_items = [it for it in items if it.get("kind") == "deliverable"]
+        my_tasks = query_all(
+            """
+            SELECT id, title, status, due_on, priority, milestone_id
+            FROM internal_tasks
+            WHERE assignee_employee_id = %s OR created_by = %s
+            ORDER BY due_on ASC NULLS LAST, id DESC LIMIT %s
+            """,
+            (emp["id"] if emp else -1, user["id"], limit),
+        )
+        return {
+            "deliverables": [_wrap_deliverable(d) for d in deliv_items[:limit]],
+            "tasks": [{**t, "title": _untrusted(t.get("title"))} for t in my_tasks],
+        }
+
+    if tool_name == "start_timer":
+        from app.work_service import start_timer
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        if not emp:
+            raise ValueError("Employee record required to track time")
+        did = _pos_int(args, "deliverable_id") if args.get("deliverable_id") is not None else None
+        tid = _pos_int(args, "task_id") if args.get("task_id") is not None else None
+        note = _text(args, "notes", 500)
+        entry = start_timer(emp["id"], user["id"], deliverable_id=did, internal_task_id=tid, note=note)
+        return {"started": True, "time_entry": dict(entry)}
+
+    if tool_name == "stop_timer":
+        from app.work_service import stop_timer
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        if not emp:
+            raise ValueError("Employee record required to track time")
+        note = _text(args, "notes", 500) if args.get("notes") is not None else None
+        entry = stop_timer(emp["id"], user["id"], note=note)
+        return {"stopped": True, "time_entry": dict(entry)}
+
+    if tool_name == "get_attendance_summary":
+        from app.permissions import decide
+        month_raw = _text(args, "month", 10) or today_dhaka().strftime("%Y-%m")
+        m_start = f"{month_raw[:7]}-01"
+        dec = decide(user, "attendance", "view")
+        if dec.scope == "own":
+            rows = query_all(
+                """
+                SELECT ad.work_date, ad.status, ad.late_minutes, ad.effective_channel
+                FROM attendance_days ad
+                JOIN employees e ON e.id = ad.employee_id
+                WHERE e.user_id = %s AND date_trunc('month', ad.work_date) = %s::date
+                ORDER BY ad.work_date DESC LIMIT 40
+                """,
+                (user["id"], m_start),
+            )
+        else:
+            rows = query_all(
+                """
+                SELECT ad.work_date, ad.status, COUNT(*) AS count
+                FROM attendance_days ad
+                WHERE date_trunc('month', ad.work_date) = %s::date
+                GROUP BY ad.work_date, ad.status
+                ORDER BY ad.work_date DESC LIMIT 100
+                """,
+                (m_start,),
+            )
+        return {"month": month_raw[:7], "rows": rows}
+
+    if tool_name == "submit_late_explanation":
+        day_id = _pos_int(args, "attendance_day_id")
+        reason_code = _text(args, "reason_code", 40)
+        valid_codes = {"traffic", "transport", "health", "family", "weather_or_hartal", "client_call", "device_or_channel_issue", "other"}
+        if reason_code not in valid_codes:
+            raise ValueError(f"reason_code must be one of {sorted(valid_codes)}")
+        expl = _text(args, "explanation_text", 2000, keep_newlines=True)
+        if len(expl.strip()) < 10:
+            raise ValueError("explanation_text must be at least 10 characters")
+        ev_url = _text(args, "evidence_url", 500)
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        if not emp:
+            raise PermissionError("Employee record required")
+        day = query_one("SELECT id, employee_id, work_date, status FROM attendance_days WHERE id = %s AND employee_id = %s", (day_id, emp["id"]))
+        if not day:
+            raise ValueError("Own attendance day not found")
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO late_explanations (attendance_day_id, employee_id, work_date, reason_code, reason_text, evidence_url, submitted_by, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                ON CONFLICT DO NOTHING
+                RETURNING id, status, submitted_at
+                """,
+                (day_id, emp["id"], day["work_date"], reason_code, expl, ev_url, user["id"]),
+            )
+            ins = cur.fetchone()
+        if not ins:
+            raise ValueError("Late explanation already exists for this day")
+        return {"submitted": True, "explanation": dict(ins)}
+
+    if tool_name == "list_overtime_queue":
+        from app.permissions import decide
+        if not decide(user, "attendance", "approve").allowed:
+            raise PermissionError("attendance.approve permission required to list overtime queue")
+        limit = min(max(int(args.get("limit") or 25), 1), 100)
+        rows = query_all(
+            """
+            SELECT oc.id, oc.work_date, oc.eligible_minutes AS minutes_overtime, oc.status, oc.kind AS day_type, e.full_name
+            FROM overtime_candidates oc
+            JOIN employees e ON e.id = oc.employee_id
+            WHERE oc.status = 'pending'
+            ORDER BY oc.work_date DESC, oc.id DESC LIMIT %s
+            """,
+            (limit,),
+        )
+        return {"candidates": [{**r, "full_name": _untrusted(r.get("full_name"))} for r in rows]}
+
+    if tool_name == "get_goals_progress":
+        from app.blueprints.goals import _can_see_goal
+        from app.goal_metrics import build_goal_tree
+        pid = _pos_int(args, "period_id") if args.get("period_id") is not None else None
+        if pid is None:
+            p = query_one("SELECT id FROM goal_periods WHERE status = 'active' ORDER BY starts_on DESC LIMIT 1")
+            if not p:
+                return {"period_id": None, "objectives": []}
+            pid = int(p["id"])
+        emp = query_one("SELECT department_id FROM employees WHERE user_id = %s", (user["id"],))
+        dept_id = emp["department_id"] if emp else None
+        goals_rows = query_all("SELECT * FROM goals WHERE period_id = %s ORDER BY id", (pid,))
+        visible_goals = [gr for gr in goals_rows if _can_see_goal(user, gr, dept_id)]
+        gids = [int(x["id"]) for x in visible_goals]
+        krs = query_all("SELECT * FROM goal_key_results WHERE goal_id = ANY(%s) ORDER BY id", (gids,)) if gids else []
+        tree = build_goal_tree(visible_goals, krs)
+        for node in tree:
+            node["title"] = _untrusted(node.get("title"))
+        return {"period_id": pid, "objectives": tree}
+
+    if tool_name == "search_organizations":
+        has_org = (query_one("SELECT to_regclass('public.crm_organizations') AS t") or {}).get("t")
+        if not has_org:
+            return {"organizations": [], "note": "crm_organizations available after Phase 5 migration"}
+        q_str = _text(args, "q", 100)
+        limit = min(max(int(args.get("limit") or 20), 1), 50)
+        like = f"%{q_str}%" if q_str else "%"
+        rows = query_all(
+            "SELECT id, name, domain, youtube_handle, niche, subscriber_tier FROM crm_organizations WHERE name ILIKE %s OR domain ILIKE %s OR youtube_handle ILIKE %s ORDER BY id DESC LIMIT %s",
+            (like, like, like, limit),
+        )
+        return {"organizations": [{**r, "name": _untrusted(r.get("name"))} for r in rows]}
+
+    if tool_name == "create_organization":
+        has_org = (query_one("SELECT to_regclass('public.crm_organizations') AS t") or {}).get("t")
+        if not has_org:
+            raise ValueError("crm_organizations available after Phase 5 migration")
+        from app.crm_service import create_or_find_organization_candidates
+        return create_or_find_organization_candidates(args, user)
+
+    if tool_name == "get_pipeline_summary":
+        from app.permissions import decide
+        dec = decide(user, "crm", "view")
+        if dec.scope == "own":
+            rows = query_all(
+                "SELECT stage, COUNT(*) AS count, COALESCE(SUM(estimated_budget), 0) AS total_budget FROM leads WHERE stage NOT IN ('won', 'lost') AND (owner_id = %s OR owner_id IS NULL) GROUP BY stage",
+                (user["id"],),
+            )
+        else:
+            rows = query_all(
+                "SELECT stage, COUNT(*) AS count, COALESCE(SUM(estimated_budget), 0) AS total_budget FROM leads WHERE stage NOT IN ('won', 'lost') GROUP BY stage"
+            )
+        return {"stages": rows}
+
+    if tool_name == "queue_ai_job":
+        has_ai = (query_one("SELECT to_regclass('public.ai_jobs') AS t") or {}).get("t")
+        if not has_ai:
+            raise ValueError("ai_jobs available after Phase 5 migration")
+        from app.ai_center import enqueue_ai_job
+        job = enqueue_ai_job(
+            job_type=_text(args, "job_type", 60),
+            entity_type=_text(args, "entity_type", 60),
+            entity_id=_pos_int(args, "entity_id"),
+            provider=_text(args, "provider", 40) or None,
+            actor_id=user["id"],
+        )
+        return {"queued": True, "job": dict(job)}
+
+    if tool_name == "list_ai_review_queue":
+        has_ai = (query_one("SELECT to_regclass('public.ai_jobs') AS t") or {}).get("t")
+        if not has_ai:
+            return {"jobs": []}
+        limit = min(max(int(args.get("limit") or 20), 1), 100)
+        rows = query_all("SELECT id, job_type, entity_type, entity_id, provider, status, created_at FROM ai_jobs WHERE status = 'awaiting_review' ORDER BY created_at DESC LIMIT %s", (limit,))
+        return {"jobs": rows}
+
+    if tool_name == "create_outreach_draft":
+        has_od = (query_one("SELECT to_regclass('public.outreach_drafts') AS t") or {}).get("t")
+        if not has_od:
+            raise ValueError("outreach_drafts available after Phase 5 migration")
+        from app.outreach_engine import create_draft_for_review
+        draft = create_draft_for_review(
+            lead_id=_pos_int(args, "lead_id") if args.get("lead_id") is not None else None,
+            contact_id=_pos_int(args, "contact_id") if args.get("contact_id") is not None else None,
+            subject=_text(args, "subject", 200),
+            body_text=_text(args, "body_text", 5000, keep_newlines=True),
+            created_by=user["id"],
+        )
+        return {"created": True, "draft": dict(draft)}
+
+    if tool_name == "get_time_in_status":
+        from app.entity_access import can_access_entity
+        from app.work_service import compute_time_in_status
+        did = _pos_int(args, "deliverable_id")
+        if not can_access_entity(user, "deliverable", did):
+            raise PermissionError("Deliverable out of scope")
+        return {"deliverable_id": did, "stages": compute_time_in_status(did)}
+
     raise KeyError(f"Unknown tool: {tool_name}")
 
 
-IDEMPOTENT_WRITE_TOOLS = frozenset({"attach_deliverable_link", "append_client_style_memory", "log_review_comment", "create_calendar_event"})
+IDEMPOTENT_WRITE_TOOLS = frozenset({
+    "attach_deliverable_link",
+    "append_client_style_memory",
+    "log_review_comment",
+    "create_calendar_event",
+    "start_timer",
+    "submit_late_explanation",
+    "create_organization",
+    "queue_ai_job",
+    "create_outreach_draft",
+})
 
 
 def _idempotency_scope(tok: dict[str, Any], tool: str) -> str:

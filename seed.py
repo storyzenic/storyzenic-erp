@@ -795,6 +795,39 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                         (c1_id, sk, stitle, sorder, isd),
                     )
 
+            cur.execute("SELECT to_regclass('public.goal_periods') AS gp, to_regclass('public.work_templates') AS wt")
+            tcheck = cur.fetchone() or {}
+            if tcheck.get("gp"):
+                cur.execute("SELECT COUNT(*) AS c FROM goal_periods")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO goal_periods (label, starts_on, ends_on, status)
+                        VALUES ('Q4 2026', '2026-10-01', '2026-12-31', 'active')
+                        """
+                    )
+            if tcheck.get("wt"):
+                cur.execute("SELECT COUNT(*) AS c FROM work_templates")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO work_templates (name, project_type, description, is_active, created_by)
+                        VALUES ('YouTube Long-Form Standard', 'retainer_monthly', 'Standard edit + milestone flow', TRUE, %s)
+                        RETURNING id
+                        """,
+                        (user_ids["pm@storyzenic.com"],),
+                    )
+                    wt_id = cur.fetchone()["id"]
+                    cur.execute(
+                        """
+                        INSERT INTO work_template_items (template_id, item_key, item_kind, title, offset_working_days, duration_working_days, depends_on_item_keys, sort_order)
+                        VALUES
+                            (%s, 'cut1', 'deliverable', 'Main Edit Cut', 0, 2, '{}', 10),
+                            (%s, 'final', 'milestone', 'Final Delivery Milestone', 2, 1, '{cut1}', 20)
+                        """,
+                        (wt_id, wt_id),
+                    )
+
             conn.commit()
     from app import create_app
 

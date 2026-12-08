@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}Executive Overview — {{ app_name }}{% endblock %}
+{% block page_title %}EXECUTIVE OVERVIEW{% endblock %}
+{% block page_sub %}LIVE STUDIO COCKPIT · REVENUE, DELIVERY, PIPELINE, ATTENDANCE &amp; GOALS{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
+  {% if show_finance %}
+  <a href="/accounting" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Revenue MTD</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">&#2547; {{ '{:,.0f}'.format(revenue_mtd_bdt or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">View invoices</div>
+  </a>
+  <a href="/accounting?filter=overdue" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">AR Overdue</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;color:{{ 'var(--br-out)' if ar_overdue_count else 'inherit' }};">&#2547; {{ '{:,.0f}'.format(ar_overdue_bdt or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">{{ ar_overdue_count }} open overdue</div>
+  </a>
+  {% endif %}
+
+  {% if show_prod %}
+  <a href="/production" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">On-time delivery</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">{{ '%.1f'|format(on_time_pct or 0) }}%</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">Active SLA health</div>
+  </a>
+  {% endif %}
+
+  {% if show_crm %}
+  <a href="/crm" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Pipeline weighted</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">$ {{ '{:,.0f}'.format(pipeline_weighted or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">{{ pipeline_open_count }} open deals</div>
+  </a>
+  {% endif %}
+
+  {% if show_att %}
+  <a href="/attendance" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Team today</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">{{ team_present }} / {{ team_total }}</div>
+    <div style="font-size:11px;color:{{ 'var(--br-out)' if open_red_flags else 'var(--text-secondary)' }};margin-top:4px;">{{ open_red_flags }} open red flags</div>
+  </a>
+  {% endif %}
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
+  {% if show_goals %}
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Active Goals</h2>
+      <a href="/goals" class="br-btn" style="padding:3px 10px;font-size:11.5px;">All goals</a>
+    </div>
+    {% if goals_summary %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for g_item in goals_summary %}
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span>{{ g_item.title }}</span>
+          <strong style="font-family:var(--font-mono);">{{ g_item.avg_progress or 0 }}%</strong>
+        </div>
+        <div style="height:6px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:4px;">
+          <div style="height:100%;width:{{ [100, [0, (g_item.avg_progress or 0)|int]|max]|min }}%;background:var(--accent);"></div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">No active objectives this period.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if show_prod %}
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Production at risk</h2>
+      <a href="/production" class="br-btn" style="padding:3px 10px;font-size:11.5px;">Open board</a>
+    </div>
+    {% if at_risk_items %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for item in at_risk_items %}
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle);">
+        <span>{{ item.title }}</span>
+        <span class="br-badge {{ 'bad' if item.sla_status == 'overdue' else 'warn' }}">{{ item.sla_status }} · R{{ item.revision_count }}/{{ item.included_revisions }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">All deliverables on track.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Approvals waiting</h2>
+      <a href="/inbox" class="br-btn" style="padding:3px 10px;font-size:11.5px;">My Inbox</a>
+    </div>
+    {% if approvals_waiting %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for ap in approvals_waiting %}
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border);">
+        <span>{{ ap.summary or (ap.entity_type ~ ' #' ~ ap.entity_id) }}</span>
+        <span class="br-badge">{{ ap.action_type }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">No pending approvals.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

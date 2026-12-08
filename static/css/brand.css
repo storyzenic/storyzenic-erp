@@ -469,8 +469,8 @@ html[data-theme="light"] .sz-lockup-dark { display: none !important; }
   height: 17px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--br-out);
-  color: #fff;
+  background: #b91c1c;
+  color: #ffffff;
   font-size: 10px;
   font-weight: 800;
   display: none;

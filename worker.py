@@ -23,12 +23,15 @@ import psycopg
 from app.adapters import process_queued_integration_events, refresh_expiring_oauth_tokens
 from app.approvals import expire_stale_approvals
 from app.audit import push_notification
-from app.automation_engine import process_pending_automation_runs, trigger_automations
+from app.automation_engine import process_pending_automation_runs, run_automation_time_triggers, trigger_automations
 from app.blueprints.attendance import DeviceBusyError, _business_tz, _get_employee_shift, _shift_local_bounds, business_today, recompute_attendance_day
+from app.clickup_sync import run_clickup_reconcile
 from app.db import db_cursor, get_pool, query_all, query_one
+from app.goal_metrics import run_goal_rollups
 from app.logging_config import configure_logging
 from app.settings_engine import get_setting
 from app.utils import UTC_TZ, d2, today_dhaka, utc_now
+from app.work_service import run_time_entry_guard
 
 load_dotenv()
 configure_logging()
@@ -874,11 +877,15 @@ def run_once() -> "TickResult | bool":
         rf_rem = step("red_flag_reminders", run_red_flag_reminders)
         pay_auto = step("payroll_autodraft", run_payroll_autodraft)
         pay_hold = step("payout_hold_escalation", run_payout_hold_escalation)
+        t_guard = step("time_entry_guard", run_time_entry_guard)
+        auto_time = step("automation_time_triggers", run_automation_time_triggers)
         subs = step("subscription_alerts", run_subscription_alerts)
         rets = step("monthly_retainer_drafts", run_monthly_retainer_drafts)
         inv_auto = step("overdue_invoice_automations", run_overdue_invoice_automations)
         auto_q = step("automation_outbox", process_pending_automation_runs)
         int_outbox = step("integration_outbox", process_queued_integration_events)
+        cu_rec = step("clickup_reconcile", run_clickup_reconcile)
+        g_roll = step("goal_rollups", run_goal_rollups)
         oauth_ref = step("oauth_refresh", refresh_expiring_oauth_tokens)
         from app.crm_journey import process_due_email_sequences, resume_pending_campaigns
         cal_sync = step("calendar_sync", run_calendar_sync)
@@ -889,8 +896,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, auto_time=%s, cu_rec=%s, g_roll=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, auto_time, cu_rec, g_roll, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

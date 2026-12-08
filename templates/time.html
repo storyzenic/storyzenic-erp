@@ -1,0 +1,180 @@
+{% extends "base.html" %}
+{% block title %}Time Tracking — {{ app_name }}{% endblock %}
+{% block page_title %}TIME TRACKING{% endblock %}
+{% block page_sub %}LIVE DELIVERABLE &amp; TASK TIMERS · MANUAL TIMESHEETS · BILLABLE AUDIT{% endblock %}
+{% block back_url %}/production{% endblock %}
+
+{% block content %}
+<div class="br-card" style="margin-bottom:14px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <div>
+      <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Active Timer</span>
+      {% if running_timer %}
+      <div id="running-timer-status" style="margin-top:6px;font-size:14px;">
+        <strong>Running:</strong>
+        {% if running_timer.deliverable_id %}Deliverable #{{ running_timer.deliverable_id }}{% elif running_timer.internal_task_id %}Task #{{ running_timer.internal_task_id }}{% endif %}
+        · Started <span class="sz-timer" style="font-family:var(--font-mono);">{{ running_timer.started_at | dhaka }}</span>
+      </div>
+      {% else %}
+      <div id="running-timer-status" style="margin-top:6px;font-size:13px;color:var(--text-secondary);">No timer running. Select a deliverable or task to start tracking.</div>
+      {% endif %}
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      {% if running_timer %}
+      <button type="button" class="br-btn br-btn-danger" id="stop-timer-btn">Stop Timer</button>
+      {% else %}
+      <select id="timer-deliv-select" class="br-input" style="max-width:240px;" aria-label="Deliverable for timer">
+        <option value="">-- Select Deliverable --</option>
+        {% for d in deliverables %}
+        <option value="{{ d.id }}">{{ d.title }}</option>
+        {% endfor %}
+      </select>
+      <select id="timer-task-select" class="br-input" style="max-width:220px;" aria-label="Task for timer">
+        <option value="">-- Or Internal Task --</option>
+        {% for t in tasks %}
+        <option value="{{ t.id }}">{{ t.title }}</option>
+        {% endfor %}
+      </select>
+      <button type="button" class="br-btn br-btn-primary" id="start-timer-btn">Start Timer</button>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="sz-grid-2">
+  <div class="br-card">
+    <h3 style="margin:0 0 12px;font-size:15px;">Log Manual Time Entry</h3>
+    <form id="manual-time-form" class="sz-form-grid">
+      <div class="sz-field">
+        <label>Deliverable (optional)</label>
+        <select class="br-input" name="deliverable_id">
+          <option value="">-- None --</option>
+          {% for d in deliverables %}
+          <option value="{{ d.id }}">{{ d.title }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field">
+        <label>Internal Task (optional)</label>
+        <select class="br-input" name="internal_task_id">
+          <option value="">-- None --</option>
+          {% for t in tasks %}
+          <option value="{{ t.id }}">{{ t.title }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field"><label>Duration (minutes)</label><input class="br-input" type="number" name="duration_minutes" value="30" min="1" max="720" required></div>
+      <div class="sz-field"><label>Billable</label>
+        <select class="br-input" name="is_billable">
+          <option value="true" selected>Billable</option>
+          <option value="false">Internal / Non-billable</option>
+        </select>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;"><label>Notes</label><input class="br-input" name="notes" placeholder="Color grade pass + audio mix"></div>
+      <div style="grid-column:1/-1;"><button type="submit" class="br-btn br-btn-primary">Save Time Entry</button></div>
+    </form>
+  </div>
+
+  <div class="br-card">
+    <h3 style="margin:0 0 12px;font-size:15px;">Recent Time Entries ({{ entries | length }})</h3>
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead><tr><th>Member</th><th>Work Item</th><th>Minutes</th><th>Source</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          {% for e in entries %}
+          <tr>
+            <td>{{ e.employee_name }}</td>
+            <td>{{ e.deliverable_title or e.task_title or 'Studio work' }}<div style="font-size:11px;color:var(--text-secondary);">{{ e.note }}</div></td>
+            <td style="font-family:var(--font-mono);">{{ (e.duration_seconds // 60) ~ 'm' if e.duration_seconds is not none else 'Active' }}</td>
+            <td><span class="br-badge">{{ e.source }}</span></td>
+            <td><span class="br-badge {{ 'danger' if e.status == 'voided' else 'ok' }}">{{ e.status }}</span></td>
+            <td>
+              {% if e.status == 'active' and e.ended_at %}
+              <button type="button" class="br-btn void-entry-btn" data-id="{{ e.id }}" style="padding:3px 8px;font-size:11px;">Void</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="sz-empty">No time entries recorded yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+(function () {
+  var startBtn = document.getElementById('start-timer-btn');
+  if (startBtn) {
+    startBtn.addEventListener('click', function () {
+      var did = document.getElementById('timer-deliv-select').value;
+      var tid = document.getElementById('timer-task-select').value;
+      if (!did && !tid) return window.szToast('Select a deliverable or task first', 'error');
+      window.szFetch('/work/api/timer/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          deliverable_id: did ? Number(did) : null,
+          internal_task_id: tid ? Number(tid) : null
+        })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d.ok) { window.szToast('Timer started'); location.reload(); }
+        else window.szToast(d.error || 'Error', 'error');
+      });
+    });
+  }
+
+  var stopBtn = document.getElementById('stop-timer-btn');
+  if (stopBtn) {
+    stopBtn.addEventListener('click', function () {
+      window.szFetch('/work/api/timer/stop', { method: 'POST', body: '{}' })
+        .then(function (r) { return r.json(); }).then(function (d) {
+          if (d.ok) { window.szToast('Timer stopped'); location.reload(); }
+          else window.szToast(d.error || 'Error', 'error');
+        });
+    });
+  }
+
+  var form = document.getElementById('manual-time-form');
+  if (form) {
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = this;
+      var mins = Math.max(1, Math.min(720, Number(f.duration_minutes.value || 30)));
+      var endDt = new Date();
+      var startDt = new Date(endDt.getTime() - mins * 60000);
+      window.szFetch('/work/api/time-entries', {
+        method: 'POST',
+        body: JSON.stringify({
+          deliverable_id: f.deliverable_id.value ? Number(f.deliverable_id.value) : null,
+          internal_task_id: f.internal_task_id.value ? Number(f.internal_task_id.value) : null,
+          started_at: startDt.toISOString(),
+          ended_at: endDt.toISOString(),
+          is_billable: f.is_billable.value === 'true',
+          note: f.notes.value
+        })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d.ok) { window.szToast('Time logged'); location.reload(); }
+        else window.szToast(d.error || 'Error', 'error');
+      });
+    });
+  }
+
+  document.querySelectorAll('.void-entry-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var reason = prompt('Reason to void this time entry:', 'Duplicate entry');
+      if (!reason) return;
+      window.szFetch('/work/api/time-entries/' + btn.getAttribute('data-id') + '/void', {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d.ok) { window.szToast('Entry voided'); location.reload(); }
+        else window.szToast(d.error || 'Error', 'error');
+      });
+    });
+  });
+})();
+</script>
+{% endblock %}

@@ -96,7 +96,13 @@ def assert_a11y_and_shell_clean(page) -> None:
             const out = await axe.run(document, { runOnly: ['wcag2a', 'wcag2aa', 'wcag21aa'] });
             return out.violations
                 .filter(v => v.impact === 'serious' || v.impact === 'critical')
-                .map(v => ({ id: v.id, impact: v.impact, count: v.nodes.length, help: v.help }));
+                .map(v => ({
+                    id: v.id,
+                    impact: v.impact,
+                    count: v.nodes.length,
+                    help: v.help,
+                    first_node: v.nodes[0] ? { html: v.nodes[0].html, target: v.nodes[0].target, summary: v.nodes[0].failureSummary } : null
+                }));
         }"""
     )
     assert res == [], f"Serious/critical axe-core violations: {res}"

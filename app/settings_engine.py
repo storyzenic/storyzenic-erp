@@ -46,6 +46,8 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_turnaround_hours": {"YouTube Video": 48, "Shorts Pack": 24, "VSL": 72, "Thumbnail": 12},
         "revision_overage_lock": True,
         "sla_pause_on_client_review": True,
+        "wip_limits": {},
+        "clickup_sync_enabled": True,
         "allowed_link_domains": ["drive.google.com", "docs.google.com", "dropbox.com", "frame.io", "youtube.com", "youtu.be", "vimeo.com"],
     },
     "clients": {
@@ -147,6 +149,8 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "categories": ["Workstation", "Camera", "Audio", "Lighting", "Storage NAS", "Display", "Software Seat"],
     },
     "automations": {
+        "v2_enabled": True,
+        "max_chain_depth": 3,
         "max_retries": 3,
         "retry_backoff_minutes": 5,
     },
@@ -289,6 +293,8 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("production", "sla_overdue_percent"),
     ("production", "default_turnaround_hours"),
     ("production", "sla_pause_on_client_review"),
+    ("production", "wip_limits"),
+    ("production", "clickup_sync_enabled"),
     ("clients", "default_payment_terms_days"),
     ("clients", "default_rollover_rule"),
     ("clients", "default_extra_revision_fee"),
@@ -307,6 +313,8 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("helpdesk", "priority_slas_hours"),
     ("assets", "categories"),
     ("clients", "hide_editor_names_default"),
+    ("automations", "v2_enabled"),
+    ("automations", "max_chain_depth"),
     ("automations", "max_retries"),
     ("automations", "retry_backoff_minutes"),
 }
@@ -530,6 +538,8 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("production", "default_turnaround_hours"): _v_str_num_map(50, 1, 2160),
     ("production", "revision_overage_lock"): _v_bool,
     ("production", "sla_pause_on_client_review"): _v_bool,
+    ("production", "wip_limits"): _v_str_num_map(20, 1, 200),
+    ("production", "clickup_sync_enabled"): _v_bool,
     ("production", "allowed_link_domains"): _DOMAIN_LIST,
     ("clients", "default_payment_terms_days"): _v_num(0, 365, True),
     ("clients", "default_rollover_rule"): _v_str(40, _SLUG_RE),
@@ -603,6 +613,8 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("helpdesk", "priority_slas_hours"): _v_str_num_map(4, 1, 2160, _PRIORITY_KEYS),
     ("assets", "categories"): _v_list(50, lambda lbl, v: _v_str(60)(lbl, v)),
     ("clients", "hide_editor_names_default"): _v_bool,
+    ("automations", "v2_enabled"): _v_bool,
+    ("automations", "max_chain_depth"): _v_num(1, 3, True),
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
 }

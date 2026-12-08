@@ -13,6 +13,7 @@ from app.rbac import editor_scope_employee_id, has_permission, is_superadmin_use
 from app.safe_input import bounded_decimal, bounded_int, clean_text, json_body, register_input_error_handlers, validate_asset_link
 from app.settings_engine import get_setting
 from app.utils import d2, utc_now
+from app.work_service import check_or_override_qc_gate, compute_time_in_status, load_holiday_dates, query_work_items
 
 production_bp = Blueprint("production", __name__)
 register_input_error_handlers(production_bp)
@@ -157,6 +158,28 @@ def production_board():
             LIMIT 50
             """
         )
+    active_view = (request.args.get("view") or "board").strip().lower()
+    if active_view not in ("board", "list", "table", "gantt", "calendar"):
+        active_view = "board"
+    saved_view_id = bounded_int(request.args.get("saved"), 1, 10_000_000, default=0) if request.args.get("saved") else None
+    wip_limits = get_setting("production", "wip_limits", {}) or {}
+    saved_views = query_all(
+        """
+        SELECT * FROM saved_views
+        WHERE module_key = 'production'
+          AND (owner_user_id = %s OR visibility = 'everyone' OR (visibility = 'role' AND shared_role_id = %s))
+        ORDER BY is_default_for_owner DESC, id DESC
+        """,
+        (user["id"], user.get("role_id")),
+    )
+    work_bundle = query_work_items(user, {"view": active_view, "include_tasks": active_view != "board"})
+    stage_counts: dict[str, int] = {}
+    for dv in deliverables:
+        stage_counts[dv["stage"]] = stage_counts.get(dv["stage"], 0) + 1
+    work_templates = query_all("SELECT id, name, project_type FROM work_templates WHERE is_active = TRUE ORDER BY id")
+    holidays_list = [h.isoformat() for h in sorted(load_holiday_dates())]
+    time_in_status = compute_time_in_status()
+
     return render_template(
         "production.html",
         stages=STAGES,
@@ -172,6 +195,17 @@ def production_board():
         per_page=per_page,
         total_deliverables=total_deliverables,
         total_pages=total_pages,
+        active_view=active_view,
+        saved_view_id=saved_view_id,
+        saved_views=saved_views,
+        wip_limits=wip_limits,
+        stage_counts=stage_counts,
+        work_items=work_bundle["items"],
+        work_groups=work_bundle["groups"],
+        dependencies=work_bundle["dependencies"],
+        work_templates=work_templates,
+        holidays_list=holidays_list,
+        time_in_status=time_in_status,
     )
 
 
@@ -377,6 +411,7 @@ def execute_stage_transition(
     link_url: str = "",
     version_label: str = "",
     integration_actor: str | None = None,
+    qc_override_reason: str = "",
 ) -> tuple[dict, int]:
     """Perform deliverable stage transition with state machine, RBAC, SLA pause/resume & revision overage guard.
 
@@ -426,12 +461,29 @@ def execute_stage_transition(
         from_stage = locked_d["stage"]
         if integration_actor:
             gate_err_locked = None
-            if from_stage != "client_review" or to_stage != "revisions":
+            if integration_actor == "clickup":
+                pass
+            elif from_stage != "client_review" or to_stage != "revisions":
                 gate_err_locked = ({"error": f"Integration '{integration_actor}' may only request revisions during client_review."}, 409)
         else:
             gate_err_locked = _validate_stage_transition_for_actor(actor, locked_d, from_stage, to_stage)
         if gate_err_locked:
             return gate_err_locked
+        qc_err = check_or_override_qc_gate(cur, locked_d, actor, actor_user_id, from_stage, to_stage, override_reason=qc_override_reason)
+        if qc_err:
+            return qc_err
+        wip_limits = get_setting("production", "wip_limits", {}) or {}
+        if isinstance(wip_limits, dict) and to_stage in wip_limits and to_stage != from_stage:
+            wip_lim = int(wip_limits[to_stage])
+            cur.execute("SELECT COUNT(*) AS c FROM deliverables WHERE stage = %s", (to_stage,))
+            cur_wip = int(cur.fetchone()["c"] or 0)
+            if cur_wip >= wip_lim and not (note or "").strip():
+                return {
+                    "error": f"WIP limit ({cur_wip}/{wip_lim}) reached in '{to_stage}'; provide a note/reason to move into a full column",
+                    "wip_limit_exceeded": True,
+                    "stage": to_stage,
+                    "limit": wip_lim,
+                }, 409
         if lock_overage and from_stage == "revisions" and locked_d["extra_revision_overage_flagged"] and not locked_d["extra_revision_approved"]:
             return {"error": "Revision overage flag active: PM must approve extra revision charge before moving forward."}, 409
 
@@ -555,11 +607,43 @@ def execute_stage_transition(
             cur=cur,
         )
     from app.automation_engine import trigger_automations
+    payload_evt = {
+        "entity_type": "deliverable",
+        "entity_id": deliv_id,
+        "deliverable_id": deliv_id,
+        "title": updated["title"],
+        "from_stage": from_stage,
+        "stage": to_stage,
+        "to_stage": to_stage,
+        "owner_id": proj_meta.get("pm_id"),
+        "deliverable": {
+            "id": deliv_id,
+            "title": updated["title"],
+            "priority": int(updated.get("priority") or 3),
+            "stage": to_stage,
+            "revision_count": new_rev_count,
+        },
+        "project": {"id": updated["project_id"], "pm_id": proj_meta.get("pm_id")},
+    }
     trigger_automations(
         "deliverable.stage_changed",
-        {"entity_type": "deliverable", "entity_id": deliv_id, "deliverable_id": deliv_id, "title": updated["title"], "from_stage": from_stage, "stage": to_stage, "to_stage": to_stage, "owner_id": proj_meta.get("pm_id")},
+        payload_evt,
         idempotency_key_base=f"deliv.stage:{deliv_id}:{to_stage}:{new_rev_count}",
+        previous={"deliverable": {"stage": from_stage}, "stage": from_stage},
     )
+    if overage_triggered:
+        trigger_automations(
+            "deliverable.revision_overage",
+            {**payload_evt, "revision_count": new_rev_count, "included": int(locked_d.get("included_revisions_snapshot") or 0)},
+            idempotency_key_base=f"deliv.overage:{deliv_id}:{new_rev_count}",
+        )
+    if integration_actor != "clickup":
+        try:
+            from app.clickup_sync import enqueue_clickup_push
+            enqueue_clickup_push("deliverable", deliv_id)
+        except Exception:
+            import logging
+            logging.getLogger("storyzenic.production").debug("clickup enqueue skipped", exc_info=True)
     return {"ok": True, "deliverable": updated, "overage_triggered": overage_triggered, "sla_paused_seconds": new_paused_seconds}, 200
 
 
@@ -574,6 +658,7 @@ def api_transition_deliverable(deliv_id: int):
         note=clean_text(data.get("note"), 500),
         link_url=clean_text(data.get("link_url"), 2048, keep_newlines=False),
         version_label=clean_text(data.get("version_label"), 40, keep_newlines=False),
+        qc_override_reason=clean_text(data.get("qc_override_reason") or "", 500),
     )
     return jsonify(payload), code
 
@@ -762,8 +847,27 @@ def api_log_deliverable_hours(deliv_id: int):
             (hrs, deliv_id),
         )
         row = cur.fetchone()
-    if not row:
-        return jsonify({"error": "Deliverable not found"}), 404
+        if not row:
+            return jsonify({"error": "Deliverable not found"}), 404
+        cur.execute("SELECT id FROM employees WHERE user_id = %s", (g.current_user["id"],))
+        emp_r = cur.fetchone()
+        entry_emp_id = emp_r["id"] if emp_r else deliv.get("assigned_editor_id")
+        if entry_emp_id:
+            rem_sec = max(1, int(float(hrs) * 3600))
+            end_ts = utc_now()
+            while rem_sec > 0:
+                seg_sec = min(rem_sec, 16 * 3600)
+                start_ts = end_ts - timedelta(seconds=seg_sec)
+                cur.execute(
+                    """
+                    INSERT INTO time_entries
+                        (employee_id, deliverable_id, started_at, ended_at, source, is_billable, note, status, created_by)
+                    VALUES (%s, %s, %s, %s, 'legacy_log_hours', %s, %s, 'active', %s)
+                    """,
+                    (entry_emp_id, deliv_id, start_ts, end_ts, bool(row.get("is_billable", True)), clean_text(data.get("note") or "Logged hours", 500), g.current_user["id"]),
+                )
+                rem_sec -= seg_sec
+                end_ts = start_ts
     log_audit("deliverable_hours_logged", "deliverable", deliv_id, new_data={"added_hours": str(hrs), "total_logged": str(row["logged_hours"])})
     return jsonify({"ok": True, "deliverable": row})
 

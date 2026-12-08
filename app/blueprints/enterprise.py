@@ -260,6 +260,12 @@ def api_mark_activity_done(activity_id: int):
 @enterprise_bp.route("/automations")
 @require_module("admin", "view")
 def automations_home():
+    from app.automation_engine import (
+        SUPPORTED_ACTIONS_V1,
+        SUPPORTED_ACTIONS_V2,
+        SUPPORTED_TRIGGERS_V1,
+        TRIGGER_FIELD_ALLOWLIST,
+    )
     rules = query_all("SELECT * FROM automation_rules ORDER BY id DESC")
     runs = query_all(
         """
@@ -270,50 +276,247 @@ def automations_home():
         LIMIT 100
         """
     )
+    allowlists = {k: sorted(v) for k, v in TRIGGER_FIELD_ALLOWLIST.items()}
     return render_template(
         "automations.html",
         rules=rules,
         runs=runs,
         triggers=SUPPORTED_TRIGGERS,
         actions=SUPPORTED_ACTIONS,
+        triggers_v1=SUPPORTED_TRIGGERS_V1,
+        actions_v1=SUPPORTED_ACTIONS_V1,
+        actions_v2=SUPPORTED_ACTIONS_V2,
+        trigger_allowlists=allowlists,
     )
 
 
 @enterprise_bp.route("/api/automations/rules", methods=["POST"])
 @require_module("admin", "edit")
 def api_create_automation_rule():
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
-    trig = data.get("trigger_event", "")
-    act = data.get("action_type", "")
-    if not name or trig not in SUPPORTED_TRIGGERS or act not in SUPPORTED_ACTIONS:
-        return jsonify({"error": "Valid name, trigger_event, and action_type required"}), 400
+    from app.automation_engine import validate_v2_rule_document
+    from app.utils import get_json_object
 
-    cond = data.get("condition_json") or {}
-    acfg = data.get("action_config_json") or {}
+    data = get_json_object()
+    name = (data.get("name") or "").strip()
+    trig = (data.get("trigger_event") or "").strip()
+    if not name or not trig:
+        return jsonify({"error": "Valid name and trigger_event required"}), 400
+
+    engine_version = int(data.get("engine_version") or (2 if ("actions" in data or "actions_json" in data) else 1))
+    if engine_version not in (1, 2):
+        return jsonify({"error": "engine_version must be 1 or 2"}), 400
+
+    cond = data.get("condition_json") or data.get("condition") or {}
     warning = ""
-    if act == "webhook_post":
-        hook_url = str((acfg or {}).get("url") or "").strip()
-        parsed_hook = urlparse(hook_url)
-        if parsed_hook.scheme not in ("http", "https") or not parsed_hook.hostname or parsed_hook.username or parsed_hook.password:
-            return jsonify({"error": "webhook_post requires action_config_json.url as an http(s) URL without credentials"}), 400
-        if not (acfg or {}).get("live_http"):
-            warning = "webhook_post without live_http=true only records an event; nothing is delivered"
+
+    if engine_version == 1:
+        act = (data.get("action_type") or "").strip()
+        if trig not in SUPPORTED_TRIGGERS or act not in SUPPORTED_ACTIONS:
+            return jsonify({"error": "Valid name, trigger_event, and action_type required"}), 400
+        acfg = data.get("action_config_json") or {}
+        if act == "webhook_post":
+            hook_url = str((acfg or {}).get("url") or "").strip()
+            parsed_hook = urlparse(hook_url)
+            if parsed_hook.scheme not in ("http", "https") or not parsed_hook.hostname or parsed_hook.username or parsed_hook.password:
+                return jsonify({"error": "webhook_post requires action_config_json.url as an http(s) URL without credentials"}), 400
+            if not (acfg or {}).get("live_http"):
+                warning = "webhook_post without live_http=true only records an event; nothing is delivered"
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO automation_rules
+                    (name, description, trigger_event, condition_json, action_type, action_config_json,
+                     engine_version, is_enabled, created_by, updated_by, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    name,
+                    (data.get("description") or "").strip()[:500],
+                    trig,
+                    Jsonb(cond),
+                    act,
+                    Jsonb(acfg),
+                    bool(data.get("is_enabled", True)),
+                    g.current_user["id"],
+                    g.current_user["id"],
+                    utc_now(),
+                ),
+            )
+            rule = cur.fetchone()
+            log_audit("automation_rule_created", "automation_rule", rule["id"], new_data={"name": name, "trigger": trig, "action": act}, cur=cur)
+        resp = {"ok": True, "rule": rule}
+        if warning:
+            resp["warning"] = warning
+        return jsonify(resp), 201
+
+    # Engine v2 path
+    try:
+        validate_v2_rule_document(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_v2_rule"}), 400
+
+    trig_cfg = data.get("trigger_config_json") or data.get("trigger_config") or {}
+    actions_list = data.get("actions_json") or data.get("actions") or []
+    try:
+        max_rph = int(data.get("max_runs_per_hour", 120))
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_runs_per_hour must be an integer"}), 400
+    if not (1 <= max_rph <= 3600):
+        return jsonify({"error": "max_runs_per_hour must be between 1 and 3600"}), 400
+
+    for step in actions_list:
+        if step.get("type") == "webhook_post":
+            hook_url = str(((step.get("config") or {}).get("url")) or "").strip()
+            parsed_hook = urlparse(hook_url)
+            if parsed_hook.scheme not in ("http", "https") or not parsed_hook.hostname or parsed_hook.username or parsed_hook.password:
+                return jsonify({"error": "webhook_post requires config.url as an http(s) URL without credentials"}), 400
+
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            INSERT INTO automation_rules (name, trigger_event, condition_json, action_type, action_config_json, is_enabled, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO automation_rules
+                (name, description, trigger_event, trigger_config_json, condition_json,
+                 action_type, action_config_json, actions_json, engine_version,
+                 max_runs_per_hour, is_enabled, created_by, updated_by, updated_at)
+            VALUES (%s, %s, %s, %s, %s, NULL, '{}'::jsonb, %s, 2, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (name, trig, Jsonb(cond), act, Jsonb(acfg), bool(data.get("is_enabled", True)), g.current_user["id"]),
+            (
+                name,
+                (data.get("description") or "").strip()[:500],
+                trig,
+                Jsonb(trig_cfg),
+                Jsonb(cond),
+                Jsonb(actions_list),
+                max_rph,
+                bool(data.get("is_enabled", True)),
+                g.current_user["id"],
+                g.current_user["id"],
+                utc_now(),
+            ),
         )
         rule = cur.fetchone()
-    log_audit("automation_rule_created", "automation_rule", rule["id"], new_data={"name": name, "trigger": trig, "action": act})
-    resp = {"ok": True, "rule": rule}
-    if warning:
-        resp["warning"] = warning
-    return jsonify(resp), 201
+        log_audit(
+            "automation_rule_v2_created",
+            "automation_rule",
+            rule["id"],
+            new_data={"name": name, "trigger": trig, "steps": len(actions_list)},
+            cur=cur,
+        )
+    return jsonify({"ok": True, "rule": rule}), 201
+
+
+@enterprise_bp.route("/api/automations/rules/<int:rule_id>", methods=["PATCH"])
+@require_module("admin", "edit")
+def api_update_automation_rule(rule_id: int):
+    from app.automation_engine import validate_v2_rule_document
+    from app.utils import get_json_object
+
+    rule = query_one("SELECT * FROM automation_rules WHERE id = %s", (rule_id,))
+    if not rule:
+        return jsonify({"error": "Rule not found"}), 404
+    data = get_json_object()
+    if int(rule.get("engine_version") or 1) == 2 or "actions_json" in data or "actions" in data:
+        doc = {
+            "trigger_event": data.get("trigger_event") or rule["trigger_event"],
+            "trigger_config_json": data.get("trigger_config_json") or data.get("trigger_config") or rule.get("trigger_config_json") or {},
+            "condition_json": data.get("condition_json") if "condition_json" in data else (data.get("condition") if "condition" in data else (rule.get("condition_json") or {})),
+            "actions_json": data.get("actions_json") or data.get("actions") or rule.get("actions_json") or [],
+        }
+        try:
+            validate_v2_rule_document(doc)
+        except ValueError as exc:
+            return jsonify({"error": str(exc), "code": "invalid_v2_rule"}), 400
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                UPDATE automation_rules
+                   SET name = COALESCE(%s, name),
+                       description = COALESCE(%s, description),
+                       trigger_event = %s,
+                       trigger_config_json = %s,
+                       condition_json = %s,
+                       actions_json = %s,
+                       engine_version = 2,
+                       action_type = NULL,
+                       max_runs_per_hour = COALESCE(%s, max_runs_per_hour),
+                       is_enabled = COALESCE(%s, is_enabled),
+                       updated_by = %s,
+                       updated_at = %s
+                 WHERE id = %s
+                RETURNING *
+                """,
+                (
+                    (data.get("name") or "").strip() or None,
+                    data.get("description") if "description" in data else None,
+                    doc["trigger_event"],
+                    Jsonb(doc["trigger_config_json"]),
+                    Jsonb(doc["condition_json"]),
+                    Jsonb(doc["actions_json"]),
+                    int(data["max_runs_per_hour"]) if "max_runs_per_hour" in data else None,
+                    bool(data["is_enabled"]) if "is_enabled" in data else None,
+                    g.current_user["id"],
+                    utc_now(),
+                    rule_id,
+                ),
+            )
+            updated = cur.fetchone()
+            log_audit("automation_rule_updated", "automation_rule", rule_id, new_data={"trigger": doc["trigger_event"]}, cur=cur)
+        return jsonify({"ok": True, "rule": updated})
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE automation_rules
+               SET name = COALESCE(%s, name),
+                   condition_json = COALESCE(%s, condition_json),
+                   action_config_json = COALESCE(%s, action_config_json),
+                   is_enabled = COALESCE(%s, is_enabled),
+                   updated_by = %s,
+                   updated_at = %s
+             WHERE id = %s
+            RETURNING *
+            """,
+            (
+                (data.get("name") or "").strip() or None,
+                Jsonb(data["condition_json"]) if "condition_json" in data else None,
+                Jsonb(data["action_config_json"]) if "action_config_json" in data else None,
+                bool(data["is_enabled"]) if "is_enabled" in data else None,
+                g.current_user["id"],
+                utc_now(),
+                rule_id,
+            ),
+        )
+        updated = cur.fetchone()
+    return jsonify({"ok": True, "rule": updated})
+
+
+@enterprise_bp.route("/api/automations/rules/<int:rule_id>/test", methods=["POST"])
+@require_module("admin", "edit")
+def api_test_automation_rule(rule_id: int):
+    """Dry-run condition matching and template preview without committing side effects."""
+    from app.automation_engine import matches_condition, _render_template
+    from app.utils import get_json_object
+
+    rule = query_one("SELECT * FROM automation_rules WHERE id = %s", (rule_id,))
+    if not rule:
+        return jsonify({"error": "Rule not found"}), 404
+    data = get_json_object()
+    payload = data.get("payload") or {}
+    previous = data.get("previous")
+    matched = matches_condition(rule.get("condition_json") or {}, payload, previous)
+    previews = []
+    for step in (rule.get("actions_json") or []):
+        cfg = step.get("config") or {}
+        rendered = {}
+        for ck, cv in cfg.items():
+            if isinstance(cv, str) and "{{" in cv:
+                mode = "slack" if step.get("type") in ("notify_slack", "notify_discord") else ("html" if step.get("type") == "send_email" else "plain")
+                rendered[ck] = _render_template(cv, payload, escape_mode=mode)
+            else:
+                rendered[ck] = cv
+        previews.append({"type": step.get("type"), "rendered_config": rendered})
+    return jsonify({"ok": True, "matched": matched, "step_previews": previews})
 
 
 @enterprise_bp.route("/api/automations/rules/<int:rule_id>/toggle", methods=["POST"])
@@ -960,7 +1163,15 @@ def wiki_home():
     q = (request.args.get("q") or "").strip().lower()
     lang = (request.args.get("lang") or "all").strip().lower()
     compare = request.args.get("compare") == "1"
-    all_pages = query_all("SELECT w.*, u.full_name AS editor_name FROM wiki_pages w LEFT JOIN users u ON u.id = w.updated_by ORDER BY w.lang, w.slug")
+    all_pages = query_all(
+        """
+        SELECT w.*, u.full_name AS editor_name
+        FROM wiki_pages w
+        LEFT JOIN users u ON u.id = w.updated_by
+        WHERE w.archived_at IS NULL
+        ORDER BY w.sort_order ASC, w.lang, w.slug
+        """
+    )
     pages = all_pages
     if q:
         pages = [p for p in pages if q in p["title"].lower() or q in p["content_md"].lower() or q in p["category"].lower()]
@@ -968,6 +1179,21 @@ def wiki_home():
         pages = [p for p in pages if p["lang"] == lang]
     selected_slug = (request.args.get("page") or "").strip()
     active_page = next((p for p in pages if p["slug"] == selected_slug), pages[0] if pages else None)
+
+    by_id = {p["id"]: p for p in all_pages}
+    children_map: dict[int | None, list[dict]] = {}
+    for p in pages:
+        pid = p.get("parent_id") if p.get("parent_id") in by_id else None
+        children_map.setdefault(pid, []).append(p)
+    tree_rows: list[dict] = []
+
+    def _walk(pid: int | None, depth: int) -> None:
+        for item in children_map.get(pid, []):
+            tree_rows.append({"page": item, "depth": depth})
+            if depth < 5:
+                _walk(item["id"], depth + 1)
+
+    _walk(None, 0)
 
     from app.markdown_utils import render_sop_markdown
 
@@ -986,10 +1212,26 @@ def wiki_home():
         if paired_page and compare:
             paired_rendered = render_sop_markdown(paired_page["content_md"])
 
+    active_links = []
+    if active_page:
+        active_links = query_all(
+            """
+            SELECT l.*, c.company_name AS client_name
+            FROM wiki_page_links l
+            LEFT JOIN clients c ON c.id = l.client_id
+            WHERE l.page_id = %s
+            ORDER BY l.id
+            """,
+            (active_page["id"],),
+        )
+
     return render_template(
         "wiki.html",
         pages=pages,
+        all_pages=all_pages,
+        tree_rows=tree_rows,
         active_page=active_page,
+        active_links=active_links,
         rendered=rendered,
         paired_page=paired_page,
         paired_rendered=paired_rendered,
@@ -1008,10 +1250,31 @@ def api_preview_wiki_markdown():
     return jsonify({"ok": True, "html": str(res["html"]), "toc": res["toc"], "read_minutes": res["read_minutes"]})
 
 
+def _wiki_subtree_depth(page_id: int) -> int:
+    rows = query_all("SELECT id, parent_id FROM wiki_pages WHERE archived_at IS NULL")
+    children: dict[int, list[int]] = {}
+    for r in rows:
+        if r.get("parent_id"):
+            children.setdefault(int(r["parent_id"]), []).append(int(r["id"]))
+
+    def _height(nid: int, seen: set[int]) -> int:
+        if nid in seen:
+            return 0
+        seen.add(nid)
+        kids = children.get(nid, [])
+        if not kids:
+            return 0
+        return 1 + max(_height(k, seen) for k in kids)
+
+    return _height(page_id, set())
+
+
 @enterprise_bp.route("/wiki/api/pages", methods=["POST"])
 @require_module("wiki", "edit")
 def api_upsert_wiki_page():
-    data = request.get_json(silent=True) or {}
+    from app.utils import get_json_object
+
+    data = get_json_object()
     slug = re.sub(r"[^a-z0-9-]", "-", (data.get("slug") or data.get("title") or "").strip().lower()).strip("-")
     title = (data.get("title") or "").strip()
     content_md = (data.get("content_md") or "").strip()
@@ -1020,26 +1283,131 @@ def api_upsert_wiki_page():
     lang = data.get("lang", "en")
     if lang not in ("en", "bn", "bilingual"):
         lang = "en"
-    with db_cursor(commit=True) as cur:
-        cur.execute(
+
+    parent_id = data.get("parent_id")
+    if parent_id in ("", None, 0, "0"):
+        parent_id = None
+    else:
+        try:
+            parent_id = int(parent_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid parent_id"}), 400
+
+    sort_order = int(data.get("sort_order") or 100)
+    archived = data.get("archived")
+
+    existing = query_one("SELECT id FROM wiki_pages WHERE slug = %s", (slug,))
+    if parent_id is not None:
+        if existing and parent_id == int(existing["id"]):
+            return jsonify({"error": "Wiki page cannot be its own parent"}), 400
+        anc_row = query_one(
             """
-            INSERT INTO wiki_pages (slug, title, category, lang, content_md, version, updated_by, updated_at)
-            VALUES (%s, %s, %s, %s, %s, 1, %s, %s)
-            ON CONFLICT (slug) DO UPDATE SET
-                title = EXCLUDED.title,
-                category = EXCLUDED.category,
-                lang = EXCLUDED.lang,
-                content_md = EXCLUDED.content_md,
-                version = wiki_pages.version + 1,
-                updated_by = EXCLUDED.updated_by,
-                updated_at = EXCLUDED.updated_at
-            RETURNING *
+            WITH RECURSIVE up(id, parent_id, depth) AS (
+                SELECT id, parent_id, 1 FROM wiki_pages WHERE id = %s
+                UNION ALL
+                SELECT w.id, w.parent_id, up.depth + 1
+                FROM wiki_pages w JOIN up ON w.id = up.parent_id
+                WHERE up.depth < 12
+            )
+            SELECT COUNT(*) AS hits, COALESCE(MAX(depth), 0) AS max_d,
+                   BOOL_OR(id = %s) AS has_loop
+            FROM up
             """,
-            (slug, title, (data.get("category") or "SOP").strip(), lang, content_md, g.current_user["id"], utc_now()),
+            (parent_id, int(existing["id"]) if existing else -1),
         )
-        page = cur.fetchone()
-    log_audit("wiki_page_saved", "wiki_page", page["id"], new_data={"slug": slug, "version": page["version"]})
+        if not anc_row or int(anc_row["hits"] or 0) == 0:
+            return jsonify({"error": "Parent page not found"}), 404
+        if anc_row.get("has_loop"):
+            return jsonify({"error": "Wiki page cannot be its own ancestor"}), 400
+        subtree_h = _wiki_subtree_depth(int(existing["id"])) if existing else 0
+        if int(anc_row["max_d"] or 0) + 1 + subtree_h > 5:
+            return jsonify({"error": "Wiki nesting is limited to 5 levels"}), 400
+
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO wiki_pages (slug, title, category, lang, content_md, parent_id, sort_order, archived_at, version, updated_by, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                ON CONFLICT (slug) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    category = EXCLUDED.category,
+                    lang = EXCLUDED.lang,
+                    content_md = EXCLUDED.content_md,
+                    parent_id = EXCLUDED.parent_id,
+                    sort_order = EXCLUDED.sort_order,
+                    archived_at = CASE
+                        WHEN %s IS TRUE THEN NOW()
+                        WHEN %s IS FALSE THEN NULL
+                        ELSE wiki_pages.archived_at
+                    END,
+                    version = wiki_pages.version + 1,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING *
+                """,
+                (
+                    slug,
+                    title,
+                    (data.get("category") or "SOP").strip(),
+                    lang,
+                    content_md,
+                    parent_id,
+                    sort_order,
+                    utc_now() if archived is True else None,
+                    g.current_user["id"],
+                    utc_now(),
+                    True if archived is True else None,
+                    False if archived is False else None,
+                ),
+            )
+            page = cur.fetchone()
+            if "links" in data and isinstance(data["links"], list):
+                cur.execute("DELETE FROM wiki_page_links WHERE page_id = %s", (page["id"],))
+                for lnk in data["links"]:
+                    if not isinstance(lnk, dict):
+                        continue
+                    dt = (lnk.get("deliverable_type") or "").strip() or None
+                    cid = int(lnk["client_id"]) if lnk.get("client_id") else None
+                    sk = (lnk.get("stage_key") or "").strip() or None
+                    if dt or cid or sk:
+                        cur.execute(
+                            "INSERT INTO wiki_page_links (page_id, deliverable_type, client_id, stage_key) VALUES (%s, %s, %s, %s)",
+                            (page["id"], dt, cid, sk),
+                        )
+            log_audit("wiki_page_saved", "wiki_page", page["id"], new_data={"slug": slug, "version": page["version"], "parent_id": parent_id}, cur=cur)
+    except Exception as exc:
+        msg = str(exc)
+        if "Wiki" in msg or "ancestor" in msg or "5 levels" in msg:
+            return jsonify({"error": msg}), 400
+        raise
     return jsonify({"ok": True, "page": page}), 201
+
+
+@enterprise_bp.route("/wiki/api/context-links")
+@require_module("wiki", "view")
+def api_wiki_context_links():
+    dtype = (request.args.get("deliverable_type") or "").strip() or None
+    stage_key = (request.args.get("stage_key") or "").strip() or None
+    client_raw = (request.args.get("client_id") or "").strip()
+    client_id = int(client_raw) if client_raw.isdigit() else None
+    rows = query_all(
+        """
+        SELECT DISTINCT w.id, w.slug, w.title, w.category, w.lang
+        FROM wiki_page_links l
+        JOIN wiki_pages w ON w.id = l.page_id
+        WHERE w.archived_at IS NULL
+          AND (
+              (%s IS NOT NULL AND l.deliverable_type = %s)
+              OR (%s IS NOT NULL AND l.client_id = %s)
+              OR (%s IS NOT NULL AND l.stage_key = %s)
+          )
+        ORDER BY w.title
+        LIMIT 25
+        """,
+        (dtype, dtype, client_id, client_id, stage_key, stage_key),
+    )
+    return jsonify({"ok": True, "pages": rows})
 
 
 # ---------------------------------------------------------------------------

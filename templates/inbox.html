@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}My Inbox — {{ app_name }}{% endblock %}
+{% block page_title %}MY INBOX{% endblock %}
+{% block page_sub %}PERSONAL TRIAGE QUEUE · APPROVALS, MENTIONS &amp; ALERTS{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <div style="display:flex;gap:6px;flex-wrap:wrap;" role="tablist" aria-label="Inbox filter">
+    <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary inbox-filter" data-kind="all">All ({{ items|length }})</button>
+    <button type="button" role="tab" aria-selected="false" class="br-btn inbox-filter" data-kind="approval">Approvals</button>
+    <button type="button" role="tab" aria-selected="false" class="br-btn inbox-filter" data-kind="notification">Notifications</button>
+    <button type="button" role="tab" aria-selected="false" class="br-btn inbox-filter" data-kind="mention">Mentions</button>
+  </div>
+  <button type="button" class="br-btn" id="inbox-mark-all-btn">Mark notifications read</button>
+</div>
+
+<div class="br-card">
+  {% if items %}
+  <div id="inbox-list" style="display:flex;flex-direction:column;gap:8px;">
+    {% for it in items %}
+    <div class="inbox-row" data-kind="{{ it.kind }}" style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap;">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="br-badge {{ 'danger' if it.severity == 'danger' else 'warn' if it.severity == 'warn' else '' }}">{{ it.kind|replace('_', ' ')|upper }}</span>
+          <strong style="font-size:13px;">{{ it.title }}</strong>
+        </div>
+        {% if it.meta %}
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">{{ it.meta }}</div>
+        {% endif %}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="font-size:11px;color:var(--text-secondary);font-family:var(--font-mono);">{{ (it.created_at or '')[:16]|replace('T', ' ') }}</span>
+        <a href="{{ it.href }}" class="br-btn" style="padding:4px 10px;font-size:12px;">Open</a>
+        {% if it.notification_id %}
+        <button type="button" class="br-btn notif-read-btn" data-notif-id="{{ it.notification_id }}" style="padding:4px 8px;font-size:11px;">Done</button>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p style="margin:0;color:var(--text-secondary);font-size:13px;">Inbox clear. Nothing waiting for your action right now.</p>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce }}">
+(function(){
+  var csrfEl = document.querySelector('meta[name="csrf-token"]');
+  var csrf = csrfEl ? csrfEl.getAttribute('content') : '';
+
+  document.querySelectorAll('.inbox-filter').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var kind = btn.getAttribute('data-kind');
+      document.querySelectorAll('.inbox-filter').forEach(function(b){ b.classList.remove('br-btn-primary'); });
+      btn.classList.add('br-btn-primary');
+      document.querySelectorAll('.inbox-row').forEach(function(row){
+        var rk = row.getAttribute('data-kind');
+        row.style.display = (kind === 'all' || rk === kind) ? 'flex' : 'none';
+      });
+    });
+  });
+
+  function markRead(payload, onDone) {
+    fetch('/inbox/api/notifications/read', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+      body: JSON.stringify(payload)
+    }).then(function(r){ return r.json(); }).then(function(res){
+      if (res && res.ok && onDone) onDone();
+    });
+  }
+
+  var markAllBtn = document.getElementById('inbox-mark-all-btn');
+  if (markAllBtn) {
+    markAllBtn.addEventListener('click', function(){
+      markRead({all: true}, function(){ window.location.reload(); });
+    });
+  }
+
+  document.querySelectorAll('.notif-read-btn').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var nid = parseInt(btn.getAttribute('data-notif-id'), 10);
+      markRead({ids: [nid]}, function(){
+        var row = btn.closest('.inbox-row');
+        if (row) row.remove();
+      });
+    });
+  });
+})();
+</script>
+{% endblock %}

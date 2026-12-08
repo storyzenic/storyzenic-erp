@@ -44,6 +44,8 @@ PUBLIC_OR_SESSION_ENDPOINTS = frozenset(
         "integrations.review_webhook",
         "integrations.framer_webhook",
         "integrations.attendance_push",
+        "integrations.webhook_clickup_events",
+        "integrations.webhook_generic_inbound",
         "mcp.mcp_rpc",
         "settings_hub.settings_home",
         "settings_hub.settings_export_json",
@@ -78,6 +80,11 @@ RECENT_AUTH_REQUIRED_PATHS = frozenset(
         ("POST", "/payroll/api/runs/<int:run_id>/rebuild"),
         ("POST", "/payroll/api/runs/<int:run_id>/verify"),
         ("POST", "/payroll/api/holds/<int:hold_id>/pay"),
+        # Phase 4 R routes
+        ("POST", "/integrations/api/inbound-webhooks"),
+        ("POST", "/integrations/api/inbound-webhooks/<int:ep_id>/rotate"),
+        ("POST", "/integrations/api/clickup/bindings"),
+        ("PATCH", "/integrations/api/clickup/bindings/<int:binding_id>"),
     }
 )
 

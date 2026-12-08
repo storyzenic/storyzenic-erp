@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import base64
+import hmac
 import hashlib
 import ipaddress
 import json
@@ -10,6 +11,8 @@ import logging
 import os
 import re
 import secrets
+import time
+from typing import Any
 from urllib.parse import urlencode
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, url_for
@@ -34,8 +37,8 @@ from app.adapters import (
     webhook_secret_for,
 )
 from app.audit import log_audit
-from app.auth import verify_reauth_password
-from app.crypto_vault import CredentialDecryptionError, decrypt_credentials_strict
+from app.auth import require_recent_auth, verify_reauth_password
+from app.crypto_vault import CredentialDecryptionError, decrypt_credentials, decrypt_credentials_strict, encrypt_credentials, encrypt_sensitive_field
 from app.db import db_cursor, query_all, query_one
 from app.mcp_server import MCP_READ_ONLY_TOOLS, MCP_TOOLS, generate_mcp_token
 from app.plugin_registry import ALLOWLISTED_HANDLERS, execute_plugin
@@ -1083,3 +1086,276 @@ def webhook_telegram_events():
                 (f"tg-att:{ins['id']}", Jsonb({"telegram_user_id": ev["external_subject"], "text": msg})),
             )
     return jsonify({"ok": True, "recorded": recorded}), 200
+
+
+@integrations_bp.route("/api/v1/webhooks/clickup/<int:binding_id>", methods=["POST"])
+def webhook_clickup_events(binding_id: int):
+    """ClickUp two-way sync inbound webhook (HMAC X-Signature verified, 400 on failure)."""
+    from app.clickup_sync import handle_clickup_webhook
+
+    raw_body = request.get_data() or b""
+    payload, code = handle_clickup_webhook(
+        binding_id,
+        raw_body,
+        request.headers.get("X-Signature"),
+        source_ip=request.remote_addr or "unknown",
+    )
+    return jsonify(payload), code
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings", methods=["GET"])
+@require_module("integrations", "view")
+def api_list_clickup_bindings():
+    rows = query_all("SELECT id, clickup_list_id, project_id, status_map_json, field_map_json, direction, conflict_policy, webhook_id, is_enabled, last_full_sync_at, created_at FROM clickup_list_bindings ORDER BY id DESC")
+    return jsonify({"ok": True, "bindings": rows})
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings", methods=["POST"])
+@require_module("integrations", "manage_settings")
+@require_recent_auth
+def api_create_clickup_binding():
+    data = json_body()
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    if not list_id:
+        return jsonify({"error": "clickup_list_id required"}), 400
+    proj_id = bounded_int(data["project_id"], 1, 10_000_000) if data.get("project_id") else None
+    status_map = data.get("status_map_json") or {}
+    field_map = data.get("field_map_json") or {}
+    direction = (data.get("direction") or "two_way").strip()
+    if direction not in ("pull_only", "push_only", "two_way"):
+        return jsonify({"error": "Invalid direction"}), 400
+    policy = (data.get("conflict_policy") or "erp_wins").strip()
+    if policy not in ("erp_wins", "clickup_wins", "manual"):
+        return jsonify({"error": "Invalid conflict_policy"}), 400
+    raw_secret = (data.get("webhook_secret") or secrets.token_urlsafe(24)).strip()
+    enc_secret = encrypt_sensitive_field(raw_secret, force=True)
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO clickup_list_bindings
+                (clickup_list_id, project_id, status_map_json, field_map_json, direction, conflict_policy, webhook_id, webhook_secret_encrypted, is_enabled, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, clickup_list_id, project_id, direction, conflict_policy, is_enabled, created_at
+            """,
+            (list_id, proj_id, Jsonb(status_map), Jsonb(field_map), direction, policy, clean_text(data.get("webhook_id") or "", 80), enc_secret, bool(data.get("is_enabled", True)), g.current_user["id"]),
+        )
+        b = cur.fetchone()
+    log_audit("clickup_binding_created", "clickup_list_binding", b["id"], new_data={"clickup_list_id": list_id, "project_id": proj_id})
+    return jsonify({"ok": True, "binding": b, "webhook_secret": raw_secret}), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings/<int:binding_id>", methods=["PATCH"])
+@require_module("integrations", "manage_settings")
+@require_recent_auth
+def api_update_clickup_binding(binding_id: int):
+    existing = query_one("SELECT id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+    if not existing:
+        return jsonify({"error": "Binding not found"}), 404
+    data = json_body()
+    direction = data.get("direction")
+    if direction is not None and direction not in ("pull_only", "push_only", "two_way"):
+        return jsonify({"error": "Invalid direction"}), 400
+    policy = data.get("conflict_policy")
+    if policy is not None and policy not in ("erp_wins", "clickup_wins", "manual"):
+        return jsonify({"error": "Invalid conflict_policy"}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE clickup_list_bindings
+               SET status_map_json = COALESCE(%s, status_map_json),
+                   field_map_json = COALESCE(%s, field_map_json),
+                   direction = COALESCE(%s, direction),
+                   conflict_policy = COALESCE(%s, conflict_policy),
+                   is_enabled = COALESCE(%s, is_enabled)
+             WHERE id = %s
+            RETURNING id, clickup_list_id, project_id, direction, conflict_policy, is_enabled
+            """,
+            (
+                Jsonb(data["status_map_json"]) if "status_map_json" in data else None,
+                Jsonb(data["field_map_json"]) if "field_map_json" in data else None,
+                direction,
+                policy,
+                bool(data["is_enabled"]) if "is_enabled" in data else None,
+                binding_id,
+            ),
+        )
+        b = cur.fetchone()
+    log_audit("clickup_binding_updated", "clickup_list_binding", binding_id, new_data={"is_enabled": b["is_enabled"]})
+    return jsonify({"ok": True, "binding": b})
+
+
+def _validate_webhook_schema(body: Any, schema: dict[str, Any]) -> str | None:
+    if not isinstance(body, dict):
+        return "JSON payload must be an object"
+    if not schema:
+        return None
+    if schema.get("type") and schema["type"] != "object":
+        return "Schema root type mismatch"
+    for req_key in schema.get("required") or []:
+        if req_key not in body:
+            return f"Missing required property '{req_key}'"
+    props = schema.get("properties") or {}
+    for k, rule in props.items():
+        if k not in body or not isinstance(rule, dict):
+            continue
+        val = body[k]
+        tname = rule.get("type")
+        if tname == "string" and not isinstance(val, str):
+            return f"Property '{k}' must be string"
+        if tname == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            return f"Property '{k}' must be integer"
+        if tname == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+            return f"Property '{k}' must be number"
+        if tname == "boolean" and not isinstance(val, bool):
+            return f"Property '{k}' must be boolean"
+        if "maxLength" in rule and isinstance(val, str) and len(val) > int(rule["maxLength"]):
+            return f"Property '{k}' exceeds maxLength {rule['maxLength']}"
+        if "enum" in rule and val not in rule["enum"]:
+            return f"Property '{k}' not in enum"
+    return None
+
+
+@integrations_bp.route("/api/v1/webhooks/in/<slug>", methods=["POST"])
+def webhook_generic_inbound(slug: str):
+    """Generic HMAC-SHA256 inbound webhook endpoint firing webhook.received (Section 4.3.5)."""
+    ep = query_one("SELECT * FROM inbound_webhook_endpoints WHERE slug = %s AND is_enabled = TRUE", (slug,))
+    if not ep:
+        return jsonify({"error": "Webhook endpoint not found or disabled"}), 404
+
+    raw_body = request.get_data() or b""
+    content_len = request.content_length if request.content_length is not None else len(raw_body)
+    if content_len > int(ep["max_body_bytes"]) or len(raw_body) > int(ep["max_body_bytes"]):
+        return jsonify({"error": "Payload exceeds max_body_bytes"}), 413
+
+    cidrs = ep.get("allowed_cidrs") or []
+    if cidrs:
+        remote_ip_str = (request.remote_addr or "").strip()
+        try:
+            addr = ipaddress.ip_address(remote_ip_str)
+            allowed = any(addr in ipaddress.ip_network(str(c), strict=False) for c in cidrs)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            return jsonify({"error": "Source IP outside allowed_cidrs"}), 403
+
+    ts_raw = request.headers.get("X-SZ-Timestamp", "").strip()
+    try:
+        ts_val = int(ts_raw)
+    except ValueError:
+        return jsonify({"error": "Missing or invalid X-SZ-Timestamp"}), 401
+    if abs(int(time.time()) - ts_val) > int(ep["replay_window_seconds"]):
+        return jsonify({"error": "Timestamp outside replay window"}), 401
+
+    sig_hdr = request.headers.get("X-SZ-Signature", "").strip()
+    if not sig_hdr.startswith("v1="):
+        return jsonify({"error": "Missing or malformed X-SZ-Signature"}), 401
+    provided_hex = sig_hdr[3:].lower()
+    sec_map = decrypt_credentials(ep["secret_encrypted"])
+    candidate_secrets = []
+    if sec_map.get("current"):
+        candidate_secrets.append(sec_map["current"])
+    if sec_map.get("previous") and sec_map.get("previous_expires_at"):
+        try:
+            exp = datetime_from_iso(sec_map["previous_expires_at"])
+            if exp >= utc_now():
+                candidate_secrets.append(sec_map["previous"])
+        except ValueError:
+            logger.debug("Invalid previous_expires_at on inbound webhook %s", slug)
+    signed_msg = f"{ts_val}.".encode("utf-8") + raw_body
+    sig_valid = any(
+        hmac.compare_digest(hmac.new(sec.encode("utf-8"), signed_msg, hashlib.sha256).hexdigest().lower(), provided_hex)
+        for sec in candidate_secrets
+    )
+    if not sig_valid:
+        return jsonify({"error": "Invalid HMAC signature"}), 401
+
+    event_id = clean_text(request.headers.get("X-SZ-Event-Id") or "", 120, keep_newlines=False)
+    if not event_id:
+        return jsonify({"error": "X-SZ-Event-Id header required"}), 400
+    idem_key = f"in:{slug}:{event_id}"
+
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return jsonify({"error": "Invalid JSON body"}), 422
+    schema_err = _validate_webhook_schema(body, ep.get("payload_schema_json") or {})
+    if schema_err:
+        return jsonify({"error": schema_err}), 422
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
+            VALUES ('inbound_webhook', %s, 'webhook.received', %s)
+            ON CONFLICT (provider, idempotency_key) DO NOTHING
+            RETURNING id
+            """,
+            (idem_key, Jsonb({"slug": slug})),
+        )
+        if not cur.fetchone():
+            return jsonify({"ok": True, "duplicate": True}), 200
+        cur.execute("UPDATE inbound_webhook_endpoints SET last_received_at = NOW() WHERE id = %s", (ep["id"],))
+
+    from app.automation_engine import trigger_automations
+    run_ids = trigger_automations(
+        "webhook.received",
+        {"endpoint_slug": slug, "body": body},
+        idempotency_key_base=idem_key,
+    )
+    return jsonify({"ok": True, "event_id": event_id, "automation_runs": run_ids}), 202
+
+
+def datetime_from_iso(raw: str):
+    from datetime import datetime
+    return datetime.fromisoformat(raw)
+
+
+@integrations_bp.route("/integrations/api/inbound-webhooks", methods=["GET", "POST"])
+@require_module("admin", "manage_settings")
+@require_recent_auth
+def api_manage_inbound_webhooks():
+    if request.method == "GET":
+        rows = query_all("SELECT id, slug, label, replay_window_seconds, max_body_bytes, payload_schema_json, is_enabled, last_received_at, rotated_at, created_at FROM inbound_webhook_endpoints ORDER BY id DESC")
+        return jsonify({"ok": True, "endpoints": rows})
+    data = json_body()
+    label = clean_text(data.get("label"), 120, keep_newlines=False)
+    slug = (data.get("slug") or f"wh-{secrets.token_hex(8)}").strip().lower()
+    if not re.fullmatch(r"^[a-z0-9-]{16,64}$", slug) or not label:
+        return jsonify({"error": "Valid label and 16-64 char slug required"}), 400
+    raw_secret = secrets.token_urlsafe(32)
+    enc = encrypt_credentials({"current": raw_secret})
+    replay_win = bounded_int(data.get("replay_window_seconds", 300), 30, 900)
+    max_bytes = bounded_int(data.get("max_body_bytes", 65536), 1024, 262144)
+    cidrs = data.get("allowed_cidrs") or []
+    schema = data.get("payload_schema_json") or {}
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO inbound_webhook_endpoints
+                (slug, label, secret_encrypted, replay_window_seconds, allowed_cidrs, max_body_bytes, payload_schema_json, is_enabled, created_by)
+            VALUES (%s, %s, %s, %s, %s::cidr[], %s, %s, %s, %s)
+            RETURNING id, slug, label, replay_window_seconds, max_body_bytes, is_enabled, created_at
+            """,
+            (slug, label, enc, replay_win, cidrs, max_bytes, Jsonb(schema), bool(data.get("is_enabled", True)), g.current_user["id"]),
+        )
+        ep = cur.fetchone()
+    log_audit("inbound_webhook_created", "inbound_webhook_endpoint", ep["id"], new_data={"slug": slug})
+    return jsonify({"ok": True, "endpoint": ep, "secret": raw_secret}), 201
+
+
+@integrations_bp.route("/integrations/api/inbound-webhooks/<int:ep_id>/rotate", methods=["POST"])
+@require_module("admin", "manage_settings")
+@require_recent_auth
+def api_rotate_inbound_webhook(ep_id: int):
+    ep = query_one("SELECT * FROM inbound_webhook_endpoints WHERE id = %s", (ep_id,))
+    if not ep:
+        return jsonify({"error": "Endpoint not found"}), 404
+    cur_map = decrypt_credentials(ep["secret_encrypted"])
+    old_sec = cur_map.get("current", "")
+    new_sec = secrets.token_urlsafe(32)
+    exp = (utc_now() + timedelta(hours=24)).isoformat()
+    enc = encrypt_credentials({"current": new_sec, "previous": old_sec, "previous_expires_at": exp})
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE inbound_webhook_endpoints SET secret_encrypted = %s, rotated_at = NOW() WHERE id = %s", (enc, ep_id))
+    log_audit("inbound_webhook_rotated", "inbound_webhook_endpoint", ep_id)
+    return jsonify({"ok": True, "secret": new_sec, "previous_valid_until": exp})

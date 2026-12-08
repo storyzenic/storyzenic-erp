@@ -384,6 +384,10 @@ def api_command_search():
 
     actions_pool = [
         ("New Task / Deliverable", "production", "create", "/production"),
+        ("Start / Stop Timer", "time", "create", "/time"),
+        ("My Inbox Triage", "inbox", "view", "/inbox"),
+        ("Goals & OKRs", "goals", "view", "/goals"),
+        ("Executive Overview", "overview", "view", "/overview"),
         ("Check In / Attendance", "attendance", "create", "/attendance"),
         ("People Directory", "people", "view", "/people"),
         ("Role Builder", "settings", "manage_settings", "/settings/roles"),
@@ -918,3 +922,350 @@ def api_admin_deactivate_user(uid: int):
         revoke_user_sessions(cur, uid)
         log_audit("user_deactivated", "user", uid, new_data={"status": "inactive", "tokens_revoked": True}, cur=cur)
     return jsonify({"ok": True, "user_id": uid, "status": "inactive", "tokens_revoked": True})
+
+
+# ---------------------------------------------------------------------------
+# My Inbox (/inbox, /inbox/api/items, /inbox/api/notifications/read)
+# ---------------------------------------------------------------------------
+def _encode_inbox_cursor(created_at_iso: str, item_key: str) -> str:
+    import base64
+    raw = f"{created_at_iso}|{item_key}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_inbox_cursor(cursor: str) -> tuple[str, str] | None:
+    import base64
+    if not cursor:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        ts_str, item_key = raw.split("|", 1)
+        return ts_str, item_key
+    except Exception:
+        return None
+
+
+def _collect_inbox_items(user: dict) -> list[dict]:
+    """Build personal triage inbox filtered strictly by decide() and dual-control rules."""
+    from app.approvals import APPROVAL_ENTITY_MODULE
+    from app.blueprints.enterprise import _CHATTER_ENTITY_MODULE
+
+    uid = int(user["id"])
+    items: list[dict] = []
+
+    def _ts_str(val) -> str:
+        if hasattr(val, "isoformat"):
+            return val.isoformat()
+        return str(val or "")
+
+    # 1. Pending approvals the user can decide (never maker's own request)
+    app_rows = query_all(
+        """
+        SELECT a.id, a.entity_type, a.entity_id, a.reason AS summary, a.action_type, a.creator_id, a.created_at,
+               u.full_name AS requester_name
+        FROM approvals a
+        LEFT JOIN users u ON u.id = a.creator_id
+        WHERE a.status = 'pending' AND a.creator_id <> %s
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT 80
+        """,
+        (uid,),
+    )
+    for row in app_rows:
+        mod = APPROVAL_ENTITY_MODULE.get(row["entity_type"])
+        if not mod or not decide(user, mod, "approve").allowed:
+            continue
+        if row["entity_id"] and not can_access_entity(user, row["entity_type"], int(row["entity_id"])):
+            continue
+        items.append(
+            {
+                "item_key": f"approval:{row['id']}",
+                "kind": "approval",
+                "title": row["summary"] or f"{row['entity_type']} #{row['entity_id']}",
+                "meta": f"Requested by {row.get('requester_name') or 'User'} ({row['action_type']})",
+                "href": "/admin",
+                "severity": "warn",
+                "created_at": _ts_str(row["created_at"]),
+                "entity_type": row["entity_type"],
+                "entity_id": row["entity_id"],
+            }
+        )
+
+    # 2. Late explanations, overtime candidates, and off-day awards
+    if decide(user, "attendance", "approve").allowed:
+        for row in query_all(
+            """
+            SELECT le.id, le.reason_code, le.submitted_at, e.full_name
+            FROM late_explanations le
+            JOIN employees e ON e.id = le.employee_id
+            WHERE le.status = 'pending' AND e.user_id <> %s
+            ORDER BY le.submitted_at DESC LIMIT 40
+            """,
+            (uid,),
+        ):
+            items.append(
+                {
+                    "item_key": f"late_exp:{row['id']}",
+                    "kind": "late_explanation",
+                    "title": f"Late explanation: {row['full_name']}",
+                    "meta": f"Reason: {row['reason_code']}",
+                    "href": "/attendance?tab=exceptions",
+                    "severity": "warn",
+                    "created_at": _ts_str(row["submitted_at"]),
+                }
+            )
+        for row in query_all(
+            """
+            SELECT oc.id, oc.work_date, oc.eligible_minutes AS minutes_overtime, oc.created_at, e.full_name
+            FROM overtime_candidates oc
+            JOIN employees e ON e.id = oc.employee_id
+            WHERE oc.status = 'pending' AND e.user_id <> %s
+            ORDER BY oc.created_at DESC LIMIT 40
+            """,
+            (uid,),
+        ):
+            items.append(
+                {
+                    "item_key": f"overtime:{row['id']}",
+                    "kind": "overtime",
+                    "title": f"Overtime candidate: {row['full_name']} ({row['minutes_overtime']}m)",
+                    "meta": f"Date: {row['work_date']}",
+                    "href": "/attendance?tab=exceptions",
+                    "severity": "info",
+                    "created_at": _ts_str(row["created_at"]),
+                }
+            )
+        for row in query_all(
+            """
+            SELECT oa.id, oa.work_date, oa.created_at, e.full_name
+            FROM off_day_work_awards oa
+            JOIN employees e ON e.id = oa.employee_id
+            WHERE oa.verification = 'pending' AND e.user_id <> %s
+            ORDER BY oa.created_at DESC LIMIT 40
+            """,
+            (uid,),
+        ):
+            items.append(
+                {
+                    "item_key": f"off_day:{row['id']}",
+                    "kind": "off_day_award",
+                    "title": f"Off-day award: {row['full_name']}",
+                    "meta": f"Work date: {row['work_date']}",
+                    "href": "/attendance?tab=exceptions",
+                    "severity": "info",
+                    "created_at": _ts_str(row["created_at"]),
+                }
+            )
+
+    # 3. Red flags (people.approve)
+    if decide(user, "people", "approve").allowed:
+        for row in query_all(
+            """
+            SELECT rf.id, rf.flag_type, rf.status, rf.detected_at, e.full_name
+            FROM employee_red_flags rf
+            JOIN employees e ON e.id = rf.employee_id
+            WHERE rf.status IN ('open', 'held_outage') AND e.user_id <> %s
+            ORDER BY rf.detected_at DESC LIMIT 40
+            """,
+            (uid,),
+        ):
+            items.append(
+                {
+                    "item_key": f"red_flag:{row['id']}",
+                    "kind": "red_flag",
+                    "title": f"Red flag ({row['status']}): {row['full_name']}",
+                    "meta": row["flag_type"],
+                    "href": "/people/red-flags",
+                    "severity": "danger",
+                    "created_at": _ts_str(row["detected_at"]),
+                }
+            )
+
+    # 4. Payroll runs awaiting verify or approve (respecting dual control)
+    can_verify_pay = decide(user, "payroll", "verify").allowed
+    can_approve_pay = decide(user, "payroll", "approve").allowed
+    if can_verify_pay or can_approve_pay:
+        for row in query_all(
+            """
+            SELECT id, month_key, status, verified_by, created_at
+            FROM payroll_runs
+            WHERE status IN ('draft', 'verified')
+            ORDER BY created_at DESC LIMIT 20
+            """
+        ):
+            if row["status"] == "draft" and can_verify_pay:
+                items.append(
+                    {
+                        "item_key": f"payroll_verify:{row['id']}",
+                        "kind": "payroll",
+                        "title": f"Payroll {row['month_key']} ready to verify",
+                        "meta": "Status: draft",
+                        "href": f"/payroll?run_id={row['id']}",
+                        "severity": "warn",
+                        "created_at": _ts_str(row["created_at"]),
+                    }
+                )
+            elif row["status"] == "verified" and can_approve_pay and row.get("verified_by") != uid:
+                items.append(
+                    {
+                        "item_key": f"payroll_approve:{row['id']}",
+                        "kind": "payroll",
+                        "title": f"Payroll {row['month_key']} awaiting approval",
+                        "meta": "Status: verified",
+                        "href": f"/payroll?run_id={row['id']}",
+                        "severity": "warn",
+                        "created_at": _ts_str(row["created_at"]),
+                    }
+                )
+
+    # 5. Phase 5 queues (guarded until migration 050 is applied)
+    if decide(user, "ai", "approve").allowed:
+        has_ai = (query_one("SELECT to_regclass('public.ai_jobs') AS t") or {}).get("t")
+        if has_ai:
+            for row in query_all(
+                """
+                SELECT id, job_type, entity_type, entity_id, created_at
+                FROM ai_jobs
+                WHERE status = 'awaiting_review'
+                ORDER BY created_at DESC LIMIT 40
+                """
+            ):
+                items.append(
+                    {
+                        "item_key": f"ai_job:{row['id']}",
+                        "kind": "ai_job",
+                        "title": f"AI review: {row['job_type']}",
+                        "meta": f"{row['entity_type']} #{row['entity_id']}",
+                        "href": f"/ai?job_id={row['id']}",
+                        "severity": "info",
+                        "created_at": _ts_str(row["created_at"]),
+                    }
+                )
+
+    if decide(user, "outreach", "approve").allowed:
+        has_outreach = (query_one("SELECT to_regclass('public.outreach_drafts') AS t") or {}).get("t")
+        if has_outreach:
+            for row in query_all(
+                """
+                SELECT id, subject, created_at
+                FROM outreach_drafts
+                WHERE status = 'pending_review'
+                ORDER BY created_at DESC LIMIT 40
+                """
+            ):
+                items.append(
+                    {
+                        "item_key": f"outreach_draft:{row['id']}",
+                        "kind": "outreach_draft",
+                        "title": f"Outreach draft: {row['subject'] or '(no subject)'}",
+                        "meta": "Pending review",
+                        "href": "/outreach?tab=queue",
+                        "severity": "info",
+                        "created_at": _ts_str(row["created_at"]),
+                    }
+                )
+
+    # 6. Chatter mentions of the current user
+    full_name = (user.get("full_name") or "").strip()
+    if full_name:
+        mention_pat = f"%@{full_name}%"
+        for row in query_all(
+            """
+            SELECT cm.id, cm.entity_type, cm.entity_id, cm.body, cm.created_at, u.full_name AS author_name
+            FROM chatter_messages cm
+            LEFT JOIN users u ON u.id = cm.author_id
+            WHERE cm.body ILIKE %s AND (cm.author_id IS NULL OR cm.author_id <> %s)
+            ORDER BY cm.created_at DESC LIMIT 30
+            """,
+            (mention_pat, uid),
+        ):
+            mod = _CHATTER_ENTITY_MODULE.get(row.get("entity_type") or "")
+            if mod is not None and not decide(user, mod, "view").allowed:
+                continue
+            if row.get("entity_id") and not can_access_entity(user, row["entity_type"], int(row["entity_id"])):
+                continue
+            items.append(
+                {
+                    "item_key": f"mention:{row['id']}",
+                    "kind": "mention",
+                    "title": f"Mentioned by {row.get('author_name') or 'Teammate'}",
+                    "meta": (row.get("body") or "")[:120],
+                    "href": "/production" if row["entity_type"] == "deliverable" else "/",
+                    "severity": "info",
+                    "created_at": _ts_str(row["created_at"]),
+                }
+            )
+
+    # 7. Own unread notifications
+    for row in query_all(
+        """
+        SELECT id, title, body, link, severity, created_at
+        FROM notifications
+        WHERE user_id = %s AND is_read = FALSE
+        ORDER BY created_at DESC, id DESC LIMIT 60
+        """,
+        (uid,),
+    ):
+        items.append(
+            {
+                "item_key": f"notif:{row['id']}",
+                "kind": "notification",
+                "notification_id": row["id"],
+                "title": row["title"],
+                "meta": row["body"] or "",
+                "href": row["link"] or "/inbox",
+                "severity": row["severity"] or "info",
+                "created_at": _ts_str(row["created_at"]),
+            }
+        )
+
+    items.sort(key=lambda it: (it.get("created_at") or "", it.get("item_key") or ""), reverse=True)
+    return items
+
+
+@core_bp.route("/inbox")
+@require_module("inbox", "view")
+def inbox_home():
+    items = _collect_inbox_items(g.current_user)
+    return render_template("inbox.html", items=items, nav_items=get_user_nav_items(g.current_user))
+
+
+@core_bp.route("/inbox/api/items")
+@require_module("inbox", "view")
+def api_inbox_items():
+    limit = min(max(int(request.args.get("limit") or 50), 1), 200)
+    cursor_raw = (request.args.get("cursor") or "").strip()
+    items = _collect_inbox_items(g.current_user)
+    decoded = _decode_inbox_cursor(cursor_raw)
+    if decoded:
+        ts_cut, key_cut = decoded
+        items = [it for it in items if (it.get("created_at") or "", it.get("item_key") or "") < (ts_cut, key_cut)]
+    page_items = items[:limit]
+    next_cursor = None
+    if len(items) > limit and page_items:
+        last = page_items[-1]
+        next_cursor = _encode_inbox_cursor(last.get("created_at") or "", last.get("item_key") or "")
+    return jsonify({"ok": True, "items": page_items, "next_cursor": next_cursor})
+
+
+@core_bp.route("/inbox/api/notifications/read", methods=["POST"])
+@require_module("inbox", "view")
+def api_inbox_mark_notifications_read():
+    data = get_json_object()
+    mark_all = bool(data.get("all"))
+    ids = data.get("ids") or []
+    uid = int(g.current_user["id"])
+    with db_cursor(commit=True) as cur:
+        if mark_all:
+            cur.execute("UPDATE notifications SET is_read = TRUE WHERE user_id = %s AND is_read = FALSE", (uid,))
+            updated = cur.rowcount
+        else:
+            clean_ids = [int(x) for x in ids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+            if not clean_ids:
+                return jsonify({"error": "Provide ids list or all=true"}), 400
+            cur.execute(
+                "UPDATE notifications SET is_read = TRUE WHERE user_id = %s AND id = ANY(%s) AND is_read = FALSE",
+                (uid, clean_ids),
+            )
+            updated = cur.rowcount
+    return jsonify({"ok": True, "marked_read": updated})
