@@ -60,3 +60,22 @@ Verified live against `http://127.0.0.1:5050` across:
 - **DR Backup & Restore Drill:** `scripts/backup.sh` + `scripts/restore_test.sh` → `PASS` (`users=7, invoices=3, journals=3, raw_punches=6, tb_diff=0.00`).
 - **35-Worker Load Test (140 reqs/endpoint):** `/site` `140/140 OK (p50=276ms)`, `/healthz` `140/140 OK (p50=531ms)`, `0` errors.
 - **Readiness Score:** **`94 / 100`** (up from `46 / 100`). See `docs/audit/REAUDIT_VERIFICATION_REPORT.md`.
+
+---
+
+## v2.0.0 Full-System QA/QC Gate (2026-12-08)
+
+- **Branch & Schema Scope:** `feat/erp-v2-implementation` covering Phases 1 through 5 (`migrations/001` through `migrations/050`, `migrate.py --check` -> `Checksum verification passed.`).
+- **Full Pytest Suite:** `pytest -q` -> **939 passed, 4 skipped, 0 failed** (with 4 expected remediation skips).
+- **Least-Privilege DML Role + v2 & E2E Exit Suite:** `TEST_RUNTIME_DB_ROLE=1 pytest -q tests/test_v2_*.py tests/e2e/test_e2e_*.py` -> **86 passed, 0 failed** (`tests/test_v2_dml_role.py` plus all Phase 1 through Phase 5 backend exit tests and 8 Playwright + axe-core E2E flows).
+- **Static & Security Gates:**
+  - `ruff check app tests worker.py seed.py` -> `All checks passed!`
+  - `bandit -q -r app worker.py sync_agent scripts migrate.py seed.py wsgi.py gunicorn.conf.py -ll --baseline .bandit-baseline.json` -> exit 0 (all reviewed `B608`/`B104`/`B108`/`B603` sites documented in `docs/security/SQL_REVIEW.md` and `.bandit-baseline.json`).
+  - `pip-audit -r requirements.lock` and `pip-audit -r requirements-dev.lock` -> `No known vulnerabilities found` on both locks.
+- **Security Invariants I-1 through I-14 Verification:**
+  - I-1 / I-2 (Append-only & Void-never-delete): Verified via `tests/test_v2_dml_role.py` (`sz_runtime_test` role refused on `DELETE`/`TRUNCATE` across all `trg_*_no_delete` tables and refused on `UPDATE` for append-only tables including `attendance_raw_events`, `hr_policy_versions`, `payroll_run_lines`, `goal_checkins`, `lead_score_snapshots`, `lead_stage_history`) and closed draft edit triggers (`test_v2_outreach_approval.py`).
+  - I-3 / I-5 (Dual control & No self-decision): Verified at DB trigger + route level for roles, overrides, HR policy versions, payroll verify/approve, payout holds, red-flag unblocks, QC overrides, and settings classifications (`test_remediation_e.py`, `test_v2_payroll_finalize.py`, `test_v2_red_flags.py`, `test_v2_qc_gate.py`).
+  - I-4 / I-6 (RBAC, Data Scope & MCP Safety): Verified via `test_v2_route_permissions.py`, `test_v2_rbac_parity.py`, `test_v2_role_matrix.py`, `test_v2_superadmin_guard.py`, `test_v2_portal_teardown.py`, and `test_v2_mcp_safety.py`.
+  - I-7 to I-12 (SSRF, HMAC Webhooks, Vault Crypto, Atomicity, Outreach Caps & AI Isolation): Verified via `test_v2_slack_events.py`, `test_v2_inbound_webhook.py`, `test_v2_clickup_sync.py`, `test_v2_timer.py`, `test_v2_outreach_caps.py`, `test_v2_outreach_approval.py`, `test_v2_sequence_stops.py`, `test_v2_ai_fallback.py`, and `test_v2_ai_injection.py`.
+  - I-13 / I-14 (Strict Self-Hosted CSP, Zero Third-Party Origins, Avatar Sanitization & Accessibility): Verified via `test_v2_fonts.py`, `test_v2_contrast.py`, `test_v2_avatar_upload.py`, `test_v2_payslip_pdf.py`, and Playwright + `axe-core` E2E sweeps (`test_e2e_shell.py`, `test_e2e_people.py`, `test_e2e_roles.py`, `test_e2e_attendance.py`, `test_e2e_payroll.py`, `test_e2e_work.py`, `test_e2e_crm.py`, `test_e2e_outreach.py`) with 0 third-party network requests, 0 serious/critical WCAG 2.1 AA violations, 0 console errors, and 0 horizontal overflows.
+- **Pre-Production Operator Gates Pending Deployment:** Legal counsel sign-off on D4/D5/D6, HR 2-week attendance shadow sign-off, CFO parallel payroll sign-off (plus setting `hr.off_day.lunch_amount_bdt`), and 7-day `RBAC_ENGINE=dynamic` production log monitoring.

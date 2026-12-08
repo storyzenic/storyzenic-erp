@@ -3,6 +3,40 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [v2.0.0] - StoryZenic Digital ERP v2.0 (2026-12-08)
+
+Full 5-phase v2.0 platform upgrade across migrations `041` through `050`, keeping rollback feature flags and pre-production counsel/shadow sign-off gates intact (`ADR-033` to `ADR-038`).
+
+### Phase 1: Access, Portal Teardown, People Profiles & Design System (`041`, `042`, `047`)
+- **Dynamic RBAC (`RBAC_ENGINE=dynamic|legacy`):** Replaced hardcoded `designation_code` and `require_roles(` gates with DB-driven `roles`, `app_modules`, `role_permissions`, `user_permission_overrides`, `decide()`, `scope_sql()`, and `in_scope()`, plus Role Builder UI (`/settings/roles`) and superadmin removal guard.
+- **Client Portal Teardown:** Retired client logins (`042_portal_teardown.sql`), deleted `portal` blueprint/template, and mounted `410 Gone` tombstone on `/portal` and `/portal/<path:rest>`.
+- **People Directory & Profiles:** Added `/people` & `/people/<id>`, departments, skills, isolated `spawn` WebP avatar processing (`AVATAR_STORAGE_DIR`), encrypted identity docs & dual-control payout methods, and worker startup backfill (`migrate_legacy_identity`, `migrate_payout_last4`).
+- **Self-Hosted Design System:** Bundled local Inter, JetBrains Mono, and Hind Siliguri fonts in `static/fonts/` (`MANIFEST.md`), removed external CDN font origins, tightened CSP (`font-src 'self'`), and added `Ctrl+K` prefix search (`>`, `#`, `@`).
+
+### Phase 2: Attendance Channels & HR Engines (`043`, `044`, `045`)
+- **Channel Intake & Reconciler (`ATTENDANCE_ENGINE=legacy|shadow|v2`):** Added Slack Events API v0 HMAC adapter (replay + retry dedupe + delete retract), Telegram webhook adapter, web check-in CIDR adapter, append-only `attendance_raw_events`, and deterministic 22-step `reconcile_day()` with K40 `door_after_checkin` guard.
+- **Late Streaks, Overtime, Off-Day & Red Flags:** Added immutable `hr_policy_versions` with past-month diff simulation, cross-month late streak counter & locked penalty reversals (`hr.late.penalty_mode = deduct|warning_only`), overtime threshold/rounding/cap/supersede workflow, Friday/holiday off-day awards, daily `run_unnotified_absence_scan` with `held_outage` protection & MFA non-self unblock, and EN/BN `app/i18n.py` strings.
+
+### Phase 3: Payroll Automation & English Payslips (`046`)
+- **Payroll v2 (`PAYROLL_ENGINE=legacy|v2`):** Added `payroll_run_lines` & `payroll_payout_holds`, pre-journal draft/verified workflow with `inputs_sha256` & `lines_sha256` determinism/supersession, fixed_30 divisor, Bangladesh progressive slab / flat TDS, 8-step atomic finalization (`SELECT ... FOR UPDATE`), worker `payroll_autodraft` & `payout_hold_escalation` (7th-working-day statutory deadline), and separate release disbursement journals after non-self red-flag unblock.
+- **English-Only Payslips (`ADR-036`):** Explicit owner decision overrode spec D3 so `payslips.document_language` stamps `'en'` and `build_payslip_pdf()` generates English-only PDFs with South Asian lakh formatting and `lines_sha256[:12]` verification footer (`Cache-Control: no-store`, `404` out-of-scope isolation).
+
+### Phase 4: Work Management, Goals, Automation v2 & ClickUp Sync (`048`, `049`)
+- **Work Views & Dependable Delivery:** Added `/production` 5 views (Board, List, Table, SVG `static/js/gantt.js`, Calendar) + `saved_views`, keyboard drag-and-drop, WIP limits, 3-pass QC checklist gate & 15-char audited override, cross-kind `task_dependencies` cycle guard, Bangladesh working-day date cascade (`final_delivery` immutable), single-running-timer enforcement & `/time`, Goals/OKRs tree (`/goals`), `/overview`, `/inbox`, and nested `/wiki` (`<= 5` levels).
+- **Automation v2, Inbound Webhooks, ClickUp & MCP:** Added v2 condition trees (`<= 3` depth, allow-list paths + deny-list), 20 triggers, 17 actions, `chain_depth <= 3`, `max_runs_per_hour`, runtime permission re-check, HMAC inbound webhooks (`/api/v1/webhooks/in/<slug>`), two-way ClickUp sync (`/api/v1/webhooks/clickup/<binding_id>`), and 14 new read/draft MCP tools (`MCP_TOOLS`).
+
+### Phase 5: CRM, Outreach, AI Command Center & Custom Fields (`050`)
+- **CRM v2:** Added `organizations`, `crm_people`, `organization_people`, `crm_pipelines`, `crm_pipeline_stages`, `lead_stage_history`, `lead_scoring_rules`, `lead_score_snapshots`, `crm_dedupe_candidates`, normalized domain / `UC` YouTube ID / URL dedupe (`409` + `?force=1`), audited merges, deterministic scoring, Attio 3-column `/crm/organizations/<id>` & `/crm/people/<id>`, `/crm/pipeline` guardrails (`won` requires signed e-sign or paid deposit), and `YouTubeDataAdapter` quota-capped metrics sync.
+- **Outreach & Unibox:** Added `outreach_mailboxes` (vault-encrypted creds + DNS preflight gate), `outreach_send_counters` atomic daily-cap reservation, `outreach_drafts` (`trg_outreach_drafts_reapproval` + SHA-256 send-time match), `List-Unsubscribe` headers, `/outreach`, `/outreach/inbox` Unibox, and automatic reply/bounce (3+ in 24h pauses mailbox)/unsubscribe sequence stops.
+- **AI Command Center & Settings:** Added approve-first `/ai` (`_untrusted()` wrapping, strict per-template JSON schema validation, deterministic `fallback_done` template mode at $0, monthly USD budget gate, approve-never-sends), `user`/`record_ref` custom fields, and Settings Hub toggles for `ai.*`, `outreach.*`, and `crm.youtube_daily_quota_units`.
+
+### Pre-Production Operator Sign-Off Gates
+- Retain `RBAC_ENGINE=legacy`, `ATTENDANCE_ENGINE=legacy` -> `shadow`, and `PAYROLL_ENGINE=legacy` in `.env` until pre-production checks finish:
+  1. Counsel sign-off recorded in `DECISIONS.md` for D4 (payout hold withholding), D5 (late-streak deduction scale), and D6 (7th-working-day statutory deadline) before switching `hr.late.penalty_mode=deduct`.
+  2. HR sign-off after 2 full working weeks in `ATTENDANCE_ENGINE=shadow`.
+  3. CFO reconciliation sign-off on one full parallel month before enabling `PAYROLL_ENGINE=v2` (and configuring `hr.off_day.lunch_amount_bdt` before the first live draft).
+  4. 7-day production log observation after switching `RBAC_ENGINE=dynamic`.
+
 ## [Unreleased] - Round 3 areas A3 to D3 (2026-12-05)
 
 Third-round follow-up. Migrations `035` to `038`. Area E is the next section. Tests: `tests/test_remediation3_{a,b,c,d}.py`.
