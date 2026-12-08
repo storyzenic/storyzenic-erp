@@ -215,9 +215,13 @@ def test_phase1_dml_role_privileges(v1_migrated_db):
                 "overtime_candidates",
                 "off_day_work_awards",
                 "employee_red_flags",
+                "payroll_run_lines",
+                "payroll_payout_holds",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"DELETE FROM {tbl} WHERE FALSE")  # noqa: S608
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute("UPDATE payroll_run_lines SET amount_bdt = 0 WHERE FALSE")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 conn.execute("CREATE TABLE public.sz_p1_probe (id INT)")
             with pytest.raises(psycopg.errors.RaiseException):

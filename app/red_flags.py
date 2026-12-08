@@ -62,10 +62,10 @@ def _release_payout_holds_if_unblocked(cur: Any, employee_id: int, actor_id: int
     cur.execute(
         """
         UPDATE payroll_payout_holds
-        SET status = 'released', released_by = %s, released_at = NOW(), release_red_flag_id = %s
+        SET status = 'released', released_by = %s, released_at = NOW(), release_note = %s
         WHERE employee_id = %s AND status = 'held'
         """,
-        (actor_id, red_flag_id, employee_id),
+        (actor_id, f"Unblocked red flag #{red_flag_id}", employee_id),
     )
     return cur.rowcount or 0
 

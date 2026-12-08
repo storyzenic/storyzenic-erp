@@ -985,7 +985,8 @@ def test_e51_run_once_reports_failed_steps_so_heartbeat_is_not_refreshed(app, mo
 
     for name in (
         "run_sla_check", "run_device_health_check", "run_attendance_channel_health", "run_daily_absent_materialization",
-        "run_unnotified_absence_scan", "run_red_flag_reminders", "run_subscription_alerts", "run_monthly_retainer_drafts",
+        "run_unnotified_absence_scan", "run_red_flag_reminders", "run_payroll_autodraft", "run_payout_hold_escalation",
+        "run_subscription_alerts", "run_monthly_retainer_drafts",
         "run_overdue_invoice_automations", "process_pending_automation_runs", "process_queued_integration_events", "refresh_expiring_oauth_tokens",
         "cleanup_stale_login_attempts", "purge_expired_operational_rows",
         "run_calendar_sync", "cleanup_retention", "run_retention_cleanup",

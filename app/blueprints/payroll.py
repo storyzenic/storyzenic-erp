@@ -7,8 +7,10 @@ from decimal import Decimal, InvalidOperation
 import logging
 import re
 
-from flask import Blueprint, g, jsonify, render_template, request
+from flask import Blueprint, Response, g, jsonify, render_template, request
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
+from werkzeug.utils import secure_filename
 
 from app.approvals import (
     DualControlViolation,
@@ -18,9 +20,23 @@ from app.approvals import (
     request_fingerprint,
 )
 from app.audit import log_audit, push_notification
+from app.auth import recent_auth_ok, require_recent_auth, step_up_required_response
 from app.blueprints.accounting import MissingFXRateError, approval_threshold_bdt, post_balanced_journal, resolve_fx_rate
 from app.db import db_cursor, query_all, query_one
-from app.rbac import has_permission, require_module
+from app.payroll_engine import (
+    PayrollBlockingError,
+    PayrollDraftConflict,
+    create_or_rebuild_draft_run,
+    disburse_v2_run,
+    fetch_payslip_pdf_context,
+    finalize_verified_run,
+    get_run_detail,
+    is_payroll_v2,
+    pay_released_hold,
+    verify_draft_run,
+)
+from app.pdf_engine import build_payslip_pdf
+from app.rbac import decide, has_permission, is_superadmin_user, require_login, require_module
 from app.settings_engine import get_setting
 from app.utils import d2, today_dhaka
 
@@ -95,6 +111,30 @@ def payroll_home():
 
     employees = query_all("SELECT id, full_name, employee_code FROM employees WHERE status = 'active' ORDER BY full_name") if company_wide else []
     projects = query_all("SELECT id, title FROM projects ORDER BY id DESC LIMIT 300") if company_wide else []
+    holds = (
+        query_all(
+            """
+            SELECT h.*, e.full_name, e.employee_code, pr.month_key
+            FROM payroll_payout_holds h
+            JOIN employees e ON e.id = h.employee_id
+            JOIN payroll_runs pr ON pr.id = h.payroll_run_id
+            ORDER BY CASE h.status WHEN 'released' THEN 0 WHEN 'held' THEN 1 ELSE 2 END, h.statutory_deadline ASC, h.id DESC
+            LIMIT 200
+            """
+        )
+        if company_wide
+        else []
+    )
+    hr_policies = (
+        query_all("SELECT id, effective_from, policy_sha256, approved_by, created_at FROM hr_policy_versions ORDER BY effective_from DESC LIMIT 20")
+        if company_wide
+        else []
+    )
+    active_draft = None
+    if company_wide and runs:
+        first_active = next((r for r in runs if r["status"] in ("draft", "verified")), None)
+        if first_active:
+            active_draft = get_run_detail(first_active["id"])
     return render_template(
         "payroll.html",
         profiles=profiles,
@@ -103,6 +143,10 @@ def payroll_home():
         runs=runs,
         employees=employees,
         projects=projects,
+        holds=holds,
+        hr_policies=hr_policies,
+        active_draft=active_draft,
+        payroll_v2=is_payroll_v2(),
     )
 
 
@@ -611,9 +655,17 @@ def _employee_base_bdt(cur, emp: dict, month_start: date, month_end: date, as_of
 
 
 @payroll_bp.route("/payroll/api/runs", methods=["POST"])
-@require_module("payroll", "approve")
+@require_login
 def api_create_payroll_run():
-    """Run monthly payroll: groups active fixed/hybrid salaries + approved pay_items into immutable payslip snapshots & journal."""
+    """Run monthly payroll: creates a pre-journal draft when PAYROLL_ENGINE=v2, or legacy immediate finalization."""
+    user = g.current_user
+    v2_mode = is_payroll_v2()
+    needed_action = "create" if v2_mode else "approve"
+    if not is_superadmin_user(user) and not has_permission(user, "payroll", needed_action):
+        return jsonify({"error": f"Forbidden: payroll.{needed_action} permission required"}), 403
+    if v2_mode and not recent_auth_ok():
+        return step_up_required_response()
+
     data = request.get_json(silent=True) or {}
     business_today = today_dhaka()
     month_key = (data.get("month_key") or business_today.strftime("%Y-%m")).strip()
@@ -630,14 +682,33 @@ def api_create_payroll_run():
                      "Run payroll after month end, or an Owner may pass allow_open_month=true to accept that risk.",
             "open_month": True,
         }), 400
-    if open_month:
-        from app.rbac import is_superadmin_user
+    if open_month and not is_superadmin_user(user):
+        return jsonify({
+            "error": "allow_open_month pays a full month before it ends and must be requested by an Owner. Run payroll after month end.",
+            "open_month": True,
+        }), 403
 
-        if not is_superadmin_user(g.current_user):
-            return jsonify({
-                "error": "allow_open_month pays a full month before it ends and must be requested by an Owner. Run payroll after month end.",
-                "open_month": True,
-            }), 403
+    if v2_mode:
+        try:
+            with db_cursor(commit=True) as cur:
+                run, rebuilt, plan = create_or_rebuild_draft_run(
+                    cur,
+                    month_key,
+                    origin="manual",
+                    actor_id=user["id"],
+                    force_rebuild=bool(data.get("force_rebuild")),
+                )
+        except PayrollDraftConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        except PayrollBlockingError as exc:
+            return jsonify({"error": str(exc), "warnings": exc.warnings}), 422
+        return jsonify({
+            "ok": True,
+            "payroll_run": run,
+            "rebuilt": rebuilt,
+            "warnings": plan["warnings"],
+            "lines_sha256": plan["lines_sha256"],
+        }), (201 if rebuilt else 200)
     try:
         tax_pct = _load_tax_flat_pct()
     except PayrollConfigError as exc:
@@ -928,10 +999,96 @@ def _approver_is_payee(cur, run_id: int) -> bool:
     return cur.fetchone() is not None
 
 
+@payroll_bp.route("/payroll/api/runs/<int:run_id>", methods=["GET"])
+@require_module("payroll", "view")
+def api_get_payroll_run(run_id: int):
+    """Return run summary, warnings, per-employee lines, and diff vs superseded run."""
+    detail = get_run_detail(run_id)
+    if not detail:
+        return jsonify({"error": "Payroll run not found"}), 404
+    user = g.current_user
+    if not (is_superadmin_user(user) or has_permission(user, "payroll", "approve") or has_permission(user, "payroll", "view", scope="all")):
+        emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        if not emp:
+            return jsonify({"error": "Payroll run not found"}), 404
+        detail["employees"] = [e for e in detail["employees"] if e["employee_id"] == emp["id"]]
+        detail["changes_since_previous"] = [c for c in detail["changes_since_previous"] if c["employee_id"] == emp["id"]]
+    return jsonify({"ok": True, **detail})
+
+
+@payroll_bp.route("/payroll/api/runs/<int:run_id>/rebuild", methods=["POST"])
+@require_module("payroll", "create")
+@require_recent_auth
+def api_rebuild_payroll_run(run_id: int):
+    """Rebuild an existing draft or verified payroll run cleanly by superseding it."""
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute("SELECT id, month_key, origin, status FROM payroll_runs WHERE id = %s FOR UPDATE", (run_id,))
+            existing = cur.fetchone()
+            if not existing:
+                return jsonify({"error": "Payroll run not found"}), 404
+            if existing["status"] not in ("draft", "verified"):
+                return jsonify({"error": f"Payroll run in status '{existing['status']}' cannot be rebuilt"}), 409
+            run, rebuilt, plan = create_or_rebuild_draft_run(
+                cur,
+                existing["month_key"],
+                origin=existing.get("origin") or "manual",
+                actor_id=None if existing.get("origin") == "autodraft" else g.current_user["id"],
+                force_rebuild=True,
+            )
+    except PayrollDraftConflict as exc:
+        return jsonify({"error": str(exc)}), 409
+    except PayrollBlockingError as exc:
+        return jsonify({"error": str(exc), "warnings": exc.warnings}), 422
+    return jsonify({"ok": True, "payroll_run": run, "rebuilt": rebuilt, "warnings": plan["warnings"], "lines_sha256": plan["lines_sha256"]})
+
+
+@payroll_bp.route("/payroll/api/runs/<int:run_id>/verify", methods=["POST"])
+@require_module("payroll", "approve")
+@require_recent_auth
+def api_verify_payroll_run(run_id: int):
+    """CFO / HR verifies a pre-journal draft once blocking warnings are cleared."""
+    try:
+        with db_cursor(commit=True) as cur:
+            verified = verify_draft_run(cur, run_id, g.current_user["id"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except PayrollBlockingError as exc:
+        return jsonify({"error": str(exc), "warnings": exc.warnings}), 422
+    except PayrollDraftConflict as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True, "payroll_run": verified})
+
+
 @payroll_bp.route("/payroll/api/runs/<int:run_id>/approve", methods=["POST"])
 @require_module("payroll", "approve")
 def api_approve_payroll_run(run_id: int):
-    """Dual-Control approval of a payroll run before cash disbursement."""
+    """Dual-Control approval/finalization of a payroll run (v2 finalizes verified drafts atomically; legacy stamps approval)."""
+    probe = query_one("SELECT id, status, origin, verified_by FROM payroll_runs WHERE id = %s", (run_id,))
+    if not probe:
+        return jsonify({"error": "Payroll run not found"}), 404
+
+    v2_lifecycle = is_payroll_v2() or probe["status"] in ("draft", "verified") or probe.get("origin") == "autodraft"
+    if v2_lifecycle:
+        if not is_superadmin_user(g.current_user):
+            return jsonify({"error": "Super Admin approval is required to finalize payroll"}), 403
+        if not recent_auth_ok():
+            return step_up_required_response()
+        try:
+            with db_cursor(commit=True) as cur:
+                finalized = finalize_verified_run(cur, run_id, g.current_user["id"])
+            return jsonify({"ok": True, "payroll_run": finalized})
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except DualControlViolation as exc:
+            return jsonify({"error": str(exc)}), 403
+        except PayrollBlockingError as exc:
+            return jsonify({"error": str(exc), "warnings": exc.warnings}), 422
+        except PayrollDraftConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        except (pg_errors.CheckViolation, pg_errors.RaiseException) as exc:
+            return jsonify({"error": str(exc)}), 409
+
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM payroll_runs WHERE id = %s FOR UPDATE", (run_id,))
         run = cur.fetchone()
@@ -957,7 +1114,7 @@ def api_approve_payroll_run(run_id: int):
 @payroll_bp.route("/payroll/api/runs/<int:run_id>/disburse", methods=["POST"])
 @require_module("payroll", "approve")
 def api_disburse_payroll_run(run_id: int):
-    """Disburse net payroll cash: DR 2100 Payroll Payable / CR 1010 Bank (or chosen cash/bank asset account)."""
+    """Disburse net payroll cash (v2 skips held payslips while keeping held net in Payroll Payable 2100)."""
     data = request.get_json(silent=True) or {}
     cash_code = (data.get("account_code") or "1010").strip()
     ppay_acc = query_one("SELECT id FROM accounts WHERE code = '2100'")
@@ -976,6 +1133,9 @@ def api_disburse_payroll_run(run_id: int):
         run = cur.fetchone()
         if not run:
             return jsonify({"error": "Payroll run not found"}), 404
+        is_v2_run = bool(is_payroll_v2() or run.get("verified_by") is not None or run.get("origin") == "autodraft")
+        if is_v2_run and not recent_auth_ok():
+            return step_up_required_response()
         if run["status"] == "paid":
             return jsonify({"error": "Payroll run already paid/disbursed"}), 409
         if run["status"] != "finalized":
@@ -987,6 +1147,10 @@ def api_disburse_payroll_run(run_id: int):
         cur.execute("SELECT COUNT(*) AS c FROM payslips WHERE payroll_run_id = %s", (run_id,))
         if run["journal_entry_id"] is None or int(cur.fetchone()["c"] or 0) == 0:
             return jsonify({"error": "Payroll run has no journal entry or payslips; nothing to disburse"}), 409
+        if is_v2_run:
+            updated, je_id = disburse_v2_run(cur, run, cash_acc, ppay_acc, g.current_user["id"])
+            return jsonify({"ok": True, "payroll_run": updated, "disbursement_journal_entry_id": je_id})
+
         amt = d2(run["total_bdt"])
         je_id = None
         if amt > Decimal("0.00"):
@@ -1066,6 +1230,14 @@ def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) ->
         _reverse_entry(cur, run["journal_entry_id"], today, "payroll_run_void", run_id, label, approver_id)
     cur.execute(
         "UPDATE pay_items SET status = 'approved', payroll_run_id = NULL, paid_at = NULL WHERE payroll_run_id = %s AND status IN ('accrued', 'paid')",
+        (run_id,),
+    )
+    cur.execute(
+        "UPDATE overtime_candidates SET status = 'approved', payroll_run_id = NULL WHERE payroll_run_id = %s AND status = 'locked'",
+        (run_id,),
+    )
+    cur.execute(
+        "UPDATE off_day_work_awards SET status = 'accrued', payroll_run_id = NULL WHERE payroll_run_id = %s AND status = 'locked'",
         (run_id,),
     )
     cur.execute(
@@ -1251,3 +1423,96 @@ def api_remit_tds():
         if code >= 400:
             return jsonify(res), code
     return jsonify(res), code
+
+
+@payroll_bp.route("/payroll/api/holds", methods=["GET"])
+@require_module("payroll", "approve")
+def api_list_payout_holds():
+    """List held and released payroll payout holds with statutory deadlines."""
+    rows = query_all(
+        """
+        SELECT h.*, e.full_name, e.employee_code, pr.month_key
+        FROM payroll_payout_holds h
+        JOIN employees e ON e.id = h.employee_id
+        JOIN payroll_runs pr ON pr.id = h.payroll_run_id
+        ORDER BY CASE h.status WHEN 'released' THEN 0 WHEN 'held' THEN 1 ELSE 2 END, h.statutory_deadline ASC, h.id DESC
+        LIMIT %s
+        """,
+        (LIST_LIMIT,),
+    )
+    return jsonify({"ok": True, "holds": rows})
+
+
+@payroll_bp.route("/payroll/api/holds/<int:hold_id>/pay", methods=["POST"])
+@require_module("payroll", "approve")
+@require_recent_auth
+def api_pay_payout_hold(hold_id: int):
+    """Disburse a released salary hold via its own balanced journal entry."""
+    data = request.get_json(silent=True) or {}
+    cash_code = (data.get("account_code") or "1010").strip()
+    ppay_acc = query_one("SELECT id FROM accounts WHERE code = '2100'")
+    cash_acc = query_one(
+        "SELECT id, code, account_type FROM accounts WHERE code = %s AND account_type = 'ASSET' AND code = ANY(%s)",
+        (cash_code, list(CASH_BANK_ACCOUNT_CODES)),
+    )
+    if not ppay_acc or not cash_acc:
+        return jsonify({"error": f"Invalid disbursement account '{cash_code}' or missing Payroll Payable (2100)"}), 400
+    try:
+        with db_cursor(commit=True) as cur:
+            hold, je_id = pay_released_hold(cur, hold_id, cash_acc, ppay_acc, g.current_user["id"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except DualControlViolation as exc:
+        return jsonify({"error": str(exc)}), 403
+    except PayrollDraftConflict as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True, "hold": hold, "disbursement_journal_entry_id": je_id})
+
+
+@payroll_bp.route("/payroll/api/policy", methods=["GET"])
+@require_module("payroll", "view")
+def api_list_payroll_policies():
+    """Return current and scheduled immutable HR policy versions."""
+    rows = query_all(
+        "SELECT id, effective_from, policy_sha256, policy_json, approval_id, created_by, approved_by, created_at "
+        "FROM hr_policy_versions ORDER BY effective_from DESC LIMIT 50"
+    )
+    return jsonify({"ok": True, "policies": rows})
+
+
+@payroll_bp.route("/payroll/payslips/<int:payslip_id>.pdf", methods=["GET"])
+@require_module("payroll", "view")
+def api_download_v2_payslip_pdf(payslip_id: int):
+    """Scoped English-only payslip PDF download with Cache-Control: no-store (404 out of scope)."""
+    ctx = fetch_payslip_pdf_context(payslip_id)
+    if not ctx:
+        return jsonify({"error": "Payslip not found"}), 404
+    ps, emp, run, run_lines = ctx
+    user = g.current_user
+    can_view = False
+    view_dec = decide(user, "payroll", "view")
+    if is_superadmin_user(user) or has_permission(user, "payroll", "approve") or (view_dec.allowed and view_dec.scope == "all"):
+        can_view = True
+    else:
+        viewer_emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+        if viewer_emp and viewer_emp["id"] == ps["employee_id"] and has_permission(user, "payroll", "view"):
+            can_view = True
+    if not can_view:
+        return jsonify({"error": "Payslip not found"}), 404
+
+    req_lang = request.args.get("lang")
+    if req_lang is not None and req_lang.strip().lower() not in ("en", "bn", "bilingual"):
+        return jsonify({"error": "lang must be en"}), 400
+    pdf_bytes = build_payslip_pdf(ps, emp, run, lang="en", run_lines=run_lines)
+    safe_name = secure_filename(f"payslip-{ps['month_key']}-{ps['id']}.pdf") or "payslip.pdf"
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+api_create_payroll_run._sz_permission = ("payroll", "create")  # type: ignore[attr-defined]

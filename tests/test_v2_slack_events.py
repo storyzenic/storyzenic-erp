@@ -41,6 +41,7 @@ def test_slack_events_signature_replay_dedupe_retract_and_identity(app, client, 
             RETURNING id
             """
         ).fetchone()[0]
+        conn.execute("UPDATE employees SET preferred_language = 'en' WHERE id = %s", (emp_id,))
         conn.execute("UPDATE attendance_channel_identities SET is_active = FALSE WHERE channel_id = %s AND employee_id = %s", (chan_id, emp_id))
         conn.execute(
             """

@@ -35,7 +35,7 @@ def _setup_emp(conn, code: str = "SZ-LS01") -> tuple[int, int]:
         eid = row[0]
         conn.execute("UPDATE late_explanations SET status = 'withdrawn' WHERE employee_id = %s AND status = 'pending'", (eid,))
         conn.execute("DELETE FROM attendance_days WHERE employee_id = %s", (eid,))
-        conn.execute("DELETE FROM payroll_runs WHERE month_key = '2099-01'")
+        conn.execute("DELETE FROM payroll_runs WHERE month_key IN ('2099-01', '2025-12')")
         return eid, row[1]
     u_row = conn.execute("SELECT id FROM users WHERE email = 'editor@storyzenic.com'").fetchone()
     eid = conn.execute(
@@ -129,6 +129,10 @@ def test_worked_example_3_2_4_and_retroactive_excuse_reversal(app, test_db_url):
         assert by_trig[date(2026, 8, 6)] == "accrued"
         assert by_trig[date(2026, 8, 11)] == "voided"
 
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("UPDATE late_streak_penalties SET status = 'voided', status_reason = 'Test cleanup' WHERE employee_id = %s AND status = 'accrued'", (emp_id,))
+        conn.execute("UPDATE employees SET status = 'archived' WHERE id = %s", (emp_id,))
+
 
 def test_retroactive_excuse_on_locked_penalty_sets_reversal_pending_and_cross_month(app, test_db_url):
     dsn = test_db_url
@@ -138,13 +142,15 @@ def test_retroactive_excuse_on_locked_penalty_sets_reversal_pending_and_cross_mo
         emp_id = conn.execute("SELECT id FROM employees WHERE user_id = %s", (pm_uid,)).fetchone()[0]
         conn.execute("UPDATE employees SET start_date = DATE '2026-01-01' WHERE id = %s", (emp_id,))
         run_row = conn.execute("SELECT id FROM payroll_runs ORDER BY id LIMIT 1").fetchone()
+        created_synthetic_run = False
         if run_row:
             run_id = run_row[0]
         else:
             run_id = conn.execute(
-                "INSERT INTO payroll_runs (month_key, total_bdt, status, created_by) VALUES ('2099-01', 0.00, 'finalized', %s) RETURNING id",
+                "INSERT INTO payroll_runs (month_key, total_bdt, status, created_by) VALUES ('2025-12', 0.00, 'finalized', %s) RETURNING id",
                 (owner_id,),
             ).fetchone()[0]
+            created_synthetic_run = True
 
         for tbl, trg in (
             ("late_explanations", "trg_late_explanations_no_delete"),
@@ -195,6 +201,15 @@ def test_retroactive_excuse_on_locked_penalty_sets_reversal_pending_and_cross_mo
         row = query_one("SELECT status, status_reason FROM late_streak_penalties WHERE employee_id = %s AND trigger_date = DATE '2026-10-03'", (emp_id,))
         assert row["status"] == "reversal_pending"
         assert "retroactive" in row["status_reason"]
+
+    with psycopg.connect(test_db_url, autocommit=True) as conn:
+        conn.execute("ALTER TABLE late_streak_penalties DISABLE TRIGGER trg_late_streak_penalties_no_delete")
+        conn.execute("DELETE FROM late_streak_penalties WHERE employee_id = %s AND trigger_date = DATE '2026-10-03'", (emp_id,))
+        conn.execute("ALTER TABLE late_streak_penalties ENABLE TRIGGER trg_late_streak_penalties_no_delete")
+        if created_synthetic_run:
+            conn.execute("ALTER TABLE payroll_runs DISABLE TRIGGER trg_payroll_runs_no_delete")
+            conn.execute("DELETE FROM payroll_runs WHERE id = %s", (run_id,))
+            conn.execute("ALTER TABLE payroll_runs ENABLE TRIGGER trg_payroll_runs_no_delete")
 
 
 def test_late_explanation_api_not_late_422_and_withdraw_and_absence_breaks(app, client):

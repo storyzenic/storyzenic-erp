@@ -42,6 +42,8 @@ def e2e_page(_pw_browser, e2e_server_url):
     """Fresh Chromium context & page with console error + third-party origin tracking."""
     context = _pw_browser.new_context(viewport={"width": 1280, "height": 800})
     page = context.new_page()
+    page.set_default_timeout(60000)
+    page.set_default_navigation_timeout(60000)
     page.add_init_script(path=str(AXE_PATH))
     console_errors: list[str] = []
     third_party_urls: list[str] = []

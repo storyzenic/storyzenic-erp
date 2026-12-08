@@ -642,8 +642,28 @@ def run_red_flag_reminders() -> dict[str, int]:
     return _run()
 
 
+def run_payroll_autodraft() -> dict[str, Any]:
+    from app.payroll_engine import run_payroll_autodraft as _run
+
+    return _run()
+
+
+def run_payout_hold_escalation() -> dict[str, Any]:
+    from app.payroll_engine import run_payout_hold_escalation as _run
+
+    return _run()
+
+
 STEP_STATUS: dict[str, dict[str, Any]] = {}
-CORE_STEPS = ("sla_check", "attendance_channel_health", "unnotified_absence_scan", "automation_outbox", "integration_outbox")
+CORE_STEPS = (
+    "sla_check",
+    "attendance_channel_health",
+    "unnotified_absence_scan",
+    "payroll_autodraft",
+    "payout_hold_escalation",
+    "automation_outbox",
+    "integration_outbox",
+)
 LEADER_LOCK_KEY = 8421001
 _lock_skip_streak = 0
 STEP_WARN_SECONDS = 30.0
@@ -852,6 +872,8 @@ def run_once() -> "TickResult | bool":
         absent_mat = step("absent_materialization", run_daily_absent_materialization)
         rf_scan = step("unnotified_absence_scan", run_unnotified_absence_scan)
         rf_rem = step("red_flag_reminders", run_red_flag_reminders)
+        pay_auto = step("payroll_autodraft", run_payroll_autodraft)
+        pay_hold = step("payout_hold_escalation", run_payout_hold_escalation)
         subs = step("subscription_alerts", run_subscription_alerts)
         rets = step("monthly_retainer_drafts", run_monthly_retainer_drafts)
         inv_auto = step("overdue_invoice_automations", run_overdue_invoice_automations)
@@ -867,8 +889,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

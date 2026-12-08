@@ -359,7 +359,11 @@ def _pdf_allowed() -> bool:
 
 def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
     safe = secure_filename(filename) or "document.pdf"
-    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'inline; filename="{safe}"'})
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{safe}"', "Cache-Control": "no-store"},
+    )
 
 
 CLIENT_VISIBLE_INVOICE_STATUSES = ("sent", "partial", "paid")
@@ -455,16 +459,20 @@ def print_payslip_html(payslip_id: int):
 @enterprise_bp.route("/pdf/payslip/<int:payslip_id>.pdf")
 @require_login
 def download_payslip_pdf(payslip_id: int):
-    ps = query_one("SELECT * FROM payslips WHERE id = %s", (payslip_id,))
-    if not ps:
+    from app.payroll_engine import fetch_payslip_pdf_context
+
+    ctx = fetch_payslip_pdf_context(payslip_id)
+    if not ctx:
         abort(404)
+    ps, emp, run, run_lines = ctx
     if not _can_view_payslip(ps):
         abort(403)
-    emp = query_one("SELECT * FROM employees WHERE id = %s", (ps["employee_id"],)) or {}
-    run = query_one("SELECT * FROM payroll_runs WHERE id = %s", (ps["payroll_run_id"],)) or {}
     if not _pdf_allowed():
         return jsonify({"error": "Too many PDF requests; retry in a minute"}), 429
-    pdf_bytes = build_payslip_pdf(ps, emp, run)
+    req_lang = request.args.get("lang")
+    if req_lang is not None and req_lang.strip().lower() not in ("en", "bn", "bilingual"):
+        return jsonify({"error": "lang must be en"}), 400
+    pdf_bytes = build_payslip_pdf(ps, emp, run, lang="en", run_lines=run_lines)
     return _pdf_response(pdf_bytes, f"payslip-{ps['month_key']}-{ps['id']}.pdf")
 
 

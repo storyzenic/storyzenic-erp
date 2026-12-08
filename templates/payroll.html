@@ -11,6 +11,9 @@
   <button class="sz-tab" data-tab="profiles">Pay Profiles ({{ profiles | length }})</button>
   <button class="sz-tab" data-tab="bonuses">Bonuses &amp; Deductions</button>
   <button class="sz-tab" data-tab="payslips">Payslip Archive ({{ payslips | length }})</button>
+  {% if holds is defined and (is_superadmin() or can('payroll', 'approve')) %}
+  <button class="sz-tab" data-tab="holds">Payout Holds ({{ holds | selectattr('status', 'in', ['held', 'released']) | list | length }})</button>
+  {% endif %}
   {% if is_superadmin() or can('payroll', 'approve') or can('payroll', 'edit') %}
   <button class="br-btn" style="margin-left:auto;" type="button" data-click="window.szOpenModuleSettings('payroll')">Settings</button>
   <button class="br-btn" data-modal-open="prof-modal">+ Pay Profile</button>
@@ -52,26 +55,116 @@
 </div>
 
 <div class="sz-panel" id="tab-runs">
+  {% if active_draft %}
+  {% set d_run = active_draft.run %}
+  {% set d_warns = d_run.warnings_json or [] %}
+  {% set d_blocking = d_warns | selectattr('blocking') | list %}
+  {% set d_notes = d_warns | rejectattr('blocking') | list %}
+  <div class="br-card" style="margin-bottom:14px;" id="active-draft-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <div>
+        <strong>Payroll · {{ d_run.month_key }}</strong>
+        <span class="br-badge accent" style="margin-left:6px;">{{ d_run.status.upper() }} ({{ d_run.origin }})</span>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);" aria-label="Run lifecycle">
+        <span class="br-badge {{ 'ok' if d_run.status in ('draft','verified','finalized','paid') else '' }}">1. Draft</span> →
+        <span class="br-badge {{ 'ok' if d_run.status in ('verified','finalized','paid') else '' }}">2. Verified</span> →
+        <span class="br-badge {{ 'ok' if d_run.status in ('finalized','paid') else '' }}">3. Finalized</span> →
+        <span class="br-badge {{ 'ok' if d_run.status == 'paid' else '' }}">4. Paid</span>
+      </div>
+    </div>
+    {% if d_blocking %}
+    <div class="br-badge bad" style="display:block;padding:8px 10px;margin-bottom:8px;white-space:normal;">
+      ⚠ {{ d_blocking | length }} blocking issue(s): {{ d_blocking | map(attribute='message') | join(' · ') }}
+    </div>
+    {% endif %}
+    {% if d_notes %}
+    <div class="br-badge" style="display:block;padding:8px 10px;margin-bottom:8px;white-space:normal;">
+      ⓘ {{ d_notes | length }} note(s): {{ d_notes | map(attribute='message') | join(' · ') }}
+    </div>
+    {% endif %}
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead><tr><th scope="col">Employee</th><th scope="col" class="sz-num">Gross (BDT)</th><th scope="col" class="sz-num">Deductions &amp; Tax</th><th scope="col" class="sz-num">Net (BDT)</th><th scope="col">Hold</th></tr></thead>
+        <tbody>
+          {% for eb in active_draft.employees %}
+          <tr>
+            <td>
+              <details>
+                <summary style="cursor:pointer;font-weight:600;">{{ eb.full_name }} <span style="color:var(--text-muted);font-size:11px;">({{ eb.employee_code }})</span></summary>
+                <table class="br-table" style="margin-top:6px;font-size:12px;">
+                  <thead><tr><th scope="col">Component</th><th scope="col">Kind</th><th scope="col">Arithmetic</th><th scope="col" class="sz-num">Amount (BDT)</th></tr></thead>
+                  <tbody>
+                    {% for ln in eb.lines %}
+                    <tr>
+                      <td>{{ ln.description_en }}</td>
+                      <td>{{ ln.kind }}</td>
+                      <td style="font-family:var(--font-mono);">{{ ln.quantity }} {{ ln.unit }} × {{ ln.rate_bdt }} × {{ ln.multiplier }}</td>
+                      <td class="sz-num">{{ ln.amount_bdt }}</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </details>
+            </td>
+            <td class="sz-num">{{ eb.gross_bdt }}</td>
+            <td class="sz-num">{{ "%.2f" | format((eb.deductions_bdt | float) + (eb.tax_bdt | float)) }}</td>
+            <td class="sz-num"><strong>{{ eb.net_bdt }}</strong></td>
+            <td>{% if eb.payout_held %}<span class="br-badge warn">HOLD</span>{% else %}—{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if active_draft.changes_since_previous %}
+    <div style="margin-top:8px;font-size:12px;color:var(--text-secondary);">
+      <strong>Changes since previous draft:</strong>
+      {% for ch in active_draft.changes_since_previous %}{{ ch.full_name }} ({{ ch.delta_bdt }} BDT){% if not loop.last %}, {% endif %}{% endfor %}
+    </div>
+    {% endif %}
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+      <button type="button" class="br-btn" data-action="rebuild-run" data-id="{{ d_run.id }}">Rebuild Draft</button>
+      {% if d_run.status == 'draft' %}
+      <button type="button" class="br-btn br-btn-primary" data-action="verify-run" data-id="{{ d_run.id }}" {% if d_blocking %}disabled title="Resolve blocking warnings first"{% endif %}>Verify Draft</button>
+      {% if d_blocking %}<span style="font-size:12px;color:var(--st-danger);">Disabled: {{ d_blocking | length }} blocking issue(s)</span>{% endif %}
+      {% elif d_run.status == 'verified' and is_superadmin() %}
+      <button type="button" class="br-btn br-btn-primary" data-action="approve-run" data-id="{{ d_run.id }}">Approve &amp; Finalize ({{ d_run.total_bdt }} BDT{% if d_run.held_net_bdt > 0 %}, {{ d_run.held_net_bdt }} BDT held{% endif %})</button>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th scope="col">Month</th><th scope="col">Run Date</th><th scope="col" class="sz-num">Total Disbursed (BDT)</th><th scope="col">Status</th><th scope="col">Finalized At</th><th scope="col">Action</th></tr></thead>
+      <thead><tr><th scope="col">Month</th><th scope="col">Run Date</th><th scope="col" class="sz-num">Net Payable (BDT)</th><th scope="col">Status</th><th scope="col">Finalized At</th><th scope="col">Action</th></tr></thead>
       <tbody>
         {% for r in runs %}
         <tr>
-          <td><strong>{{ r.month_key }}</strong></td>
+          <td><strong>{{ r.month_key }}</strong>{% if r.origin == 'autodraft' %} <span class="br-badge">AUTO</span>{% endif %}</td>
           <td>{{ r.run_date }}</td>
-          <td class="sz-num"><strong>{{ "{:,.2f}".format(r.total_bdt) }} BDT</strong></td>
-          <td><span class="br-badge {{ 'ok' if r.status == 'paid' else 'accent' }}">{{ r.status.upper() }}</span></td>
+          <td class="sz-num"><strong>{{ "{:,.2f}".format(r.total_bdt) }} BDT</strong>{% if r.held_net_bdt and r.held_net_bdt > 0 %}<div style="font-size:11px;color:var(--text-muted);">Held: {{ "{:,.2f}".format(r.held_net_bdt) }} BDT</div>{% endif %}</td>
+          <td><span class="br-badge {{ 'ok' if r.status == 'paid' else ('warn' if r.status in ('draft','superseded') else 'accent') }}">{{ r.status.upper() }}</span></td>
           <td>{{ r.finalized_at | dhaka if r.finalized_at else '—' }}</td>
-          <td>
-            {% if (is_superadmin() or can('payroll', 'approve')) and r.status == 'finalized' %}
-              {% if not r.approved_by and r.created_by != current_user.id %}
-              <button class="br-btn br-btn-success" data-click="approveRun({{ r.id }})">Approve</button>
-              {% endif %}
-              {% if r.approved_by or r.created_by != current_user.id %}
-              <button class="br-btn br-btn-primary" data-click="disburseRun({{ r.id }})">Disburse</button>
-              {% else %}
-              <span style="font-size:11px;color:var(--text-muted);">Awaiting dual-control approval</span>
+          <td style="display:flex;gap:6px;flex-wrap:wrap;">
+            {% if (is_superadmin() or can('payroll', 'approve')) %}
+              {% if r.status == 'draft' %}
+                <button class="br-btn" data-action="rebuild-run" data-id="{{ r.id }}">Rebuild</button>
+                <button class="br-btn br-btn-success" data-action="verify-run" data-id="{{ r.id }}">Verify</button>
+              {% elif r.status == 'verified' %}
+                {% if is_superadmin() and r.verified_by != current_user.id %}
+                <button class="br-btn br-btn-primary" data-action="approve-run" data-id="{{ r.id }}">Finalize (MFA)</button>
+                {% else %}
+                <span style="font-size:11px;color:var(--text-muted);">Awaiting CEO MFA sign-off</span>
+                {% endif %}
+              {% elif r.status == 'finalized' %}
+                {% if not r.approved_by and r.created_by != current_user.id %}
+                <button class="br-btn br-btn-success" data-click="approveRun({{ r.id }})">Approve</button>
+                {% endif %}
+                {% if r.approved_by or r.created_by != current_user.id %}
+                <button class="br-btn br-btn-primary" data-click="disburseRun({{ r.id }})">Disburse</button>
+                {% else %}
+                <span style="font-size:11px;color:var(--text-muted);">Awaiting dual-control approval</span>
+                {% endif %}
               {% endif %}
             {% endif %}
           </td>
@@ -123,7 +216,7 @@
 <div class="sz-panel" id="tab-payslips">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Month</th><th>Employee</th><th class="sz-num">Gross (BDT)</th><th class="sz-num">Deductions (BDT)</th><th class="sz-num">Net Pay (BDT)</th><th>Actions</th></tr></thead>
+      <thead><tr><th scope="col">Month</th><th scope="col">Employee</th><th scope="col" class="sz-num">Gross (BDT)</th><th scope="col" class="sz-num">Deductions (BDT)</th><th scope="col" class="sz-num">Net Pay (BDT)</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
       <tbody>
         {% for ps in payslips %}
         <tr>
@@ -132,18 +225,51 @@
           <td class="sz-num">{{ ps.gross_bdt }}</td>
           <td class="sz-num">{{ ps.deductions_bdt }}</td>
           <td class="sz-num"><strong>{{ ps.net_bdt }}</strong></td>
-          <td style="display:flex;gap:6px;">
+          <td>{% if ps.payout_held %}<span class="br-badge warn">HOLD</span>{% else %}<span class="br-badge ok">CLEARED</span>{% endif %}</td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap;">
             <a class="br-btn" style="padding:3px 8px;font-size:11px;" href="/print/payslip/{{ ps.id }}" target="_blank">Print</a>
-            <a class="br-btn" style="padding:3px 8px;font-size:11px;" href="/pdf/payslip/{{ ps.id }}.pdf" target="_blank">PDF</a>
+            <a class="br-btn" style="padding:3px 8px;font-size:11px;" href="/payroll/payslips/{{ ps.id }}.pdf" target="_blank">Download PDF</a>
           </td>
         </tr>
         {% else %}
-        <tr><td colspan="6" class="sz-empty">No payslips generated yet.</td></tr>
+        <tr><td colspan="7" class="sz-empty">No payslips generated yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
 </div>
+
+{% if holds is defined and (is_superadmin() or can('payroll', 'approve')) %}
+<div class="sz-panel" id="tab-holds">
+  <div class="br-table-wrap">
+    <table class="br-table">
+      <thead><tr><th scope="col">Month</th><th scope="col">Employee</th><th scope="col" class="sz-num">Held Net (BDT)</th><th scope="col">Statutory Deadline</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+      <tbody>
+        {% for h in holds %}
+        <tr>
+          <td><strong>{{ h.month_key }}</strong></td>
+          <td>{{ h.full_name }} ({{ h.employee_code }})</td>
+          <td class="sz-num"><strong>{{ h.held_net_bdt }}</strong></td>
+          <td>{{ h.statutory_deadline }}</td>
+          <td><span class="br-badge {{ 'ok' if h.status == 'paid' else ('accent' if h.status == 'released' else 'warn') }}">{{ h.status.upper() }}</span></td>
+          <td>
+            {% if h.status == 'released' %}
+            <button type="button" class="br-btn br-btn-primary" data-action="pay-hold" data-id="{{ h.id }}">Disburse Hold</button>
+            {% elif h.status == 'held' %}
+            <a class="br-btn" href="/people/red-flags">Review Flag</a>
+            {% else %}
+            —
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="sz-empty">No salary payout holds recorded.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 
 <div class="sz-modal-backdrop" id="prof-modal">
   <div class="sz-modal">
@@ -248,7 +374,8 @@ function runPayroll() {
     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
       if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
-      window.szToast('Payroll finalized! Total ' + res.j.payroll_run.total_bdt + ' BDT');
+      var st = res.j.payroll_run && res.j.payroll_run.status;
+      window.szToast((st === 'draft' ? 'Payroll draft built: ' : 'Payroll finalized! Total ') + res.j.payroll_run.total_bdt + ' BDT');
       location.reload();
     });
 }
@@ -272,5 +399,40 @@ function disburseRun(id) {
       location.reload();
     });
 }
+document.addEventListener('click', function (e) {
+  var b = e.target.closest('button[data-action]');
+  if (!b) return;
+  var action = b.dataset.action;
+  var id = b.dataset.id;
+  if (action === 'rebuild-run') {
+    window.szFetch('/payroll/api/runs/' + id + '/rebuild', { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Rebuild failed', 'error');
+        window.szToast(res.j.rebuilt ? 'Draft rebuilt' : 'Draft unchanged');
+        location.reload();
+      });
+  } else if (action === 'verify-run') {
+    window.szFetch('/payroll/api/runs/' + id + '/verify', { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Verify failed', 'error');
+        window.szToast('Payroll draft verified');
+        location.reload();
+      });
+  } else if (action === 'approve-run') {
+    approveRun(id);
+  } else if (action === 'pay-hold') {
+    var acct = prompt('Cash/Bank account code (1010, 1020, 1030):', '1010');
+    if (!acct) return;
+    window.szFetch('/payroll/api/holds/' + id + '/pay', { method: 'POST', body: JSON.stringify({ account_code: acct }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Hold disbursement failed', 'error');
+        window.szToast('Held salary disbursed');
+        location.reload();
+      });
+  }
+});
 </script>
 {% endblock %}

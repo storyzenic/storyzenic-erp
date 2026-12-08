@@ -74,6 +74,10 @@ RECENT_AUTH_REQUIRED_PATHS = frozenset(
         ("POST", "/people/api/red-flags/<int:flag_id>/unblock"),
         ("POST", "/people/api/red-flags/<int:flag_id>/void"),
         ("POST", "/settings/api/hr/policy-versions"),
+        # Phase 3 R routes
+        ("POST", "/payroll/api/runs/<int:run_id>/rebuild"),
+        ("POST", "/payroll/api/runs/<int:run_id>/verify"),
+        ("POST", "/payroll/api/holds/<int:hold_id>/pay"),
     }
 )
 
@@ -103,9 +107,9 @@ def test_every_non_public_route_carries_sz_permission(app):
     p_missing = [
         item
         for item in missing
-        if item[0].startswith(("/people", "/attendance", "/settings/roles", "/settings/api/roles", "/settings/api/users", "/settings/api/hr"))
+        if item[0].startswith(("/people", "/attendance", "/payroll", "/settings/roles", "/settings/api/roles", "/settings/api/users", "/settings/api/hr"))
     ]
-    assert p_missing == [], f"Unannotated Phase 1/2 routes: {p_missing}"
+    assert p_missing == [], f"Unannotated Phase 1/2/3 routes: {p_missing}"
 
 
 def test_phase1_and_2_sensitive_routes_carry_require_recent_auth(app):
