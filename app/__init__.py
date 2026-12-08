@@ -40,6 +40,7 @@ _CSRF_EXEMPT_PATHS = (
     "/api/v1/webhooks",
     "/api/v1/mcp",
     "/api/public/v1/website",
+    "/integrations/slack/events",
 )
 _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 _DEFAULT_DB_PASSWORD_MARKER = "storyzenic_dev_pass"  # noqa: S105 - published dev default that must be rejected, not a secret

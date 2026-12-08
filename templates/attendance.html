@@ -5,17 +5,34 @@
 {% block back_url %}/{% endblock %}
 
 {% block content %}
-<div class="sz-tabs" style="margin-bottom:14px;">
+<div class="sz-tabs" style="margin-bottom:14px;" {% if ui_lang == 'bn' %}lang="bn"{% endif %}>
   <button class="sz-tab active" data-tab="register">Daily Attendance Register ({{ days | length }})</button>
   {% if can_edit_devices %}<button class="sz-tab" data-tab="devices">ZKTeco K40 Devices ({{ devices | length }})</button>{% endif %}
+  <button class="sz-tab" data-tab="explanations">{{ t_fn('att.explain_late') }} &amp; Streaks ({{ late_explanations | length }})</button>
   <button class="sz-tab" data-tab="corrections">Remote &amp; Corrections ({{ corrections | length }})</button>
   <button class="sz-tab" data-tab="shifts">Shifts &amp; Holiday Rules</button>
-  <button class="sz-tab" data-tab="overtime">Overtime Summary</button>
+  <button class="sz-tab" data-tab="overtime">{{ t_fn('att.overtime') }} Summary &amp; Off-Day</button>
+  {% if can_manage_channels %}<button class="sz-tab" data-tab="channels">Channels &amp; Outages</button>{% endif %}
   <a class="br-btn" style="margin-left:auto;" href="/leave-calendar">Leave &amp; Shift Calendar</a>
   {% if is_superadmin() or can('attendance', 'manage_settings') or can('attendance', 'approve') %}
   <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('attendance')">Settings</button>
   {% endif %}
 </div>
+
+{% if web_checkin_enabled or streak_info %}
+<div class="br-card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;" {% if ui_lang == 'bn' %}lang="bn"{% endif %}>
+  {% if web_checkin_enabled %}
+  <button type="button" class="br-btn br-btn-primary" data-action="web-check" data-kind="check_in">{{ t_fn('att.check_in_btn') }}</button>
+  <button type="button" class="br-btn" data-action="web-check" data-kind="check_out">{{ t_fn('att.check_out_btn') }}</button>
+  {% endif %}
+  {% if streak_info %}
+  <span style="font-size:12.5px;color:var(--text-secondary);">
+    <strong>{{ t_fn('att.late_streak') }}:</strong> {{ streak_info.counter }} active late day(s)
+    {% if streak_info.live_penalties %} · <span class="br-badge warn">{{ streak_info.live_penalties | length }} penalty accrued/locked</span>{% endif %}
+  </span>
+  {% endif %}
+</div>
+{% endif %}
 
 <div class="sz-panel active" id="tab-register">
   <form method="get" action="/attendance" style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:10px;">
@@ -26,7 +43,7 @@
   </form>
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Date</th><th>Employee</th><th>Shift</th><th>First In (Dhaka)</th><th>Last Out (Dhaka)</th><th class="sz-num">Worked</th><th class="sz-num">Late</th><th class="sz-num">OT</th><th>Status</th></tr></thead>
+      <thead><tr><th scope="col">Date</th><th scope="col">Employee</th><th scope="col">Shift</th><th scope="col">First In (Dhaka)</th><th scope="col">Last Out (Dhaka)</th><th scope="col" class="sz-num">Worked</th><th scope="col" class="sz-num">Late</th><th scope="col" class="sz-num">OT</th><th scope="col">Channel / State</th><th scope="col">Status</th></tr></thead>
       <tbody>
         {% for d in days %}
         <tr>
@@ -36,12 +53,22 @@
           <td class="sz-timer" style="text-align:left;">{{ d.first_in_utc | dhaka }}</td>
           <td class="sz-timer" style="text-align:left;">{{ d.last_out_utc | dhaka }}</td>
           <td class="sz-num">{{ (d.worked_minutes // 60) }}h {{ (d.worked_minutes % 60) }}m</td>
-          <td class="sz-num">{{ d.late_minutes }}m</td>
+          <td class="sz-num">
+            {{ d.late_minutes }}m
+            {% if d.late_minutes > 0 %}
+            <button type="button" class="br-btn" style="padding:2px 6px;font-size:11px;margin-left:4px;" data-action="prefill-late-exp" data-work-date="{{ d.work_date }}">Explain</button>
+            {% endif %}
+          </td>
           <td class="sz-num">{{ d.ot_minutes }}m</td>
+          <td>
+            <span class="br-badge {% if d.verification_state == 'conflict' %}bad{% elif d.verification_state in ('uncorroborated', 'pending_review') %}warn{% elif d.verification_state in ('verified', 'manual') %}ok{% endif %}">{{ d.verification_state or 'legacy' }}</span>
+            {% if d.in_channel_key %}<span style="font-size:11px;color:var(--text-secondary);">via {{ d.in_channel_key }}</span>{% endif %}
+            {% if d.conflict_flags %}<div style="font-size:11px;color:var(--br-amber);">{{ d.conflict_flags | join(', ') }}</div>{% endif %}
+          </td>
           <td><span class="br-badge {% if d.status == 'present' %}ok{% elif d.status == 'late' %}warn{% elif d.status == 'absent' %}bad{% else %}accent{% endif %}">{{ d.status.upper() }}</span></td>
         </tr>
         {% else %}
-        <tr><td colspan="9" class="sz-empty">No attendance days in this range. Open ZKTeco K40 Devices tab to run Sync.</td></tr>
+        <tr><td colspan="10" class="sz-empty">No attendance days in this range. Open ZKTeco K40 Devices tab to run Sync.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -152,6 +179,7 @@
           <option value="remote_checkin">Remote Work Check-In</option>
           <option value="missing_punch">Missing K40 Punch</option>
           <option value="time_fix">Time Correction</option>
+          <option value="channel_conflict">Channel Conflict Resolution</option>
         </select>
         <label class="sz-sr-only" for="corr-work-date">Work date (Dhaka)</label>
         <input class="br-input" id="corr-work-date" type="date" name="work_date" aria-label="Work date (Dhaka)">
@@ -215,11 +243,68 @@
   </div>
 </div>
 
+<div class="sz-panel" id="tab-explanations" {% if ui_lang == 'bn' %}lang="bn"{% endif %}>
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3 style="margin-top:0;">{{ t_fn('att.explain_late') }}</h3>
+      <form id="late-exp-form" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="sz-field"><label for="le-work-date">Work Date</label><input class="br-input" id="le-work-date" type="date" name="work_date" required></div>
+        <div class="sz-field"><label for="le-reason-code">Category</label>
+          <select class="br-select" id="le-reason-code" name="reason_code">
+            <option value="traffic">Traffic / Commute</option>
+            <option value="transport">Public Transport</option>
+            <option value="health">Health / Medical</option>
+            <option value="family">Family Emergency</option>
+            <option value="weather_or_hartal">Weather / Hartal</option>
+            <option value="client_call">Late Client Call</option>
+            <option value="device_or_channel_issue">Device / Channel Issue</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div class="sz-field"><label for="le-reason-text">Explanation (min 10 characters)</label><textarea class="br-textarea" id="le-reason-text" name="reason_text" rows="3" minlength="10" required></textarea></div>
+        <div class="sz-field"><label for="le-evidence">Evidence HTTPS URL (optional)</label><input class="br-input" id="le-evidence" name="evidence_url" type="url" placeholder="https://..."></div>
+        <button class="br-btn br-btn-primary" type="submit">{{ t_fn('att.submit_explanation') }}</button>
+      </form>
+    </div>
+    <div class="br-card">
+      <h3 style="margin-top:0;">Late Explanations Queue ({{ late_explanations | length }})</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th scope="col">Date</th><th scope="col">Employee</th><th scope="col">Reason</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+          <tbody>
+            {% for le in late_explanations %}
+            <tr>
+              <td>{{ le.work_date }}</td>
+              <td>{{ le.full_name }}</td>
+              <td style="font-size:12px;"><strong>{{ le.reason_code }}</strong>: {{ le.reason_text }}</td>
+              <td><span class="br-badge {% if le.status == 'excused' %}ok{% elif le.status == 'pending' %}warn{% elif le.status == 'unexcused' %}bad{% endif %}">{{ le.status }}</span></td>
+              <td>
+                {% if is_attendance_manager and le.status in ('pending', 'excused', 'unexcused') %}
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="br-btn br-btn-primary" data-action="decide-le" data-id="{{ le.id }}" data-decision="excused">Excuse</button>
+                  <button type="button" class="br-btn" data-action="decide-le" data-id="{{ le.id }}" data-decision="unexcused">Reject</button>
+                </div>
+                {% endif %}
+                {% if le.status == 'pending' %}
+                <button type="button" class="br-btn" data-action="withdraw-le" data-id="{{ le.id }}">Withdraw</button>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="sz-empty">No late explanations recorded.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="sz-panel" id="tab-overtime">
-  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">Overtime totals for {{ range_from }} to {{ range_to }} (computed over the whole range, not only the visible register page).</div>
-  <div class="br-table-wrap">
+  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">Overtime totals for {{ range_from }} to {{ range_to }} &amp; v2 approval queues.</div>
+  <div class="br-table-wrap" style="margin-bottom:16px;">
     <table class="br-table">
-      <thead><tr><th>Employee</th><th class="sz-num">OT Days</th><th class="sz-num">Worked</th><th class="sz-num">Overtime</th></tr></thead>
+      <thead><tr><th scope="col">Employee</th><th scope="col" class="sz-num">OT Days</th><th scope="col" class="sz-num">Worked</th><th scope="col" class="sz-num">Legacy OT</th></tr></thead>
       <tbody>
         {% for o in ot_summary %}
         <tr><td><strong>{{ o.full_name }}</strong></td><td class="sz-num">{{ o.ot_days }}</td><td class="sz-num">{{ (o.worked_minutes // 60) }}h {{ (o.worked_minutes % 60) }}m</td><td class="sz-num"><strong style="color:var(--brand-yellow);">{{ o.ot_minutes }}m</strong></td></tr>
@@ -229,7 +314,98 @@
       </tbody>
     </table>
   </div>
+
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3 style="margin-top:0;">Overtime Candidates ({{ overtime_queue | length }})</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th scope="col">Date</th><th scope="col">Employee</th><th scope="col">Eligible</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+          <tbody>
+            {% for oc in overtime_queue %}
+            <tr>
+              <td>{{ oc.work_date }}</td>
+              <td>{{ oc.full_name }} ({{ oc.kind }})</td>
+              <td>{{ oc.eligible_minutes }}m</td>
+              <td><span class="br-badge {% if oc.status == 'approved' %}ok{% elif oc.status == 'pending' %}warn{% elif oc.status == 'rejected' %}bad{% endif %}">{{ oc.status }}</span></td>
+              <td>
+                {% if is_attendance_manager and oc.status == 'pending' %}
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="br-btn br-btn-primary" data-action="decide-ot" data-id="{{ oc.id }}" data-decision="approve">Approve</button>
+                  <button type="button" class="br-btn" data-action="decide-ot" data-id="{{ oc.id }}" data-decision="reject">Reject</button>
+                </div>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="sz-empty">No overtime candidates yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="br-card">
+      <h3 style="margin-top:0;">Off-Day Work Awards ({{ off_day_awards | length }})</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th scope="col">Date</th><th scope="col">Employee</th><th scope="col">Fraction</th><th scope="col">Verification</th><th scope="col">Action</th></tr></thead>
+          <tbody>
+            {% for oa in off_day_awards %}
+            <tr>
+              <td>{{ oa.work_date }} ({{ oa.off_day_kind }})</td>
+              <td>{{ oa.full_name }}</td>
+              <td>{{ oa.day_fraction }}x</td>
+              <td><span class="br-badge {% if oa.verification in ('auto_verified', 'hr_verified') %}ok{% elif oa.verification == 'pending' %}warn{% else %}bad{% endif %}">{{ oa.verification }}</span></td>
+              <td>
+                {% if is_attendance_manager and oa.verification == 'pending' %}
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="br-btn br-btn-primary" data-action="verify-od" data-id="{{ oa.id }}" data-decision="hr_verified">Verify</button>
+                  <button type="button" class="br-btn" data-action="verify-od" data-id="{{ oa.id }}" data-decision="rejected">Reject</button>
+                </div>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="sz-empty">No off-day work awards yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 </div>
+
+{% if can_manage_channels %}
+<div class="sz-panel" id="tab-channels">
+  <div class="sz-grid-2">
+    <div class="br-card">
+      <h3 style="margin-top:0;">Attendance Channels</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Channel</th><th scope="col">Role</th><th scope="col">Health</th><th scope="col">Enabled</th></tr></thead>
+        <tbody>
+          {% for ch in channels %}
+          <tr><td><strong>{{ ch.display_name }}</strong> ({{ ch.channel_key }})</td><td>{{ ch.role }}</td><td>{{ ch.health_status }}</td><td>{{ 'Yes' if ch.is_enabled else 'No' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="br-card">
+      <h3 style="margin-top:0;">Declare Outage / Emergency Holiday</h3>
+      <form id="outage-form" class="sz-form-grid" style="margin-bottom:12px;">
+        <div class="sz-field"><label for="out-chan">Channel</label><input class="br-input" id="out-chan" name="channel_key" value="slack"></div>
+        <div class="sz-field"><label for="out-note">Note</label><input class="br-input" id="out-note" name="note" placeholder="Slack outage description"></div>
+        <div style="grid-column:1/-1;"><button type="submit" class="br-btn">Declare Channel Outage</button></div>
+      </form>
+      <form id="em-holiday-form" class="sz-form-grid">
+        <div class="sz-field"><label for="eh-date">Emergency Holiday Date</label><input class="br-input" id="eh-date" type="date" name="holiday_date" required></div>
+        <div class="sz-field"><label for="eh-name">Name</label><input class="br-input" id="eh-name" name="holiday_name" value="Emergency Closure" required></div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="eh-reason">Declared Reason (min 10 chars)</label><input class="br-input" id="eh-reason" name="declared_reason" minlength="10" required></div>
+        <div style="grid-column:1/-1;"><button type="submit" class="br-btn br-btn-primary">Declare Holiday &amp; Void Absence Flags</button></div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block extra_scripts %}
@@ -392,6 +568,98 @@ document.addEventListener('click', function (ev) {
   else if (action === 'mock-sync') runMockSync();
   else if (action === 'open-device-modal') openDeviceModal();
   else if (action === 'edit-device') editDevice(JSON.parse(b.dataset.device));
+  else if (action === 'web-check') {
+    window.szFetch('/attendance/api/check', { method: 'POST', body: JSON.stringify({ kind: b.dataset.kind }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        window.szToast(res.j.message || 'Recorded');
+        reloadOnTab('register', 600);
+      });
+  } else if (action === 'prefill-late-exp') {
+    var di = document.getElementById('le-work-date');
+    if (di) di.value = b.dataset.workDate;
+    activateAttTab('explanations');
+  } else if (action === 'decide-le') {
+    var note = b.dataset.decision === 'unexcused' ? prompt('Review note (min 5 characters):') : 'Excused by HR';
+    if (b.dataset.decision === 'unexcused' && !note) return;
+    window.szFetch('/attendance/api/late-explanations/' + b.dataset.id + '/decide', {
+      method: 'POST',
+      body: JSON.stringify({ decision: b.dataset.decision, review_note: note || '' })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        reloadOnTab('explanations', 300);
+      });
+  } else if (action === 'withdraw-le') {
+    window.szFetch('/attendance/api/late-explanations/' + b.dataset.id + '/withdraw', { method: 'POST', body: '{}' })
+      .then(function (r) { if (r.ok) reloadOnTab('explanations', 200); });
+  } else if (action === 'decide-ot') {
+    var otnote = b.dataset.decision === 'reject' ? prompt('Rejection note:') : 'Approved';
+    if (b.dataset.decision === 'reject' && !otnote) return;
+    window.szFetch('/attendance/api/overtime/' + b.dataset.id + '/decide', {
+      method: 'POST',
+      body: JSON.stringify({ action: b.dataset.decision, note: otnote || '' })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        reloadOnTab('overtime', 300);
+      });
+  } else if (action === 'verify-od') {
+    window.szFetch('/attendance/api/off-day-awards/' + b.dataset.id + '/verify', {
+      method: 'POST',
+      body: JSON.stringify({ verification: b.dataset.decision })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        reloadOnTab('overtime', 300);
+      });
+  }
 });
+var leForm = document.getElementById('late-exp-form');
+if (leForm) {
+  leForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/attendance/api/late-explanations', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        window.szToast('Late explanation submitted');
+        reloadOnTab('explanations', 400);
+      });
+  });
+}
+var outForm = document.getElementById('outage-form');
+if (outForm) {
+  outForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/attendance/api/outages', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        window.szToast('Outage declared');
+        reloadOnTab('channels', 400);
+      });
+  });
+}
+var ehForm = document.getElementById('em-holiday-form');
+if (ehForm) {
+  ehForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/attendance/api/holidays/emergency', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        window.szToast('Holiday declared; ' + res.j.voided_flags + ' red flags voided');
+        reloadOnTab('channels', 400);
+      });
+  });
+}
 </script>
 {% endblock %}

@@ -78,6 +78,8 @@ APPROVAL_ENTITY_MODULE = {
     "payroll_run_void": "payroll",
     "tds_remittance": "payroll",
     "subscription_change": "subscriptions",
+    "hr_policy_version": "payroll",
+    "attendance_channel": "attendance",
 }
 
 
@@ -848,6 +850,21 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
         from app.blueprints.payroll import execute_payroll_run_void
 
         execute_payroll_run_void(cur, eid, approver_id, approval["reason"] or "Approved payroll run void")
+    elif etype == "hr_policy_version":
+        from app.policy import apply_approved_hr_policy_version, policy_change_requires_owner, get_policy
+
+        proposed_pol = payload.get("policy_json") or {}
+        eff_str = str(payload.get("effective_from") or "")
+        from datetime import date as _date
+
+        baseline = get_policy(cur, _date.fromisoformat(eff_str))["policy"]
+        if policy_change_requires_owner(baseline, proposed_pol):
+            _require_owner_in_pair(cur, approval, approver_id, "OT multiplier below 2.00 or late penalty mode changes")
+        apply_approved_hr_policy_version(cur, payload, approval["creator_id"], approver_id, approval["id"])
+    elif etype == "attendance_channel" and eid:
+        from app.attendance_engine import apply_approved_channel_change
+
+        apply_approved_channel_change(cur, eid, payload, approver_id, approval["id"])
     else:
         raise ValueError(f"No apply handler for approval entity_type '{etype}'")
 

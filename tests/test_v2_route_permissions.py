@@ -38,6 +38,9 @@ PUBLIC_OR_SESSION_ENDPOINTS = frozenset(
         "public_site.api_public_site_data",
         "public_site.api_public_contact",
         "integrations.slack_actions_webhook",
+        "integrations.webhook_slack_interactive",
+        "integrations.webhook_slack_events",
+        "integrations.webhook_telegram_events",
         "integrations.review_webhook",
         "integrations.framer_webhook",
         "integrations.attendance_push",
@@ -49,14 +52,28 @@ PUBLIC_OR_SESSION_ENDPOINTS = frozenset(
 
 RECENT_AUTH_REQUIRED_PATHS = frozenset(
     {
-        "/people/api/<int:employee_id>/identity-docs",
-        "/people/api/<int:employee_id>/identity-docs/<int:doc_id>/reveal",
-        "/people/api/<int:employee_id>/payout-methods",
-        "/settings/api/roles",
-        "/settings/api/roles/<int:role_id>/permissions",
-        "/settings/api/roles/<int:role_id>/archive",
-        "/settings/api/users/<int:user_id>/role",
-        "/settings/api/users/<int:user_id>/overrides",
+        ("POST", "/people/api/<int:employee_id>/identity-docs"),
+        ("GET", "/people/api/<int:employee_id>/identity-docs/<int:doc_id>/reveal"),
+        ("POST", "/people/api/<int:employee_id>/payout-methods"),
+        ("POST", "/settings/api/roles"),
+        ("PUT", "/settings/api/roles/<int:role_id>/permissions"),
+        ("POST", "/settings/api/roles/<int:role_id>/archive"),
+        ("PUT", "/settings/api/users/<int:user_id>/role"),
+        ("PUT", "/settings/api/users/<int:user_id>/overrides"),
+        # Phase 2 R routes
+        ("PATCH", "/attendance/api/channels/<int:channel_id>"),
+        ("POST", "/attendance/api/identities"),
+        ("POST", "/attendance/api/outages"),
+        ("POST", "/attendance/api/holidays/emergency"),
+        ("POST", "/attendance/api/late-explanations/<int:exp_id>/decide"),
+        ("POST", "/attendance/api/overtime/<int:cand_id>/decide"),
+        ("POST", "/attendance/api/overtime/bulk-decide"),
+        ("POST", "/attendance/api/off-day-awards/<int:award_id>/verify"),
+        ("POST", "/people/api/red-flags"),
+        ("POST", "/people/api/red-flags/<int:flag_id>/confirm"),
+        ("POST", "/people/api/red-flags/<int:flag_id>/unblock"),
+        ("POST", "/people/api/red-flags/<int:flag_id>/void"),
+        ("POST", "/settings/api/hr/policy-versions"),
     }
 )
 
@@ -83,15 +100,21 @@ def test_every_non_public_route_carries_sz_permission(app):
             continue
         if not _has_attr_in_chain(fn, "_sz_permission"):
             missing.append((rule.rule, ep))
-    # Assert no Phase 1 blueprint route is unannotated
-    p1_missing = [item for item in missing if item[0].startswith(("/people", "/settings/roles", "/settings/api/roles", "/settings/api/users"))]
-    assert p1_missing == [], f"Unannotated Phase 1 routes: {p1_missing}"
+    p_missing = [
+        item
+        for item in missing
+        if item[0].startswith(("/people", "/attendance", "/settings/roles", "/settings/api/roles", "/settings/api/users", "/settings/api/hr"))
+    ]
+    assert p_missing == [], f"Unannotated Phase 1/2 routes: {p_missing}"
 
 
-def test_phase1_sensitive_routes_carry_require_recent_auth(app):
-    rules_by_path = {rule.rule: rule.endpoint for rule in app.url_map.iter_rules()}
-    for path in RECENT_AUTH_REQUIRED_PATHS:
-        ep = rules_by_path.get(path)
-        assert ep is not None, f"Missing expected Phase 1 route: {path}"
+def test_phase1_and_2_sensitive_routes_carry_require_recent_auth(app):
+    rules_by_method_path = {}
+    for rule in app.url_map.iter_rules():
+        for m in rule.methods:
+            rules_by_method_path[(m, rule.rule)] = rule.endpoint
+    for method, path in RECENT_AUTH_REQUIRED_PATHS:
+        ep = rules_by_method_path.get((method, path))
+        assert ep is not None, f"Missing expected route: {method} {path}"
         fn = app.view_functions[ep]
-        assert _has_attr_in_chain(fn, "_sz_recent_auth"), f"Route {path} ({ep}) missing @require_recent_auth"
+        assert _has_attr_in_chain(fn, "_sz_recent_auth"), f"Route {method} {path} ({ep}) missing @require_recent_auth"

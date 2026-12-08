@@ -200,7 +200,18 @@ def people_profile(employee_id: int):
 
     payroll_dec = decide(user, "payroll", "view", {"employee_id": emp["id"], "user_id": emp.get("user_id")})
     salary_blocked = is_employee_salary_blocked(employee_id)
-    comp_visible = bool(payroll_dec.allowed and not (salary_blocked and is_self and not is_superadmin_user(user)))
+    comp_visible = bool(payroll_dec.allowed and not (salary_blocked and not (can_approve or is_superadmin_user(user))))
+    red_flags = query_all(
+        """
+        SELECT rf.*, u.full_name AS unblocked_by_name
+        FROM employee_red_flags rf
+        LEFT JOIN users u ON u.id = rf.unblocked_by
+        WHERE rf.employee_id = %s
+        ORDER BY (rf.status IN ('open', 'held_outage')) DESC, rf.detected_at DESC, rf.id DESC
+        LIMIT 30
+        """,
+        (employee_id,),
+    ) if (is_self or can_approve or is_superadmin_user(user)) else []
     pay_profiles = (
         query_all(
             "SELECT id, pay_type, base_amount, currency, per_project_basis, per_project_rate, effective_from, status FROM pay_profiles WHERE employee_id = %s ORDER BY effective_from DESC LIMIT 10",
@@ -247,6 +258,7 @@ def people_profile(employee_id: int):
         goals=goals,
         comp_visible=comp_visible,
         salary_blocked=salary_blocked,
+        red_flags=red_flags,
         pay_profiles=pay_profiles,
         recent_payslips=recent_payslips,
     )
@@ -717,3 +729,179 @@ def api_create_department():
     except pg_errors.UniqueViolation:
         return jsonify({"error": "Department already exists", "code": "conflict"}), 409
     return jsonify({"ok": True, "department": dept}), 201
+
+
+# ---------------------------------------------------------------------------
+# Red Flags & Salary Hold Queue (Sections 3.5 & 4.2.1)
+# ---------------------------------------------------------------------------
+@people_bp.route("/people/red-flags", methods=["GET"])
+@require_module("people", "approve")
+def people_red_flags_page():
+    from app.red_flags import ABSENCE_TREATMENTS, MANUAL_FLAG_TYPES, RED_FLAG_CATEGORIES
+
+    status_filter = clean_text(request.args.get("status") or "", 24, keep_newlines=False).lower()
+    if status_filter not in ("", "open", "held_outage", "unblocked", "voided"):
+        status_filter = ""
+    if status_filter:
+        flags = query_all(
+            """
+            SELECT rf.*, e.full_name, e.employee_code, e.department, u.full_name AS unblocked_by_name
+            FROM employee_red_flags rf
+            JOIN employees e ON e.id = rf.employee_id
+            LEFT JOIN users u ON u.id = rf.unblocked_by
+            WHERE rf.status = %s
+            ORDER BY rf.detected_at DESC, rf.id DESC
+            LIMIT 200
+            """,
+            (status_filter,),
+        )
+    else:
+        flags = query_all(
+            """
+            SELECT rf.*, e.full_name, e.employee_code, e.department, u.full_name AS unblocked_by_name
+            FROM employee_red_flags rf
+            JOIN employees e ON e.id = rf.employee_id
+            LEFT JOIN users u ON u.id = rf.unblocked_by
+            ORDER BY (rf.status IN ('open', 'held_outage')) DESC, rf.detected_at DESC, rf.id DESC
+            LIMIT 200
+            """
+        )
+    employees = query_all("SELECT id, full_name, employee_code FROM employees WHERE status = 'active' ORDER BY full_name")
+    return render_template(
+        "red_flags.html",
+        flags=flags,
+        employees=employees,
+        status_filter=status_filter,
+        categories=RED_FLAG_CATEGORIES,
+        treatments=ABSENCE_TREATMENTS,
+        manual_types=MANUAL_FLAG_TYPES,
+    )
+
+
+@people_bp.route("/people/api/red-flags", methods=["GET"])
+@require_module("people", "approve")
+def api_list_red_flags():
+    flags = query_all(
+        """
+        SELECT rf.*, e.full_name, e.employee_code
+        FROM employee_red_flags rf
+        JOIN employees e ON e.id = rf.employee_id
+        ORDER BY (rf.status IN ('open', 'held_outage')) DESC, rf.detected_at DESC, rf.id DESC
+        LIMIT 200
+        """
+    )
+    return jsonify({"ok": True, "red_flags": flags})
+
+
+@people_bp.route("/people/api/red-flags", methods=["POST"])
+@require_module("people", "approve")
+@require_recent_auth
+def api_create_red_flag():
+    from app.red_flags import create_manual_red_flag
+
+    data = get_json_object()
+    allowed = {"employee_id", "flag_type", "work_date", "blocks_salary", "reason"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    try:
+        emp_id = int(data.get("employee_id"))
+        wd = date.fromisoformat(str(data["work_date"])) if data.get("work_date") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Valid employee_id and work_date required", "code": "validation_error"}), 400
+    try:
+        rf = create_manual_red_flag(
+            emp_id,
+            str(data.get("flag_type") or "manual_hr").strip(),
+            str(data.get("reason") or ""),
+            g.current_user["id"],
+            work_date=wd,
+            blocks_salary=bool(data.get("blocks_salary", True)),
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "red_flag": rf}), 201
+
+
+@people_bp.route("/people/api/red-flags/<int:flag_id>/confirm", methods=["POST"])
+@require_module("people", "approve")
+@require_recent_auth
+def api_confirm_red_flag(flag_id: int):
+    from app.red_flags import confirm_red_flag
+
+    try:
+        rf = confirm_red_flag(flag_id, g.current_user["id"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "conflict"}), 409
+    return jsonify({"ok": True, "red_flag": rf})
+
+
+@people_bp.route("/people/api/red-flags/<int:flag_id>/unblock", methods=["POST"])
+@require_module("people", "approve")
+@require_recent_auth
+def api_unblock_red_flag(flag_id: int):
+    from app.red_flags import unblock_red_flag
+
+    user = g.current_user
+    if not user.get("totp_enabled"):
+        return jsonify({"error": "MFA enrollment is required to unblock a salary hold red flag", "code": "mfa_required"}), 403
+
+    data = get_json_object()
+    allowed = {"category", "unblock_category", "absence_treatment", "reason", "unblock_reason", "punch_correction_id"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    pc_id = bounded_int(data.get("punch_correction_id"), 1, 2_147_483_647, default=None) if data.get("punch_correction_id") else None
+    try:
+        res = unblock_red_flag(
+            flag_id,
+            user["id"],
+            str(data.get("unblock_category") or data.get("category") or "").strip(),
+            str(data.get("absence_treatment") or "").strip(),
+            str(data.get("unblock_reason") or data.get("reason") or ""),
+            punch_correction_id=pc_id,
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, **res})
+
+
+@people_bp.route("/people/api/red-flags/<int:flag_id>/void", methods=["POST"])
+@require_module("people", "approve")
+@require_recent_auth
+def api_void_red_flag(flag_id: int):
+    from app.red_flags import void_red_flag
+
+    data = get_json_object()
+    try:
+        rf = void_red_flag(flag_id, g.current_user["id"], str(data.get("reason") or data.get("voided_reason") or ""))
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "red_flag": rf})
+
+
+@people_bp.route("/people/api/red-flags/<int:flag_id>/respond", methods=["POST"])
+@require_module("people", "view")
+def api_respond_red_flag(flag_id: int):
+    from app.red_flags import respond_red_flag
+
+    data = get_json_object()
+    try:
+        rf = respond_red_flag(flag_id, g.current_user["id"], str(data.get("response") or data.get("employee_response") or ""))
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "red_flag": rf})

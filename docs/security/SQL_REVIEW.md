@@ -71,8 +71,15 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 41 | `app/mcp_server.py:322` | `_run_mcp_tool` (`list_leads`) | `where` from `lead_visibility_clause(user, "l")` | `params` (user id), `limit`/`offset` from `bounded_int` | Literal alias; limits are clamped integers (<= 50) |
 | 42 | `app/mcp_server.py:353` | `_run_mcp_tool` (`get_production_board`) | `where` joined from `"d.assigned_editor_id = %s"` and `"d.stage = %s"` | employee id, stage, limit, offset bound | Clauses are literals; `stage` is additionally checked against `STAGE_KEYS` and bound, not interpolated |
 | 43 | `app/mcp_server.py:369` | `_run_mcp_tool` (`get_sla_risks`) | `editor_clause` | employee id bound, limit/offset clamped | `""` or the literal `"AND d.assigned_editor_id = %s"` |
-| 44 | `app/permissions.py:278` | `scope_sql` (production team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
-| 45 | `app/permissions.py:287` | `scope_sql` (time team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 44 | `app/permissions.py:285` | `scope_sql` (production team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 45 | `app/permissions.py:294` | `scope_sql` (time team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 46 | `app/blueprints/attendance.py:985` | `attendance_home` (late explanations) | `sc_ad_sql` from `scope_sql(user, "attendance", "view", alias="le")` | scoped employee/team ids bound | Alias `"le"` literal; `scope_sql` emits only literal `TRUE`, `FALSE`, `le.employee_id = %s`, or `le.employee_id = ANY(%s)` |
+| 47 | `app/blueprints/attendance.py:997` | `attendance_home` (overtime queue) | `sc_oc_sql` from `scope_sql(user, "attendance", "view", alias="oc")` | scoped employee/team ids bound | Same as #46 with literal alias `"oc"` |
+| 48 | `app/blueprints/attendance.py:1009` | `attendance_home` (off-day awards) | `sc_oa_sql` from `scope_sql(user, "attendance", "view", alias="oa")` | scoped employee/team ids bound | Same as #46 with literal alias `"oa"` |
+| 49 | `app/blueprints/attendance.py:1850` | `api_v2_attendance_days` | `sc_sql` from `scope_sql(..., alias="ad")` | date range, scoped ids, limit bound | Alias `"ad"` literal; bounded integer limit |
+| 50 | `app/blueprints/attendance.py:2175` | `api_v2_late_explanations` | `sc_sql` from `scope_sql(..., alias="le")` | scoped ids bound | Alias `"le"` literal; values bound |
+| 51 | `app/blueprints/attendance.py:2266` | `api_v2_list_overtime` | `sc_sql` from `scope_sql(..., alias="oc")` | scoped ids bound | Alias `"oc"` literal; values bound |
+| 52 | `app/blueprints/attendance.py:2352` | `api_v2_list_off_day_awards` | `sc_sql` from `scope_sql(..., alias="oa")` | scoped ids bound | Alias `"oa"` literal; values bound |
 
 ## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
 These execute a variable or compose the statement another way, so the rule does not see them. All were read.

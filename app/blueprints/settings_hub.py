@@ -18,7 +18,7 @@ from app.permissions import (
     replace_role_permissions,
     set_user_overrides,
 )
-from app.rbac import has_permission, is_superadmin_user, require_login, require_superadmin
+from app.rbac import has_permission, is_superadmin_user, require_login, require_module, require_superadmin
 from app.safe_input import bounded_int
 from app.settings_engine import (
     MODULE_DEFAULTS,
@@ -84,6 +84,13 @@ def settings_home():
     )
     approvals_pending = (query_one("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'") or {}).get("c", 0)
     db_ok = bool((query_one("SELECT 1 AS ok") or {}).get("ok") == 1)
+    from app.policy import get_current_policy, list_policy_versions
+
+    hr_policy_current = get_current_policy()
+    hr_policy_versions = list_policy_versions()
+    attendance_channels = query_all(
+        "SELECT id, channel_key, display_name, role, priority, trust_level, health_status, is_enabled FROM attendance_channels ORDER BY priority"
+    )
 
     return render_template(
         "settings.html",
@@ -98,6 +105,9 @@ def settings_home():
         approvals_pending=approvals_pending,
         db_ok=db_ok,
         is_owner=is_superadmin_user(user),
+        hr_policy_current=hr_policy_current,
+        hr_policy_versions=hr_policy_versions,
+        attendance_channels=attendance_channels,
     )
 
 
@@ -345,4 +355,74 @@ def api_set_user_overrides(user_id: int):
     except ValueError as exc:
         return jsonify({"error": str(exc), "code": "validation_error"}), 400
     return jsonify({"ok": True, **res})
+
+
+@settings_hub_bp.route("/settings/api/hr/policy-versions/simulate", methods=["POST"])
+@require_module("payroll", "manage_settings")
+def api_simulate_hr_policy():
+    """Dry-run an HR policy draft against a past month inside a rolled-back savepoint (Section 4.2.12)."""
+    from app.policy import simulate_policy_change
+
+    data = get_json_object()
+    month_key = str(data.get("month_key") or "").strip()
+    policy_json = data.get("policy_json")
+    if not isinstance(policy_json, dict):
+        return jsonify({"error": "policy_json object is required", "code": "validation_error"}), 400
+    eff = None
+    if data.get("effective_from"):
+        from datetime import date as _date
+
+        try:
+            eff = _date.fromisoformat(str(data["effective_from"]))
+        except ValueError:
+            return jsonify({"error": "Invalid effective_from date", "code": "validation_error"}), 400
+    try:
+        sim = simulate_policy_change(month_key, policy_json, effective_from=eff)
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "simulation": sim})
+
+
+@settings_hub_bp.route("/settings/api/hr/policy-versions", methods=["GET"])
+@require_module("payroll", "view")
+def api_hr_policy_versions():
+    from app.policy import list_policy_versions
+
+    return jsonify({"ok": True, "versions": list_policy_versions()})
+
+
+@settings_hub_bp.route("/settings/api/hr/policy-versions", methods=["POST"])
+@require_module("payroll", "manage_settings")
+@require_recent_auth
+def api_create_hr_policy_approval():
+    """Bundle hr.* changes + effective_from + simulation diff into one dual-control approval (202)."""
+    from datetime import date as _date
+    from app.approvals import PendingApprovalConflict
+    from app.policy import create_hr_policy_approval
+
+    data = get_json_object()
+    allowed = {"effective_from", "policy_json", "reason", "simulation_month"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    try:
+        eff = _date.fromisoformat(str(data.get("effective_from") or ""))
+    except ValueError:
+        return jsonify({"error": "Valid effective_from (YYYY-MM-DD) is required", "code": "validation_error"}), 400
+    policy_json = data.get("policy_json")
+    if not isinstance(policy_json, dict):
+        return jsonify({"error": "policy_json object is required", "code": "validation_error"}), 400
+    try:
+        aid, payload = create_hr_policy_approval(
+            policy_json,
+            eff,
+            str(data.get("reason") or ""),
+            g.current_user["id"],
+            simulation_month=str(data.get("simulation_month") or "").strip() or None,
+        )
+    except PendingApprovalConflict as exc:
+        return jsonify({"error": str(exc), "code": "conflict", "pending_approval_id": exc.approval_id}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "pending_approval": True, "approval_id": aid, "diff": payload["diff"], "simulation": payload["simulation"]}), 202
 

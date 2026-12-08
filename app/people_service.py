@@ -37,7 +37,7 @@ def _get_avatar_pool() -> ProcessPoolExecutor:
     with _POOL_LOCK:
         if _AVATAR_POOL is None:
             pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
-            pool.submit(_pool_warmup).result(timeout=10.0)
+            pool.submit(_pool_warmup).result(timeout=30.0)
             _AVATAR_POOL = pool
         return _AVATAR_POOL
 

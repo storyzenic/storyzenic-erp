@@ -29,7 +29,8 @@ settings_bp = Blueprint("settings_api", __name__)
 
 
 def _can_modify_module_settings(user: dict, module_key: str) -> bool:
-    return is_superadmin_user(user) or has_permission(user, module_key, "approve") or has_permission(user, module_key, "manage_settings")
+    eff_mod = "payroll" if module_key == "hr" else module_key
+    return is_superadmin_user(user) or has_permission(user, eff_mod, "approve") or has_permission(user, eff_mod, "manage_settings")
 
 
 @settings_bp.route("/settings/api/<module_key>", methods=["GET", "POST"])

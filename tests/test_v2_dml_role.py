@@ -87,6 +87,10 @@ def test_v1_snapshot_backfill_and_bootstrap_assertions(v1_migrated_db, test_db_u
         assert conn.execute("SELECT COUNT(*) FROM employee_payout_methods").fetchone()[0] >= 4
         assert conn.execute("SELECT COUNT(*) FROM user_permission_overrides WHERE module_key = 'crm'").fetchone()[0] >= 1
         assert conn.execute("SELECT COUNT(*) FROM pg_constraint WHERE NOT convalidated").fetchone()[0] == 0
+        # Phase 2 migrations 043-045 backfill checks
+        assert conn.execute("SELECT COUNT(*) FROM attendance_channels").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM hr_policy_versions WHERE effective_from = DATE '2000-01-01'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM attendance_channel_identities").fetchone()[0] >= 1
 
     # 2. Verify fresh bootstrap DB assertions (6 designations, 6 roles, 26 app_modules, >=100 access_rules, >=16 accounts, 0 users)
     base = urlparse(test_db_url).path.lstrip("/")
@@ -148,6 +152,46 @@ def test_phase1_owner_triggers_and_constraints(v1_migrated_db):
             )
         conn.rollback()
 
+        # Phase 2 constraints & triggers (043-045)
+        with pytest.raises(psycopg.errors.RaiseException):
+            conn.execute("UPDATE hr_policy_versions SET policy_sha256 = repeat('a', 64)")
+        conn.rollback()
+
+        with pytest.raises(psycopg.errors.RaiseException):
+            conn.execute("DELETE FROM hr_policy_versions WHERE effective_from = DATE '2000-01-01'")
+        conn.rollback()
+
+        # Locked payroll month in v1_snapshot blocks inserting earlier policy version
+        locked_month = conn.execute("SELECT MAX(month_key) FROM payroll_runs WHERE status IN ('finalized', 'paid')").fetchone()[0]
+        if locked_month:
+            with pytest.raises(psycopg.errors.RaiseException):
+                conn.execute(
+                    "INSERT INTO hr_policy_versions (effective_from, policy_json, policy_sha256) SELECT %s::date, policy_json, policy_sha256 FROM hr_policy_versions LIMIT 1",
+                    (f"{locked_month}-01",),
+                )
+            conn.rollback()
+
+        # Red flag checks (short unblock reason & not-self unblock trigger)
+        rf_id = conn.execute(
+            "INSERT INTO employee_red_flags (employee_id, flag_type, work_date, blocks_salary, status) VALUES (%s, 'unnotified_absence', DATE '2026-10-05', TRUE, 'open') RETURNING id",
+            (e2,),
+        ).fetchone()[0]
+        conn.commit()
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE employee_red_flags SET status = 'unblocked', unblocked_by = 1, unblocked_at = NOW(), unblock_reason = 'too short', unblock_category = 'other', absence_treatment = 'unpaid_absence' WHERE id = %s",
+                (rf_id,),
+            )
+        conn.rollback()
+        u2 = conn.execute("SELECT user_id FROM employees WHERE id = %s", (e2,)).fetchone()[0]
+        if u2:
+            with pytest.raises(psycopg.errors.RaiseException):
+                conn.execute(
+                    "UPDATE employee_red_flags SET status = 'unblocked', unblocked_by = %s, unblocked_at = NOW(), unblock_reason = 'Self unblock attempt must fail by DB trigger', unblock_category = 'other', absence_treatment = 'unpaid_absence' WHERE id = %s",
+                    (u2, rf_id),
+                )
+            conn.rollback()
+
 
 @pytest.mark.skipif(shutil.which("psql") is None and not os.environ.get("CI"), reason="psql required")
 def test_phase1_dml_role_privileges(v1_migrated_db):
@@ -160,7 +204,18 @@ def test_phase1_dml_role_privileges(v1_migrated_db):
         parsed = urlparse(v1_migrated_db)
         app_dsn = urlunparse(parsed._replace(netloc=f"{role}:{pw}@{parsed.hostname}:{parsed.port or 5432}"))
         with psycopg.connect(app_dsn, autocommit=True) as conn:
-            for tbl in ("roles", "employee_identity_docs", "employee_payout_methods"):
+            for tbl in (
+                "roles",
+                "employee_identity_docs",
+                "employee_payout_methods",
+                "attendance_raw_events",
+                "hr_policy_versions",
+                "late_explanations",
+                "late_streak_penalties",
+                "overtime_candidates",
+                "off_day_work_awards",
+                "employee_red_flags",
+            ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"DELETE FROM {tbl} WHERE FALSE")  # noqa: S608
             with pytest.raises(psycopg.errors.InsufficientPrivilege):

@@ -10,6 +10,7 @@
     <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.1em;padding:4px 8px 6px;">Configuration</div>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'org' else '' }}" data-stab="org">Organization &amp; Branding</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'modules' else '' }}" data-stab="modules">Module Configurations ({{ module_configs | length }})</button>
+    <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'hr-policy' else '' }}" data-stab="hr-policy">HR Policy &amp; Channels</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'custom-fields' else '' }}" data-stab="custom-fields">Custom Fields Studio ({{ custom_fields | length }})</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'security' else '' }}" data-stab="security">Access Control &amp; Security</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'system' else '' }}" data-stab="system">Backup, Export &amp; Health</button>
@@ -79,6 +80,51 @@
         </div>
         {% endfor %}
       </div>
+    </section>
+
+    <!-- HR Policy & Attendance Channels -->
+    <section class="br-card sz-set-panel {{ 'active' if active_tab == 'hr-policy' else '' }}" id="stab-hr-policy" style="display:{{ 'block' if active_tab == 'hr-policy' else 'none' }};">
+      <div style="margin-bottom:14px;">
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Effective-Dated HR Policy &amp; Channels</span>
+        <h2 style="margin:6px 0 0;font-size:18px;">HR Policy Versioning &amp; Simulation</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Active since {{ hr_policy_current.effective_from }} · SHA256 <code>{{ hr_policy_current.policy_sha256[:12] }}</code></div>
+      </div>
+      <form id="hr-policy-form" class="sz-form-grid" style="margin-bottom:16px;">
+        <div class="sz-field"><label for="hrp-eff">Effective From</label><input class="br-input" id="hrp-eff" type="date" name="effective_from" required></div>
+        <div class="sz-field"><label for="hrp-sim-mo">Simulate Month (YYYY-MM)</label><input class="br-input" id="hrp-sim-mo" name="simulation_month" placeholder="2026-11"></div>
+        <div class="sz-field"><label for="hrp-grace">Late Grace Minutes</label><input class="br-input" id="hrp-grace" type="number" value="{{ hr_policy_current.policy.late.grace_minutes }}"></div>
+        <div class="sz-field"><label for="hrp-streak">Late Streak Length</label><input class="br-input" id="hrp-streak" type="number" value="{{ hr_policy_current.policy.late.streak_length }}"></div>
+        <div class="sz-field"><label for="hrp-pmode">Late Penalty Mode</label>
+          <select class="br-select" id="hrp-pmode">
+            <option value="deduct" {{ 'selected' if hr_policy_current.policy.late.penalty_mode == 'deduct' }}>deduct (Needs Owner Approval)</option>
+            <option value="warning_only" {{ 'selected' if hr_policy_current.policy.late.penalty_mode == 'warning_only' }}>warning_only (Needs Owner Approval)</option>
+          </select>
+        </div>
+        <div class="sz-field"><label for="hrp-otmult">OT Multiplier</label><input class="br-input" id="hrp-otmult" value="{{ hr_policy_current.policy.overtime.multiplier }}"></div>
+        <div class="sz-field"><label for="hrp-lunch">Friday Fixed Lunch BDT</label><input class="br-input" id="hrp-lunch" value="{{ hr_policy_current.policy.off_day.lunch_amount_bdt or '' }}" placeholder="Null until set"></div>
+        <div class="sz-field"><label for="hrp-div">Salary Daily Divisor</label>
+          <select class="br-select" id="hrp-div">
+            <option value="fixed_30" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'fixed_30' }}>fixed_30</option>
+            <option value="calendar_days" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'calendar_days' }}>calendar_days</option>
+            <option value="working_days" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'working_days' }}>working_days</option>
+          </select>
+        </div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="hrp-reason">Change Reason</label><input class="br-input" id="hrp-reason" name="reason" minlength="5" required placeholder="Reason for policy version update"></div>
+        <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" class="br-btn" id="hrp-simulate-btn">Simulate on Past Month</button>
+          <button type="submit" class="br-btn br-btn-primary">Submit Policy Version for Approval</button>
+        </div>
+      </form>
+      <pre id="hrp-sim-output" style="display:none;background:var(--bg-canvas);padding:10px;border-radius:var(--r-sm);font-size:12px;overflow:auto;"></pre>
+      <h3>Attendance Channels</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Key</th><th scope="col">Role</th><th scope="col">Health</th><th scope="col">Enabled</th></tr></thead>
+        <tbody>
+          {% for ch in attendance_channels %}
+          <tr><td>{{ ch.channel_key }}</td><td>{{ ch.role }}</td><td>{{ ch.health_status }}</td><td>{{ 'Yes' if ch.is_enabled else 'No' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </section>
 
     <!-- Custom Fields Studio -->
@@ -254,5 +300,52 @@ document.addEventListener('submit', function (ev) {
   var f = ev.target.closest('form[data-action="save-mod-cfg"]');
   if (f) saveModCfg(ev, f.dataset.module);
 });
+(function () {
+  var hrForm = document.getElementById('hr-policy-form');
+  var simBtn = document.getElementById('hrp-simulate-btn');
+  if (!hrForm || !simBtn) return;
+  var basePolicy = {{ hr_policy_current.policy | tojson }};
+  function collectDraftPolicy() {
+    var p = JSON.parse(JSON.stringify(basePolicy));
+    p.late.grace_minutes = parseInt(document.getElementById('hrp-grace').value, 10);
+    p.late.streak_length = parseInt(document.getElementById('hrp-streak').value, 10);
+    p.late.penalty_mode = document.getElementById('hrp-pmode').value;
+    p.overtime.multiplier = document.getElementById('hrp-otmult').value;
+    var lv = document.getElementById('hrp-lunch').value.trim();
+    p.off_day.lunch_amount_bdt = lv ? lv : null;
+    p.salary.daily_rate_divisor_mode = document.getElementById('hrp-div').value;
+    return p;
+  }
+  simBtn.addEventListener('click', function () {
+    var mo = document.getElementById('hrp-sim-mo').value.trim();
+    if (!mo) return window.szToast('Enter YYYY-MM month to simulate', 'warn');
+    window.szFetch('/settings/api/hr/policy-versions/simulate', {
+      method: 'POST',
+      body: JSON.stringify({ month_key: mo, policy_json: collectDraftPolicy(), effective_from: document.getElementById('hrp-eff').value || null })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Simulation failed', 'error');
+        var out = document.getElementById('hrp-sim-output');
+        out.style.display = 'block';
+        out.textContent = JSON.stringify(res.j.simulation, null, 2);
+      });
+  });
+  hrForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    window.szFetch('/settings/api/hr/policy-versions', {
+      method: 'POST',
+      body: JSON.stringify({
+        effective_from: document.getElementById('hrp-eff').value,
+        simulation_month: document.getElementById('hrp-sim-mo').value.trim() || null,
+        reason: document.getElementById('hrp-reason').value,
+        policy_json: collectDraftPolicy()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Submit failed', 'error');
+        window.szToast('HR Policy approval #' + res.j.approval_id + ' queued');
+      });
+  });
+})();
 </script>
 {% endblock %}

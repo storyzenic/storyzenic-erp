@@ -996,3 +996,90 @@ def api_dry_run_workflow_bridge():
     record_integration_event(bridge, "workflow_bridge.dry_run", {"sample_deliverable": deliv["title"] if deliv else "none", "checks": checks}, status="sent" if verified else "failed")
     log_audit("workflow_bridge_dry_run", "integration", 0, new_data={"bridge": bridge, "checks": checks})
     return jsonify({"ok": True, "bridge": bridge, "status": "verified" if verified else "not_ready", "checks": checks, "sample_deliverable": deliv["title"] if deliv else None})
+
+
+@integrations_bp.route("/integrations/slack/events", methods=["POST"])
+@integrations_bp.route("/api/v1/webhooks/slack/events", methods=["POST"])
+def webhook_slack_events():
+    """Slack Events API & attendance slash endpoint (HMAC-v0, 300s replay, retries, retract)."""
+    from app.attendance_engine import ingest_slack_attendance_events
+
+    payload, status = ingest_slack_attendance_events(request)
+    return jsonify(payload), status
+
+
+@integrations_bp.route("/api/v1/webhooks/telegram", methods=["POST"])
+def webhook_telegram_events():
+    """Telegram Bot API webhook for attendance commands (/in, /out, /leave, /wfh)."""
+    from app.attendance_engine import get_adapter
+    from app.i18n import t
+
+    chan = query_one("SELECT * FROM attendance_channels WHERE channel_key = 'telegram'")
+    if not chan:
+        return jsonify({"error": "Telegram channel not configured"}), 404
+    adapter = get_adapter("telegram")
+    ok, err = adapter.verify(request, chan)
+    if not ok:
+        return jsonify({"error": err}), 401
+    if not chan["is_enabled"] or chan["role"] == "disabled":
+        return jsonify({"ok": True, "ignored": "channel_disabled"}), 200
+    events = adapter.parse(request, chan)
+    if not events:
+        return jsonify({"ok": True, "ignored": "non_attendance"}), 200
+
+    recorded = 0
+    with db_cursor(commit=True) as cur:
+        for ev in events:
+            cur.execute(
+                """
+                INSERT INTO attendance_raw_events (
+                    channel_id, external_event_id, external_subject, external_tenant,
+                    event_kind, occurred_at_utc, clock_source, raw_text, payload_sha256, source_ip
+                )
+                VALUES (%s, %s, %s, '', %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (channel_id, external_event_id) DO NOTHING
+                RETURNING id, occurred_at_utc
+                """,
+                (chan["id"], ev["external_event_id"], ev["external_subject"], ev["event_kind"], ev["occurred_at_utc"], ev["clock_source"], ev["raw_text"], ev["payload_sha256"], ev.get("source_ip")),
+            )
+            ins = cur.fetchone()
+            if not ins:
+                continue
+            recorded += 1
+            work_date = ins["occurred_at_utc"].date()
+            cur.execute(
+                """
+                SELECT i.employee_id, e.preferred_language
+                FROM attendance_channel_identities i
+                JOIN employees e ON e.id = i.employee_id
+                WHERE i.channel_id = %s AND i.is_active = TRUE AND i.external_subject = %s
+                LIMIT 1
+                """,
+                (chan["id"], ev["external_subject"]),
+            )
+            ident = cur.fetchone()
+            lang = ident["preferred_language"] if ident else "en"
+            if ident and ev["event_kind"] in ("check_in", "check_out"):
+                cur.execute(
+                    "INSERT INTO attendance_recompute_queue (employee_id, work_date) VALUES (%s, %s) ON CONFLICT (employee_id, work_date) DO UPDATE SET queued_at = NOW(), attempts = 0",
+                    (ident["employee_id"], work_date),
+                )
+            elif ident and ev["event_kind"] == "leave_notice":
+                cur.execute(
+                    """
+                    INSERT INTO leave_requests (employee_id, leave_date, leave_type, reason, status, notified_at, notified_via, source_event_id)
+                    SELECT %s, %s, 'casual', %s, 'pending', %s, 'telegram', %s
+                    WHERE NOT EXISTS (SELECT 1 FROM leave_requests WHERE employee_id = %s AND leave_date = %s AND status IN ('pending', 'approved'))
+                    """,
+                    (ident["employee_id"], work_date, ev["raw_text"], ev["occurred_at_utc"], ins["id"], ident["employee_id"], work_date),
+                )
+            msg = t("att.checked_in" if ev["event_kind"] == "check_in" else "att.checked_out", lang, time=ins["occurred_at_utc"].strftime("%H:%M"), channel="Telegram") if ident else t("att.unlinked", lang, channel="Telegram")
+            cur.execute(
+                """
+                INSERT INTO integration_events (provider, event_type, status, idempotency_key, payload_json)
+                VALUES ('telegram', 'telegram.attendance_reply', 'queued', %s, %s)
+                ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+                """,
+                (f"tg-att:{ins['id']}", Jsonb({"telegram_user_id": ev["external_subject"], "text": msg})),
+            )
+    return jsonify({"ok": True, "recorded": recorded}), 200

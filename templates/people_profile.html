@@ -111,7 +111,7 @@
 </div>
 
 <div class="sz-panel {% if active_tab == 'attendance' %}active{% endif %}" id="tab-attendance">
-  <div class="br-card">
+  <div class="br-card" style="margin-bottom:14px;">
     <h3>Recent Attendance (14 Days)</h3>
     <table class="br-table">
       <thead><tr><th scope="col">Date</th><th scope="col">Status</th><th scope="col" class="sz-num">Worked</th><th scope="col" class="sz-num">Late</th><th scope="col" class="sz-num">OT</th></tr></thead>
@@ -124,15 +124,47 @@
       </tbody>
     </table>
   </div>
+  {% if red_flags %}
+  <div class="br-card">
+    <h3>Red Flags &amp; Attendance Alerts ({{ red_flags | length }})</h3>
+    <table class="br-table">
+      <thead><tr><th scope="col">Date</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Response</th></tr></thead>
+      <tbody>
+        {% for rf in red_flags %}
+        <tr>
+          <td>{{ rf.work_date or '—' }}</td>
+          <td>{{ rf.flag_type }}</td>
+          <td><span class="br-badge {% if rf.status == 'open' %}bad{% elif rf.status == 'unblocked' %}ok{% else %}warn{% endif %}">{{ rf.status }}</span></td>
+          <td>
+            {% if is_self and rf.status in ('open', 'held_outage') %}
+            <form class="rf-respond-form" data-flag-id="{{ rf.id }}" style="display:flex;gap:6px;">
+              <input class="br-input" name="response" value="{{ rf.employee_response }}" placeholder="Acknowledge / explain" aria-label="Red flag response" required>
+              <button type="submit" class="br-btn br-btn-primary">Send</button>
+            </form>
+            {% else %}
+            {{ rf.employee_response or '—' }}
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </div>
 
 {% if comp_visible or salary_blocked %}
 <div class="sz-panel {% if active_tab == 'compensation' %}active{% endif %}" id="tab-compensation">
   {% if salary_blocked and not comp_visible %}
   <div class="br-card" style="border-color:var(--br-out);">
-    <strong>Compensation View Held:</strong> An unresolved HR Red Flag currently blocks compensation details for this account. Contact HR / Finance.
+    <strong>Salary on hold, contact HR.</strong> Unresolved HR Red Flag #{{ red_flags[0].id if red_flags else '' }} currently holds salary display and payout until resolved.
   </div>
   {% else %}
+  {% if salary_blocked and comp_visible %}
+  <div class="br-card" style="border-color:var(--br-out);margin-bottom:12px;">
+    <span class="br-badge bad">SALARY HOLD ACTIVE</span> Unresolved red flag holds disbursement, visible to HR / Finance / Super Admin only.
+  </div>
+  {% endif %}
   <div class="sz-grid-2">
     <div class="br-card">
       <h3>Pay Profiles</h3>
@@ -262,6 +294,19 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     });
   }
+  document.querySelectorAll('.rf-respond-form').forEach(function (f) {
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      window.szFetch('/people/api/red-flags/' + f.dataset.flagId + '/respond', {
+        method: 'POST',
+        body: JSON.stringify({ response: f.response.value })
+      }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+          window.szToast('Response saved');
+        });
+    });
+  });
 });
 window.removeAvatar = function () {
   window.szFetch('/people/api/' + EMP_ID + '/avatar', { method: 'DELETE' }).then(function (r) {

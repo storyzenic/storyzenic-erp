@@ -733,7 +733,7 @@ def api_approval_payload(approval_id: int):
 _APPROVAL_ENTITY_MODULE = APPROVAL_ENTITY_MODULE
 
 STEP_UP_APPROVAL_ENTITIES = frozenset(
-    {"employee_bank", "employee_payout_method", "employee", "pay_profile", "pay_item", "payroll_run", "payroll_run_void", "system_setting", "module_settings", "fx_rate_change"}
+    {"employee_bank", "employee_payout_method", "employee", "pay_profile", "pay_item", "payroll_run", "payroll_run_void", "system_setting", "module_settings", "fx_rate_change", "hr_policy_version", "attendance_channel"}
 )
 
 
