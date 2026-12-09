@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
+import re as _re
 import uuid
 
 from flask import Blueprint, Response, g, jsonify, redirect, render_template, request
@@ -15,6 +16,8 @@ from app.audit import log_audit, push_notification
 from app.auth import require_recent_auth
 from app.crm_journey import CAMPAIGN_SEGMENTS, lead_in_scope, lead_visibility_clause, suppress_email, unsubscribe_token_hash
 from app.db import db_cursor, query_all, query_one
+from app.edit_framework import EditError, EntitySpec, FieldSpec, jsonable, patch_entity, v_bool, v_choice, v_text
+from app.quick_wins import require_quick_wins
 from app.rate_limit import hit as rate_hit
 from app.rbac import has_permission, require_login, require_module
 from app.safe_input import (
@@ -29,7 +32,7 @@ from app.safe_input import (
     safe_http_url,
 )
 from app.site_urls import validate_site_urls_for_production
-from app.utils import d2, today_dhaka
+from app.utils import d2, get_json_object, today_dhaka
 
 logger = logging.getLogger("storyzenic.crm")
 
@@ -1847,3 +1850,76 @@ def api_v2_lead_score(lead_id: int):
         "rules_sha256": snap["rules_sha256"],
         "computed_at": snap["computed_at"],
     })
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 0: lead assignment rules (QUICK_WINS_V3=on). The Settings UI comes later; the API is live now.
+# ---------------------------------------------------------------------------
+_ROLE_CODE_RE = _re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+_SOURCE_RE = _re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+
+
+def _v_user_pool(value, _row):
+    if isinstance(value, str):
+        code = value.strip()
+        if not _ROLE_CODE_RE.fullmatch(code) or not query_one("SELECT id FROM roles WHERE code = %s AND archived_at IS NULL", (code,)):
+            raise ValidationError("must be an active role code or a list of user ids")
+        return code
+    if not isinstance(value, list) or not 1 <= len(value) <= 50:
+        raise ValidationError("must be a role code or a list of 1 to 50 user ids")
+    ids = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise ValidationError("user ids must be positive integers")
+        ids.append(item)
+    ids = sorted(set(ids))
+    rows = query_all("SELECT id FROM users WHERE id = ANY(%s) AND status = 'active' AND client_id IS NULL", (ids,))
+    if len(rows) != len(ids):
+        raise ValidationError("every user id must be an active staff user")
+    return ids
+
+
+def _v_condition(value, _row):
+    if not isinstance(value, dict):
+        raise ValidationError("must be a JSON object")
+    unknown = sorted(set(value) - {"source"})
+    if unknown:
+        raise ValidationError(f"unsupported keys: {', '.join(unknown)}")
+    if "source" in value and (not isinstance(value["source"], str) or not _SOURCE_RE.fullmatch(value["source"])):
+        raise ValidationError("source must be a lowercase key such as website")
+    return dict(value)
+
+
+ASSIGNMENT_RULE_SPEC = EntitySpec(
+    entity_type="assignment_rule",
+    table="assignment_rules",
+    module="crm",
+    action="manage_settings",
+    response_key="rule",
+    fields={
+        "name": FieldSpec(v_text(2, 120)),
+        "strategy": FieldSpec(v_choice(("round_robin", "load_balance"))),
+        "user_pool": FieldSpec(_v_user_pool),
+        "condition_json": FieldSpec(_v_condition),
+        "is_active": FieldSpec(v_bool),
+    },
+)
+
+
+@crm_bp.route("/crm/api/assignment-rules", methods=["GET"])
+@require_module("crm", "manage_settings")
+@require_quick_wins
+def api_list_assignment_rules():
+    rows = query_all("SELECT * FROM assignment_rules ORDER BY module, id")
+    return jsonify({"ok": True, "rules": [jsonable(r) for r in rows]})
+
+
+@crm_bp.route("/crm/api/assignment-rules/<int:rule_id>", methods=["PATCH"])
+@require_module("crm", "manage_settings")
+@require_quick_wins
+def api_update_assignment_rule(rule_id: int):
+    try:
+        body, status = patch_entity(ASSIGNMENT_RULE_SPEC, rule_id, get_json_object(), g.current_user)
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status

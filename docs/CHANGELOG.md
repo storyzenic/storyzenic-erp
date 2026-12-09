@@ -3,6 +3,21 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 0A: quick wins backend (behind `QUICK_WINS_V3`, default `off`)
+
+Migration `051_v3_quick_wins.sql`; decisions `ADR-039` to `ADR-043`. With the flag off every new endpoint answers 404 and v2 behaviour is unchanged.
+
+### Added
+- **Editable-field framework (`app/edit_framework.py`):** per-entity allow-lists, `decide()` with scope, 400 on unknown fields, 409 on a stale `updated_at`, reason for controlled fields, audit row in the same transaction, field history.
+- **Inline edit APIs:** `GET`/`PATCH /production/api/deliverables/<id>` (no financial fields), `GET`/`PATCH /clients/api/clients/<id>` (billing fields need `accounting.edit`).
+- **Goals:** full goal edit through `decide(goals, edit)` with team scope, archive/restore, copy to the next period; key result edit (target changes need a reason and are logged as target history), owner, archive/restore.
+- **Website lead intake (`app/lead_intake.py`):** contact form to person, organization, deal, owner (new `assignment_rules`, round robin or load balance, skipping approved leave) and a first-response task due in `crm.first_response_hours` working hours; repeat e-mails reuse the person and open deal; free mail domains make no organization; spam goes to `needs_review`. Worker step `website_lead_intake` retries pending rows. Rule API: `GET /crm/api/assignment-rules`, `PATCH /crm/api/assignment-rules/<id>`.
+- **HR rule values:** `GET`/`POST /settings/api/hr/rule-values` (late grace 15 to 20 minutes, Friday lunch BDT) files a dual-control HR policy version (202 for every caller).
+- **Settings:** `crm.first_response_hours` (2) and `crm.free_mail_domains` (Immediate).
+
+### Changed
+- `docs/security/SQL_REVIEW.md` section A refreshed against `ruff check --isolated --select S608 app` (64 sites, six new in the edit framework and lead intake; line numbers of v2 sites updated).
+
 ## [v2.0.0] - StoryZenic Digital ERP v2.0 (2026-12-08)
 
 Full 5-phase v2.0 platform upgrade across migrations `041` through `050`, keeping rollback feature flags and pre-production counsel/shadow sign-off gates intact (`ADR-033` to `ADR-038`).

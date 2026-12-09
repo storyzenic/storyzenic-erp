@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from app.adapters import WebsiteBridgeAdapter
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
+from app.quick_wins import quick_wins_enabled
 from app.rate_limit import hit as rate_hit
 from app.rbac import has_permission, require_module
 from app.safe_input import (
@@ -1028,26 +1029,56 @@ def public_website_contact():
 
     raw_attr = data.get("attribution") if isinstance(data.get("attribution"), dict) else {}
     attribution = {k: clean_text(raw_attr[k], 200, keep_newlines=False) for k in CONTACT_ATTRIBUTION_KEYS if k in raw_attr and not isinstance(raw_attr[k], (dict, list))}
+    auto_intake = quick_wins_enabled()
 
     with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO website_submissions (name, email, project_type, brief, reference_url, timeline, budget, attribution_json)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING id, created_at
-            """,
-            (
-                name,
-                email,
-                _field("projectType", "project_type", limit=80),
-                brief,
-                ref,
-                _field("timeline", limit=120),
-                _field("budget", limit=120),
-                Jsonb(attribution),
-            ),
-        )
+        if auto_intake:
+            # v3 Phase 0: optional company field plus automatic intake (app/lead_intake.py) right after the insert.
+            cur.execute(
+                """
+                INSERT INTO website_submissions
+                    (name, email, project_type, brief, reference_url, timeline, budget, attribution_json, company, intake_status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                RETURNING id, created_at
+                """,
+                (
+                    name,
+                    email,
+                    _field("projectType", "project_type", limit=80),
+                    brief,
+                    ref,
+                    _field("timeline", limit=120),
+                    _field("budget", limit=120),
+                    Jsonb(attribution),
+                    _field("company", "companyName", limit=120),
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO website_submissions (name, email, project_type, brief, reference_url, timeline, budget, attribution_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, created_at
+                """,
+                (
+                    name,
+                    email,
+                    _field("projectType", "project_type", limit=80),
+                    brief,
+                    ref,
+                    _field("timeline", limit=120),
+                    _field("budget", limit=120),
+                    Jsonb(attribution),
+                ),
+            )
         sub = cur.fetchone()
+    if auto_intake:
+        from app.lead_intake import process_website_submission
+
+        try:
+            process_website_submission(int(sub["id"]))
+        except Exception:  # noqa: BLE001 - the inquiry is saved; the worker retries rows still 'pending'
+            logger.exception("Automatic website lead intake failed for submission %s; left pending for the worker", sub["id"])
     # Aggregate staff notifications: at most one per window plus a pending count, so floods cannot spam inboxes.
     if ip_limits_disabled() or rate_hit("contact:notify", 1, CONTACT_NOTIFY_WINDOW_SEC):
         pending = query_one("SELECT COUNT(*) AS c FROM website_submissions WHERE status = 'new'")

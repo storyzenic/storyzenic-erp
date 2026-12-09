@@ -29,6 +29,7 @@ from app.clickup_sync import run_clickup_reconcile
 from app.crm_service import run_lead_scoring, run_youtube_metrics_refresh, scan_crm_dedupe_candidates
 from app.db import db_cursor, get_pool, query_all, query_one
 from app.goal_metrics import run_goal_rollups
+from app.lead_intake import run_website_lead_intake
 from app.logging_config import configure_logging
 from app.outreach_engine import run_mailbox_sync, run_outreach_dns_checks, run_outreach_sender
 from app.settings_engine import get_setting
@@ -901,6 +902,7 @@ def run_once() -> "TickResult | bool":
         g_roll = step("goal_rollups", run_goal_rollups)
         l_score = step("lead_scoring", run_lead_scoring)
         crm_dedupe = step("crm_dedupe_scan", scan_crm_dedupe_candidates)
+        step("website_lead_intake", run_website_lead_intake)
         yt_sync = step("youtube_metrics_refresh", run_youtube_metrics_refresh)
         mb_sync = step("mailbox_sync", run_mailbox_sync)
         out_send = step("outreach_sender", run_outreach_sender)

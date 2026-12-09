@@ -31,6 +31,12 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "followup_sla_days": 2,
         "auto_assign_mode": "round_robin",
         "youtube_daily_quota_units": 2000,
+        "first_response_hours": 2,
+        "free_mail_domains": [
+            "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "ymail.com", "outlook.com", "hotmail.com",
+            "live.com", "msn.com", "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com",
+            "gmx.com", "gmx.net", "mail.com", "yandex.com", "zoho.com",
+        ],
     },
     "production": {
         "deliverable_stages": [
@@ -333,6 +339,8 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("ai", "enabled"),
     ("outreach", "global_daily_cap"),
     ("outreach", "sending_enabled"),
+    ("crm", "first_response_hours"),
+    ("crm", "free_mail_domains"),
 }
 
 
@@ -634,6 +642,8 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
     ("crm", "youtube_daily_quota_units"): _v_num(0, 1_000_000, True),
+    ("crm", "first_response_hours"): _v_num(0.25, 72),
+    ("crm", "free_mail_domains"): _DOMAIN_LIST,
     ("ai", "monthly_budget_usd"): _v_num(0, 10_000),
     ("ai", "default_provider"): _v_str(20, choices=("claude", "gemini", "grok")),
     ("ai", "enabled"): _v_bool,

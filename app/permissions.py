@@ -253,6 +253,15 @@ def in_scope(user: dict[str, Any], module_key: str, scope: str, record: dict[str
             return int(owner_id) == uid
         return int(owner_id) in set(_team_user_ids(user))
 
+    if module_key == "goals":
+        # v3 Phase 0: a goal (or key result) belongs to its owner; team scope covers the user's reports.
+        owners = {int(x) for x in (record.get("owner_user_id"), record.get("kr_owner_user_id")) if x is not None}
+        if not owners:
+            return False
+        if scope == "own":
+            return uid in owners
+        return bool(owners & set(_team_user_ids(user)))
+
     return True
 
 

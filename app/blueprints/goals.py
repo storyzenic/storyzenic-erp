@@ -9,14 +9,32 @@ from psycopg.types.json import Jsonb
 
 from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
+from app.edit_framework import (
+    EditError,
+    EntitySpec,
+    FieldSpec,
+    check_row_rights,
+    editable_fields,
+    field_history,
+    jsonable,
+    patch_entity,
+    set_archived,
+    v_choice,
+    v_decimal,
+    v_text,
+)
 from app.goal_metrics import (
     METRIC_REGISTRY,
     build_goal_tree,
     compute_kr_progress,
     validate_metric_params,
 )
+from app.entity_access import can_access_entity
+from app.permissions import decide
+from app.quick_wins import quick_wins_enabled, require_quick_wins
 from app.rbac import is_superadmin_user, require_module
-from app.safe_input import bounded_int, clean_text, json_body, register_input_error_handlers
+from app.safe_input import ValidationError, bounded_int, clean_text, json_body, register_input_error_handlers
+from app.utils import get_json_object
 
 goals_bp = Blueprint("goals", __name__)
 register_input_error_handlers(goals_bp)
@@ -42,9 +60,23 @@ def _can_see_goal(user: dict[str, Any], goal: dict[str, Any], viewer_dept_id: in
 
 
 def _can_edit_goal(user: dict[str, Any], goal: dict[str, Any]) -> bool:
+    """v2 rule (QUICK_WINS_V3=off): owner or Super Admin only. With the flag on, decide(goals, edit) with scope."""
+    if quick_wins_enabled():
+        return decide(user, "goals", "edit", record={"owner_user_id": goal.get("owner_user_id")}).allowed
     if is_superadmin_user(user):
         return True
     return goal.get("owner_user_id") == user["id"]
+
+
+def goal_visible_to(user: dict[str, Any], goal: dict[str, Any]) -> bool:
+    """Row visibility for goal / key_result records (app.entity_access): the v2 visibility rule, plus a manager
+    always sees the goals their reports own (the team that goals.edit `team` scope lets them edit)."""
+    emp_row = query_one("SELECT department_id FROM employees WHERE user_id = %s", (user["id"],))
+    if _can_see_goal(user, goal, emp_row["department_id"] if emp_row else None):
+        return True
+    from app.permissions import _team_user_ids
+
+    return goal.get("owner_user_id") is not None and int(goal["owner_user_id"]) in set(_team_user_ids(user))
 
 
 @goals_bp.route("/goals")
@@ -60,6 +92,7 @@ def goals_home():
     emp_row = query_one("SELECT department_id FROM employees WHERE user_id = %s", (user["id"],))
     viewer_dept_id = emp_row["department_id"] if emp_row else None
 
+    hide_archived = quick_wins_enabled() and request.args.get("include_archived") != "1"
     if period_id is not None:
         goals_rows = query_all(
             """
@@ -67,17 +100,20 @@ def goals_home():
             FROM goals g
             LEFT JOIN users u ON u.id = g.owner_user_id
             LEFT JOIN departments d ON d.id = g.department_id
-            WHERE g.period_id = %s
+            WHERE g.period_id = %s AND (%s = FALSE OR g.archived_at IS NULL)
             ORDER BY g.id
             """,
-            (period_id,),
+            (period_id, hide_archived),
         )
     else:
         goals_rows = []
     visible_goals = [g_row for g_row in goals_rows if _can_see_goal(user, g_row, viewer_dept_id)]
     gids = [int(x["id"]) for x in visible_goals]
     krs = (
-        query_all("SELECT * FROM goal_key_results WHERE goal_id = ANY(%s) ORDER BY id", (gids,))
+        query_all(
+            "SELECT * FROM goal_key_results WHERE goal_id = ANY(%s) AND (%s = FALSE OR archived_at IS NULL) ORDER BY id",
+            (gids, hide_archived),
+        )
         if gids
         else []
     )
@@ -154,6 +190,12 @@ def api_create_goal():
 @goals_bp.route("/goals/api/goals/<int:goal_id>", methods=["PATCH"])
 @require_module("goals", "edit")
 def api_update_goal(goal_id: int):
+    if quick_wins_enabled():
+        try:
+            body, status = patch_entity(GOAL_SPEC, goal_id, get_json_object(), g.current_user)
+        except EditError as exc:
+            return exc.response()
+        return jsonify(body), status
     goal = query_one("SELECT * FROM goals WHERE id = %s", (goal_id,))
     if not goal:
         return jsonify({"error": "Goal not found"}), 404
@@ -191,10 +233,19 @@ def api_add_key_result(goal_id: int):
         return jsonify({"error": "Goal not found"}), 404
     if not _can_edit_goal(g.current_user, goal):
         return jsonify({"error": "Only the goal owner or Super Admin can add key results"}), 403
-    data = json_body()
+    v3 = quick_wins_enabled()
+    if v3 and goal.get("archived_at") is not None:
+        return jsonify({"error": "Archived goals are read-only; restore it first", "code": "archived"}), 409
+    data = get_json_object() if v3 else json_body()
     title = clean_text(data.get("title"), 200, keep_newlines=False)
     if len(title) < 2:
         return jsonify({"error": "Key Result title required"}), 400
+    kr_owner = None
+    if v3 and data.get("owner_user_id") not in (None, ""):
+        try:
+            kr_owner = _v_user(data.get("owner_user_id"), {})
+        except ValidationError as exc:
+            return jsonify({"error": f"owner_user_id {exc}", "code": "validation_error"}), 400
     metric_key = (data.get("metric_key") or "manual").strip()
     try:
         params = validate_metric_params(metric_key, data.get("metric_params") or {})
@@ -228,11 +279,11 @@ def api_add_key_result(goal_id: int):
         cur.execute(
             """
             INSERT INTO goal_key_results
-                (goal_id, title, metric_key, metric_params, unit, direction, baseline_value, target_value, current_value, weight)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                (goal_id, title, metric_key, metric_params, unit, direction, baseline_value, target_value, current_value, weight, owner_user_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (goal_id, title, metric_key, Jsonb(params), unit, direction, baseline, target, current_val, weight),
+            (goal_id, title, metric_key, Jsonb(params), unit, direction, baseline, target, current_val, weight, kr_owner),
         )
         kr = cur.fetchone()
         log_audit("key_result_created", "goal", goal_id, new_data={"kr_id": kr["id"], "metric_key": metric_key}, cur=cur)
@@ -246,6 +297,14 @@ def api_kr_checkin(kr_id: int):
     kr = query_one("SELECT kr.*, g.owner_user_id FROM goal_key_results kr JOIN goals g ON g.id = kr.goal_id WHERE kr.id = %s", (kr_id,))
     if not kr:
         return jsonify({"error": "Key Result not found"}), 404
+    if quick_wins_enabled():
+        kr_row = query_one("SELECT * FROM goal_key_results WHERE id = %s", (kr_id,))
+        try:
+            check_row_rights(KR_SPEC, kr_row, kr_id, g.current_user)
+        except EditError as exc:
+            return exc.response()
+        if kr_row.get("archived_at") is not None:
+            return jsonify({"error": "Archived key results are read-only; restore it first", "code": "archived"}), 409
     meta = METRIC_REGISTRY.get(kr["metric_key"])
     if meta and meta.get("auto"):
         return jsonify({"error": f"Automatic metric '{kr['metric_key']}' cannot receive manual check-ins"}), 409
@@ -275,3 +334,360 @@ def api_kr_checkin(kr_id: int):
         log_audit("key_result_checkin", "goal", kr["goal_id"], new_data={"kr_id": kr_id, "value": str(val)}, cur=cur)
     prog = compute_kr_progress(updated_kr["direction"], updated_kr["baseline_value"], updated_kr["target_value"], val, updated_kr.get("metric_params") or {})
     return jsonify({"ok": True, "checkin": chk, "key_result": {**updated_kr, "progress": prog, "progress_pct": round(prog * 100.0, 1)}}), 201
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 0: goal and key result edit, archive, copy (QUICK_WINS_V3=on)
+# ---------------------------------------------------------------------------
+
+def _v_user(value: Any, _row: dict[str, Any]) -> int | None:
+    if value is None:
+        return None
+    uid = bounded_int(value, 1, 2_147_483_647)
+    if not query_one("SELECT id FROM users WHERE id = %s AND status = 'active' AND client_id IS NULL", (uid,)):
+        raise ValidationError("must be an active staff user")
+    return uid
+
+
+def _v_period(value: Any, _row: dict[str, Any]) -> int:
+    pid = bounded_int(value, 1, 2_147_483_647)
+    if not query_one("SELECT id FROM goal_periods WHERE id = %s", (pid,)):
+        raise ValidationError("goal period not found")
+    return pid
+
+
+def _v_department(value: Any, _row: dict[str, Any]) -> int | None:
+    if value is None:
+        return None
+    did = bounded_int(value, 1, 2_147_483_647)
+    if not query_one("SELECT id FROM departments WHERE id = %s", (did,)):
+        raise ValidationError("department not found")
+    return did
+
+
+def _v_parent_goal(value: Any, row: dict[str, Any]) -> int | None:
+    if value is None:
+        return None
+    pid = bounded_int(value, 1, 2_147_483_647)
+    if pid == row.get("id"):
+        raise ValidationError("a goal cannot be its own parent")
+    seen: set[int] = set()
+    cursor_id: int | None = pid
+    while cursor_id is not None:
+        if cursor_id in seen or len(seen) > 50:
+            raise ValidationError("parent chain is too deep or cyclic")
+        seen.add(cursor_id)
+        parent = query_one("SELECT id, parent_goal_id FROM goals WHERE id = %s", (cursor_id,))
+        if parent is None:
+            raise ValidationError("parent goal not found")
+        if parent["parent_goal_id"] == row.get("id"):
+            raise ValidationError("this parent would create a cycle")
+        cursor_id = parent["parent_goal_id"]
+    return pid
+
+
+def _v_metric_key(value: Any, _row: dict[str, Any]) -> str:
+    key = str(value or "").strip()
+    if key not in METRIC_REGISTRY:
+        raise ValidationError("unknown metric")
+    return key
+
+
+def _v_metric_params(value: Any, _row: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValidationError("must be a JSON object")
+    return value
+
+
+def _finalize_goal(cur: Any, row: dict[str, Any], changes: dict[str, Any], _cleaned: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    if "visibility" in changes or "parent_goal_id" in changes:
+        visibility = changes.get("visibility", row.get("visibility"))
+        parent = changes.get("parent_goal_id", row.get("parent_goal_id"))
+        if visibility == "company" and parent is None and not is_superadmin_user(user):
+            raise EditError(403, "field_forbidden", "Only Super Admin can make a top-level company goal", fields=sorted({"visibility", "parent_goal_id"} & set(changes)))
+    return changes
+
+
+def _kr_scope_record(row: dict[str, Any]) -> dict[str, Any]:
+    goal = query_one("SELECT owner_user_id FROM goals WHERE id = %s", (row["goal_id"],))
+    return {"owner_user_id": goal["owner_user_id"] if goal else None, "kr_owner_user_id": row.get("owner_user_id")}
+
+
+def _finalize_kr(cur: Any, row: dict[str, Any], changes: dict[str, Any], cleaned: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    if "metric_key" in changes or "metric_params" in cleaned:
+        key = changes.get("metric_key", row["metric_key"])
+        raw_params = cleaned.get("metric_params", {} if "metric_key" in changes else row.get("metric_params") or {})
+        try:
+            params = validate_metric_params(key, raw_params)
+        except ValueError as exc:
+            raise EditError(400, "validation_error", "Some fields are invalid", fields={"metric_params": str(exc)}) from None
+        if params != (row.get("metric_params") or {}):
+            changes["metric_params"] = params
+        else:
+            changes.pop("metric_params", None)
+    direction = changes.get("direction", row["direction"])
+    baseline = changes.get("baseline_value", row["baseline_value"])
+    target = changes.get("target_value", row["target_value"])
+    if direction != "maintain" and Decimal(str(target)) == Decimal(str(baseline)):
+        raise EditError(400, "validation_error", "Some fields are invalid", fields={"target_value": "must differ from the start value unless the direction is maintain"})
+    return changes
+
+
+def _after_kr_update(cur: Any, old: dict[str, Any], new: dict[str, Any], columns: list[str], reason: str) -> None:
+    if "target_value" in columns:
+        log_audit(
+            "key_result_target_changed",
+            "key_result",
+            new["id"],
+            old_data={"target_value": str(old["target_value"])},
+            new_data={"target_value": str(new["target_value"]), "reason": reason},
+            cur=cur,
+        )
+
+
+GOAL_SPEC = EntitySpec(
+    entity_type="goal",
+    table="goals",
+    module="goals",
+    access_type="goal",
+    scope_record=lambda row: {"owner_user_id": row.get("owner_user_id")},
+    response_key="goal",
+    archivable=True,
+    finalize=_finalize_goal,
+    fields={
+        "title": FieldSpec(v_text(3, 200)),
+        "description": FieldSpec(v_text(0, 4000, multiline=True)),
+        "owner_user_id": FieldSpec(_v_user),
+        "period_id": FieldSpec(_v_period),
+        "parent_goal_id": FieldSpec(_v_parent_goal),
+        "status": FieldSpec(v_choice(VALID_STATUSES)),
+        "category": FieldSpec(v_choice(VALID_CATEGORIES)),
+        "visibility": FieldSpec(v_choice(VALID_VISIBILITIES)),
+        "department_id": FieldSpec(_v_department),
+    },
+)
+
+KR_SPEC = EntitySpec(
+    entity_type="key_result",
+    table="goal_key_results",
+    module="goals",
+    access_type="key_result",
+    scope_record=_kr_scope_record,
+    response_key="key_result",
+    archivable=True,
+    finalize=_finalize_kr,
+    after_update=_after_kr_update,
+    fields={
+        "title": FieldSpec(v_text(2, 200)),
+        "metric_key": FieldSpec(_v_metric_key),
+        "metric_params": FieldSpec(_v_metric_params),
+        "baseline_value": FieldSpec(v_decimal(Decimal("-999999999999"), Decimal("999999999999"), places=4)),
+        "target_value": FieldSpec(v_decimal(Decimal("-999999999999"), Decimal("999999999999"), places=4), controlled=True),
+        "unit": FieldSpec(v_choice(VALID_UNITS)),
+        "direction": FieldSpec(v_choice(VALID_DIRECTIONS)),
+        "owner_user_id": FieldSpec(_v_user),
+        "weight": FieldSpec(v_decimal(Decimal("0.01"), Decimal("999.99"))),
+    },
+)
+
+
+def _target_history(kr_id: int) -> list[dict[str, Any]]:
+    rows = query_all(
+        """
+        SELECT a.old_data, a.new_data, a.created_at, a.actor_email, u.full_name AS actor_name
+        FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id
+        WHERE a.entity_type = 'key_result' AND a.entity_id = %s AND a.action = 'key_result_target_changed'
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT 50
+        """,
+        (str(kr_id),),
+    )
+    return [
+        {
+            "from": (r["old_data"] or {}).get("target_value"),
+            "to": (r["new_data"] or {}).get("target_value"),
+            "reason": (r["new_data"] or {}).get("reason", ""),
+            "by": r["actor_name"] or r["actor_email"],
+            "at": jsonable(r["created_at"]),
+        }
+        for r in rows
+    ]
+
+
+def _kr_payload(kr: dict[str, Any]) -> dict[str, Any]:
+    prog = compute_kr_progress(kr["direction"], kr["baseline_value"], kr["target_value"], kr.get("current_value"), kr.get("metric_params") or {})
+    meta = METRIC_REGISTRY.get(kr["metric_key"]) or {}
+    return {
+        **jsonable(kr),
+        "progress_pct": round(prog * 100.0, 1),
+        "metric_label": meta.get("label", kr["metric_key"]),
+        "metric_auto": bool(meta.get("auto")),
+    }
+
+
+@goals_bp.route("/goals/api/goals/<int:goal_id>", methods=["GET"])
+@require_module("goals", "view")
+@require_quick_wins
+def api_get_goal(goal_id: int):
+    goal = query_one("SELECT * FROM goals WHERE id = %s", (goal_id,))
+    if not goal:
+        return jsonify({"error": "Goal not found", "code": "not_found"}), 404
+    if not can_access_entity(g.current_user, "goal", goal_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    krs = query_all("SELECT * FROM goal_key_results WHERE goal_id = %s ORDER BY id", (goal_id,))
+    return jsonify({
+        "ok": True,
+        "goal": jsonable(goal),
+        "editable_fields": editable_fields(GOAL_SPEC, goal, goal_id, g.current_user),
+        "key_results": [
+            {**_kr_payload(kr), "editable_fields": editable_fields(KR_SPEC, kr, kr["id"], g.current_user)} for kr in krs
+        ],
+        "history": field_history("goal", goal_id),
+    })
+
+
+@goals_bp.route("/goals/api/goals/<int:goal_id>/archive", methods=["POST"])
+@require_module("goals", "edit")
+@require_quick_wins
+def api_archive_goal(goal_id: int):
+    try:
+        body, status = set_archived(GOAL_SPEC, goal_id, g.current_user, archive=True, data=get_json_object())
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status
+
+
+@goals_bp.route("/goals/api/goals/<int:goal_id>/restore", methods=["POST"])
+@require_module("goals", "edit")
+@require_quick_wins
+def api_restore_goal(goal_id: int):
+    try:
+        body, status = set_archived(GOAL_SPEC, goal_id, g.current_user, archive=False, data=get_json_object())
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status
+
+
+@goals_bp.route("/goals/api/goals/<int:goal_id>/copy", methods=["POST"])
+@require_module("goals", "create")
+@require_quick_wins
+def api_copy_goal(goal_id: int):
+    """Copy a goal and its live key results into another period (default: the next period by start date)."""
+    data = get_json_object()
+    unknown = sorted(set(data) - {"period_id", "include_key_results"})
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields", "fields": unknown}), 400
+    user = g.current_user
+    goal = query_one("SELECT * FROM goals WHERE id = %s", (goal_id,))
+    if not goal:
+        return jsonify({"error": "Goal not found", "code": "not_found"}), 404
+    if not can_access_entity(user, "goal", goal_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    if data.get("period_id") is not None:
+        try:
+            target_period = _v_period(data["period_id"], {})
+        except ValidationError as exc:
+            return jsonify({"error": f"period_id {exc}", "code": "validation_error"}), 400
+    else:
+        nxt = query_one(
+            """
+            SELECT p.id FROM goal_periods p, goal_periods cur
+            WHERE cur.id = %s AND p.starts_on > cur.starts_on
+            ORDER BY p.starts_on, p.id LIMIT 1
+            """,
+            (goal["period_id"],),
+        )
+        if not nxt:
+            return jsonify({"error": "No later goal period exists; create the next period first", "code": "no_next_period"}), 422
+        target_period = int(nxt["id"])
+    if target_period == goal["period_id"]:
+        return jsonify({"error": "Choose a different period to copy into", "code": "validation_error"}), 400
+    parent_id = goal.get("parent_goal_id")
+    if parent_id is not None:
+        parent = query_one("SELECT period_id FROM goals WHERE id = %s", (parent_id,))
+        if not parent or parent["period_id"] != target_period:
+            parent_id = None
+    if goal["visibility"] == "company" and parent_id is None and not is_superadmin_user(user):
+        return jsonify({"error": "Only Super Admin can create top-level company goals", "code": "forbidden"}), 403
+    include_krs = data.get("include_key_results", True)
+    if not isinstance(include_krs, bool):
+        return jsonify({"error": "include_key_results must be true or false", "code": "validation_error"}), 400
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO goals (period_id, parent_goal_id, category, title, description, owner_user_id, department_id, visibility, status, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active', %s)
+            RETURNING *
+            """,
+            (target_period, parent_id, goal["category"], goal["title"], goal.get("description") or "", goal["owner_user_id"], goal["department_id"], goal["visibility"], user["id"]),
+        )
+        new_goal = cur.fetchone()
+        copied = 0
+        if include_krs:
+            cur.execute(
+                """
+                INSERT INTO goal_key_results
+                    (goal_id, title, metric_key, metric_params, unit, direction, baseline_value, target_value, weight, owner_user_id)
+                SELECT %s, title, metric_key, metric_params, unit, direction, baseline_value, target_value, weight, owner_user_id
+                FROM goal_key_results WHERE goal_id = %s AND archived_at IS NULL
+                ORDER BY id
+                """,
+                (new_goal["id"], goal_id),
+            )
+            copied = cur.rowcount or 0
+        log_audit("goal_copied", "goal", new_goal["id"], new_data={"from_goal_id": goal_id, "period_id": target_period, "key_results": copied}, cur=cur)
+    return jsonify({"ok": True, "goal": jsonable(new_goal), "key_results_copied": copied}), 201
+
+
+@goals_bp.route("/goals/api/key-results/<int:kr_id>", methods=["GET"])
+@require_module("goals", "view")
+@require_quick_wins
+def api_get_key_result(kr_id: int):
+    kr = query_one("SELECT * FROM goal_key_results WHERE id = %s", (kr_id,))
+    if not kr:
+        return jsonify({"error": "Key Result not found", "code": "not_found"}), 404
+    if not can_access_entity(g.current_user, "key_result", kr_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    return jsonify({
+        "ok": True,
+        "key_result": _kr_payload(kr),
+        "editable_fields": editable_fields(KR_SPEC, kr, kr_id, g.current_user),
+        "target_history": _target_history(kr_id),
+        "history": field_history("key_result", kr_id),
+    })
+
+
+@goals_bp.route("/goals/api/key-results/<int:kr_id>", methods=["PATCH"])
+@require_module("goals", "edit")
+@require_quick_wins
+def api_update_key_result(kr_id: int):
+    try:
+        body, status = patch_entity(KR_SPEC, kr_id, get_json_object(), g.current_user)
+    except EditError as exc:
+        return exc.response()
+    if status == 200 and "target_value" in body.get("changed", []):
+        body["target_history"] = _target_history(kr_id)
+    return jsonify(body), status
+
+
+@goals_bp.route("/goals/api/key-results/<int:kr_id>/archive", methods=["POST"])
+@require_module("goals", "edit")
+@require_quick_wins
+def api_archive_key_result(kr_id: int):
+    try:
+        body, status = set_archived(KR_SPEC, kr_id, g.current_user, archive=True, data=get_json_object())
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status
+
+
+@goals_bp.route("/goals/api/key-results/<int:kr_id>/restore", methods=["POST"])
+@require_module("goals", "edit")
+@require_quick_wins
+def api_restore_key_result(kr_id: int):
+    try:
+        body, status = set_archived(KR_SPEC, kr_id, g.current_user, archive=False, data=get_json_object())
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status

@@ -4,6 +4,8 @@ Migrations continue from 050. Every migration follows the v2 rules: numbered pla
 
 ## 8.1 Migrations
 
+> **Numbering decided in ADR-039 (DECISIONS.md), in implementation order:** `051_v3_quick_wins.sql` (Phase 0, built), `052_work_status_v3`, `053_work_types_checklists`, `054_time_capacity_v3` (Phase 1), `055_points_ledger` (Phase 2), `056_scheduling` (Phase 3, alters `assignment_rules` from 051), `057_clickup_import` (Phase 4), `058_ux_api` (Phase 6, whatever is left). The file names below are the original sketch; their content still applies under the new numbers.
+
 ### 051_work_status_v3.sql (Phase 1)
 
 - `work_statuses`: `key` PK, `label`, `color_dark`, `color_light`, `category` CHECK (`open, waiting_client, active, review, done, closed`), `sla_mode` CHECK (`not_started, running, paused, stopped`), `sort_order`, `is_active`. Seed the 10 rows of [03](03-production-clickup-parity.md) 3.1.
@@ -78,6 +80,7 @@ Feature flags (env, each added to `.env.example`, or `tests/test_remediation_e.p
 
 | Flag | Values | Default |
 |---|---|---|
+| `QUICK_WINS_V3` | `off`, `on` | `off`; Phase 0 edits, goal/KR archive, website lead intake, HR rule values form (ADR-040) |
 | `BOARD_STATUS_MODEL` | `legacy`, `v3` | `legacy` until Phase 1 sign-off |
 | `GAMIFICATION_ENGINE` | `off`, `shadow`, `on` | `off`; `shadow` computes and shows points without payroll lines |
 | `CRM_UI` | `v2`, `v3` | `v2` until Phase 5 sign-off |

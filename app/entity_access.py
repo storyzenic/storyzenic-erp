@@ -93,4 +93,23 @@ def can_access_entity(user: dict[str, Any] | None, entity_type: str, entity_id: 
             return False
         return decide(user, "production", "view", record=row).allowed
 
+    if entity_type == "client":
+        # Clients carry no owner column, so their scope is module-wide (callers already gate on clients.view).
+        if query_one("SELECT id FROM clients WHERE id = %s", (entity_id,)) is None:
+            return False
+        return decide(user, "clients", "view").allowed
+
+    if entity_type in ("goal", "key_result"):
+        if entity_type == "goal":
+            goal = query_one("SELECT * FROM goals WHERE id = %s", (entity_id,))
+        else:
+            goal = query_one("SELECT g.* FROM goal_key_results kr JOIN goals g ON g.id = kr.goal_id WHERE kr.id = %s", (entity_id,))
+        if goal is None:
+            return False
+        if not decide(user, "goals", "view").allowed:
+            return False
+        from app.blueprints.goals import goal_visible_to
+
+        return goal_visible_to(user, goal)
+
     return True

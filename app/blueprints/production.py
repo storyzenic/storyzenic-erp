@@ -14,6 +14,22 @@ from app.safe_input import bounded_decimal, bounded_int, clean_text, json_body, 
 from app.settings_engine import get_setting
 from app.utils import d2, utc_now
 from app.work_service import check_or_override_qc_gate, compute_time_in_status, load_holiday_dates, query_work_items
+from app.edit_framework import (
+    EditError,
+    EntitySpec,
+    FieldSpec,
+    editable_fields,
+    field_history,
+    jsonable,
+    patch_entity,
+    v_decimal,
+    v_int,
+    v_text,
+)
+from app.entity_access import can_access_entity
+from app.quick_wins import require_quick_wins
+from app.safe_input import ValidationError
+from app.utils import DHAKA_TZ, get_json_object
 
 production_bp = Blueprint("production", __name__)
 register_input_error_handlers(production_bp)
@@ -990,3 +1006,129 @@ def api_convert_comments_to_revision(deliv_id: int):
         note=f"Timecode feedback batch ({len(unresolved)} notes): {summary_note}",
     )
     return jsonify({**payload, "converted_comments": len(unresolved)}), code
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 0: deliverable inline edit (QUICK_WINS_V3=on). Non-financial fields only: revision fees, included
+# revisions, finished minutes (pay basis), billable flag, stage and SLA clock fields are not in the allow-list.
+# ---------------------------------------------------------------------------
+
+def _deliverable_delivered(row: dict[str, Any]) -> bool:
+    return row.get("stage") == "final_delivery" or row.get("delivered_at") is not None
+
+
+def _v_project(value: Any, _row: dict[str, Any]) -> int:
+    pid = bounded_int(value, 1, 2**31 - 1)
+    if not query_one("SELECT id FROM projects WHERE id = %s", (pid,)):
+        raise ValidationError("project not found")
+    return pid
+
+
+def _v_client(value: Any, _row: dict[str, Any]) -> int:
+    cid = bounded_int(value, 1, 2**31 - 1)
+    if not query_one("SELECT id FROM clients WHERE id = %s", (cid,)):
+        raise ValidationError("client not found")
+    return cid
+
+
+def _v_assignee(value: Any, _row: dict[str, Any]) -> int | None:
+    if value is None:
+        return None
+    eid = bounded_int(value, 1, 2**31 - 1)
+    if not query_one("SELECT id FROM employees WHERE id = %s AND status = 'active'", (eid,)):
+        raise ValidationError("must be an active employee")
+    return eid
+
+
+def _v_due_at(value: Any, row: dict[str, Any]):
+    from datetime import date as _date, datetime as _datetime
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError("must be an ISO date or date-time")
+    text = value.strip()
+    try:
+        if len(text) == 10:
+            day = _date.fromisoformat(text)
+            current = row.get("due_at")
+            tod = current.astimezone(DHAKA_TZ).timetz().replace(tzinfo=None) if isinstance(current, _datetime) else _datetime.min.time()
+            parsed = _datetime.combine(day, tod, tzinfo=DHAKA_TZ)
+        else:
+            parsed = _datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=DHAKA_TZ)
+    except ValueError:
+        raise ValidationError("must be an ISO date or date-time") from None
+    if not (2000 <= parsed.year <= 2100):
+        raise ValidationError("year out of range")
+    return parsed
+
+
+def _finalize_deliverable(cur: Any, row: dict[str, Any], changes: dict[str, Any], cleaned: dict[str, Any], _user: dict[str, Any]) -> dict[str, Any]:
+    project_id = cleaned.get("project_id", row["project_id"])
+    if "project_id" in changes or "client_id" in cleaned:
+        cur.execute("SELECT client_id FROM projects WHERE id = %s", (project_id,))
+        proj = cur.fetchone()
+        project_client = proj["client_id"] if proj else None
+        if "client_id" in cleaned and cleaned["client_id"] != project_client:
+            raise EditError(400, "validation_error", "Some fields are invalid", fields={"client_id": "must be the client of the deliverable's project"})
+        if project_client != row["client_id"]:
+            changes["client_id"] = project_client
+        else:
+            changes.pop("client_id", None)
+    if "sla_hours" in changes and "due_at" not in cleaned:
+        delta = timedelta(hours=int(changes["sla_hours"]) - int(row["sla_hours"]))
+        changes["due_at"] = row["due_at"] + delta
+    return changes
+
+
+DELIVERABLE_SPEC = EntitySpec(
+    entity_type="deliverable",
+    table="deliverables",
+    module="production",
+    access_type="deliverable",
+    scope_record=lambda row: {"id": row["id"], "project_id": row["project_id"], "assigned_editor_id": row.get("assigned_editor_id")},
+    response_key="deliverable",
+    finalize=_finalize_deliverable,
+    fields={
+        "title": FieldSpec(v_text(1, 200)),
+        "brief_notes": FieldSpec(v_text(0, 4000, multiline=True)),
+        # Free text until Phase 1 turns it into the controlled work type list.
+        "deliverable_type": FieldSpec(v_text(1, 60)),
+        "estimated_hours": FieldSpec(v_decimal(Decimal("0"), Decimal("100000"))),
+        "priority": FieldSpec(v_int(1, 4)),
+        # Planning fields: own-scope roles (editors) cannot re-plan or hand off their own work.
+        "sla_hours": FieldSpec(v_int(1, 24 * 365), min_scope="team", controlled_if=_deliverable_delivered),
+        "project_id": FieldSpec(_v_project, min_scope="team"),
+        "client_id": FieldSpec(_v_client, min_scope="team"),
+        "assigned_editor_id": FieldSpec(_v_assignee, min_scope="team"),
+        "due_at": FieldSpec(_v_due_at, min_scope="team", controlled_if=_deliverable_delivered),
+    },
+)
+
+
+@production_bp.route("/production/api/deliverables/<int:deliv_id>", methods=["GET"])
+@require_module("production", "view")
+@require_quick_wins
+def api_get_deliverable(deliv_id: int):
+    deliv = query_one("SELECT * FROM deliverables WHERE id = %s", (deliv_id,))
+    if not deliv:
+        return jsonify({"error": "Deliverable not found", "code": "not_found"}), 404
+    if not can_access_entity(g.current_user, "deliverable", deliv_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    return jsonify({
+        "ok": True,
+        "deliverable": jsonable(deliv),
+        "editable_fields": editable_fields(DELIVERABLE_SPEC, deliv, deliv_id, g.current_user),
+        "history": field_history("deliverable", deliv_id),
+    })
+
+
+@production_bp.route("/production/api/deliverables/<int:deliv_id>", methods=["PATCH"])
+@require_module("production", "edit")
+@require_quick_wins
+def api_update_deliverable(deliv_id: int):
+    try:
+        body, status = patch_entity(DELIVERABLE_SPEC, deliv_id, get_json_object(), g.current_user)
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status

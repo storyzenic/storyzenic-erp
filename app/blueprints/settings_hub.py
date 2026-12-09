@@ -18,6 +18,7 @@ from app.permissions import (
     replace_role_permissions,
     set_user_overrides,
 )
+from app.quick_wins import require_quick_wins
 from app.rbac import has_permission, is_superadmin_user, require_login, require_module, require_superadmin
 from app.safe_input import bounded_int
 from app.settings_engine import (
@@ -426,3 +427,130 @@ def api_create_hr_policy_approval():
         return jsonify({"error": str(exc), "code": "validation_error"}), 400
     return jsonify({"ok": True, "pending_approval": True, "approval_id": aid, "diff": payload["diff"], "simulation": payload["simulation"]}), 202
 
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 0: HR rule values as plain fields (QUICK_WINS_V3=on). Each submit becomes a new effective-dated HR
+# policy version through the existing dual-control hr_policy_version approval (HTTP 202 for every caller).
+# ---------------------------------------------------------------------------
+HR_RULE_FIELDS = {
+    "late_grace_minutes": ("late", "grace_minutes"),
+    "friday_lunch_bdt": ("off_day", "lunch_amount_bdt"),
+}
+HR_GRACE_MIN, HR_GRACE_MAX = 15, 20
+HR_LUNCH_MAX_BDT = 10000
+
+
+def _hr_rule_values(policy: dict) -> dict:
+    return {name: (policy.get(sec) or {}).get(key) for name, (sec, key) in HR_RULE_FIELDS.items()}
+
+
+@settings_hub_bp.route("/settings/api/hr/rule-values", methods=["GET"])
+@require_module("payroll", "view")
+@require_quick_wins
+def api_hr_rule_values():
+    from app.policy import get_current_policy
+
+    current = get_current_policy()
+    # Same read right as /settings/api/hr/policy-versions; pending requests only for people who can file one.
+    pending = (
+        query_all(
+            """
+            SELECT id, payload_json, created_at, creator_id FROM approvals
+            WHERE entity_type = 'hr_policy_version' AND status = 'pending'
+            ORDER BY id DESC LIMIT 10
+            """
+        )
+        if has_permission(g.current_user, "payroll", "manage_settings")
+        else []
+    )
+    return jsonify({
+        "ok": True,
+        "values": _hr_rule_values(current["policy"]),
+        "effective_from": current["effective_from"].isoformat(),
+        "policy_version_id": current["id"],
+        "fields": {
+            "late_grace_minutes": {"label": "Late grace, minutes", "min": HR_GRACE_MIN, "max": HR_GRACE_MAX, "type": "integer"},
+            "friday_lunch_bdt": {"label": "Friday lunch, BDT", "min": 0, "max": HR_LUNCH_MAX_BDT, "type": "money"},
+        },
+        "pending": [
+            {
+                "approval_id": p["id"],
+                "effective_from": (p["payload_json"] or {}).get("effective_from"),
+                "diff": (p["payload_json"] or {}).get("diff", []),
+                "created_at": p["created_at"].isoformat() if p.get("created_at") else None,
+            }
+            for p in pending
+        ],
+    })
+
+
+@settings_hub_bp.route("/settings/api/hr/rule-values", methods=["POST"])
+@require_module("payroll", "manage_settings")
+@require_quick_wins
+@require_recent_auth
+def api_submit_hr_rule_values():
+    """Plain-field form: late grace (15 to 20 minutes) and Friday lunch (BDT, 0 or more). Unsent fields keep their value."""
+    import copy
+    from datetime import date as _date
+    from decimal import Decimal, InvalidOperation
+
+    from app.approvals import PendingApprovalConflict
+    from app.policy import create_hr_policy_approval, get_current_policy
+    from app.utils import today_dhaka
+
+    data = get_json_object()
+    allowed = set(HR_RULE_FIELDS) | {"effective_from", "reason"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields", "fields": unknown}), 400
+    if not any(k in data for k in HR_RULE_FIELDS):
+        return jsonify({"error": "Send late_grace_minutes and/or friday_lunch_bdt", "code": "no_changes"}), 400
+    errors: dict[str, str] = {}
+    grace = None
+    if "late_grace_minutes" in data:
+        raw = data["late_grace_minutes"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)) or not str(raw).strip().isdigit():
+            errors["late_grace_minutes"] = f"must be a whole number from {HR_GRACE_MIN} to {HR_GRACE_MAX}"
+        else:
+            grace = int(str(raw).strip())
+            if not HR_GRACE_MIN <= grace <= HR_GRACE_MAX:
+                errors["late_grace_minutes"] = f"must be a whole number from {HR_GRACE_MIN} to {HR_GRACE_MAX}"
+    lunch = None
+    if "friday_lunch_bdt" in data:
+        raw = data["friday_lunch_bdt"]
+        try:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                raise InvalidOperation
+            lunch = Decimal(str(raw).strip())
+            if not lunch.is_finite() or lunch < 0 or lunch > HR_LUNCH_MAX_BDT:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            errors["friday_lunch_bdt"] = f"must be an amount from 0 to {HR_LUNCH_MAX_BDT}"
+    if data.get("effective_from") not in (None, ""):
+        try:
+            eff = _date.fromisoformat(str(data["effective_from"]))
+        except ValueError:
+            errors["effective_from"] = "must be YYYY-MM-DD"
+    else:
+        eff = today_dhaka()
+    if errors:
+        return jsonify({"error": "Some fields are invalid", "code": "validation_error", "fields": errors}), 400
+
+    proposed = copy.deepcopy(get_current_policy(eff)["policy"])
+    if grace is not None:
+        proposed["late"]["grace_minutes"] = grace
+    if lunch is not None:
+        proposed["off_day"]["lunch_amount_bdt"] = f"{lunch.quantize(Decimal('0.01'))}"
+    try:
+        aid, payload = create_hr_policy_approval(proposed, eff, str(data.get("reason") or ""), g.current_user["id"])
+    except PendingApprovalConflict as exc:
+        return jsonify({"error": str(exc), "code": "conflict", "pending_approval_id": exc.approval_id}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({
+        "ok": True,
+        "pending_approval": True,
+        "approval_id": aid,
+        "effective_from": eff.isoformat(),
+        "diff": payload["diff"],
+    }), 202
