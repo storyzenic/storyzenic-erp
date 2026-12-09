@@ -1402,9 +1402,9 @@ def api_wiki_context_links():
         JOIN wiki_pages w ON w.id = l.page_id
         WHERE w.archived_at IS NULL
           AND (
-              (%s IS NOT NULL AND l.deliverable_type = %s)
-              OR (%s IS NOT NULL AND l.client_id = %s)
-              OR (%s IS NOT NULL AND l.stage_key = %s)
+              (%s::text IS NOT NULL AND l.deliverable_type = %s::text)
+              OR (%s::int IS NOT NULL AND l.client_id = %s::int)
+              OR (%s::text IS NOT NULL AND l.stage_key = %s::text)
           )
         ORDER BY w.title
         LIMIT 25

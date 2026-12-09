@@ -370,7 +370,23 @@ def website_studio():
     creators = query_all("SELECT * FROM website_creators ORDER BY sort_order ASC, id ASC")
     services = query_all("SELECT * FROM website_services ORDER BY sort_order ASC, id ASC")
     testimonials = query_all("SELECT * FROM website_testimonials ORDER BY sort_order ASC, id DESC")
-    submissions = query_all("SELECT * FROM website_submissions ORDER BY id DESC LIMIT 100")
+    if quick_wins_enabled():
+        submissions = query_all(
+            """
+            SELECT ws.*,
+                   l.lead_name AS deal_name,
+                   l.stage AS deal_stage,
+                   l.primary_person_id AS person_id,
+                   cp.full_name AS person_name
+            FROM website_submissions ws
+            LEFT JOIN leads l ON l.id = ws.converted_lead_id
+            LEFT JOIN crm_people cp ON cp.id = l.primary_person_id
+            ORDER BY ws.id DESC
+            LIMIT 100
+            """
+        )
+    else:
+        submissions = query_all("SELECT * FROM website_submissions ORDER BY id DESC LIMIT 100")
     return render_template(
         "website.html",
         settings=settings,

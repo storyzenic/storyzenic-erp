@@ -278,7 +278,9 @@
     });
 
     buildSidebar();
-    buildCommandModal();
+    // ERP v3 Phase 0 (QUICK_WINS_V3=on loads static/js/shell-v3.js): accessible palette instead of the v2 modal.
+    if (window.szShellV3 && window.szShellV3.buildPalette) window.szShellV3.buildPalette();
+    else buildCommandModal();
   }
 
   function loadNotifications() {
@@ -495,6 +497,10 @@
       }
 
       NAV_CACHE = d.items || [];
+      if (d.nav_version === 'v3' && window.szShellV3 && window.szShellV3.renderNav) {
+        window.szShellV3.renderNav(d, list);
+        return;
+      }
       var createBox = document.getElementById('sz-create-list');
       if (createBox) {
         var modKeys = {};

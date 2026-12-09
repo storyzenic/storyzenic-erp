@@ -8,9 +8,10 @@ Flow for one `website_submissions` row in `intake_status = 'pending'`:
 4. reuse the person's open deal (`leads` in an `open` pipeline stage), else create one at stage `new`, source `website`;
 5. owner from the active CRM assignment rule (round robin / load balance, skipping anyone on approved leave);
 6. first-response task "Reply to <name>" due within `crm.first_response_hours` working hours (Asia/Dhaka office day);
-7. in-app notification to the owner.
+7. approve-first AI reply draft via `app/ai_center.py` (`_untrusted()` wrapped inputs, deterministic fallback when AI adapter is disabled, never auto-sent);
+8. in-app notification to the owner and Slack notification adapter hook (disabled by default; clean no-op when off).
 
-Everything from step 2 to 6 commits in one transaction. AI reply drafts and Slack alerts are later phases.
+Everything from step 2 to 6 commits in one transaction; steps 7 and 8 run error-tolerantly afterwards so AI or Slack issues never break lead creation.
 """
 from __future__ import annotations
 
@@ -474,7 +475,63 @@ def process_website_submission(sub_id: int) -> dict[str, Any]:
             push_notification(title="Website lead has no owner", body=f"Deal #{lead_id}: no available user in the assignment rule", link="/crm", severity="warn", role_code="bd")
         except Exception:  # noqa: BLE001 - best effort
             logger.warning("unassigned lead notification failed for website submission %s", sub_id, exc_info=True)
+
+    ai_job_id, ai_job_status = _create_ai_reply_draft(sub_id, lead_id)
+    slack_status = _notify_slack_lead(sub_id, lead_id, sub, due_at, owner_id, ai_job_id)
+    result["ai_job_id"] = ai_job_id
+    result["ai_job_status"] = ai_job_status
+    result["slack_status"] = slack_status
     return result
+
+
+def _create_ai_reply_draft(sub_id: int, lead_id: int) -> tuple[int | None, str | None]:
+    """Queue and run an approve-first AI reply draft for the lead (error-tolerant, never auto-sent)."""
+    try:
+        from app.ai_center import process_one_ai_job, queue_ai_job
+
+        job = queue_ai_job(None, "outreach_draft", "lead", lead_id)  # type: ignore[arg-type]
+        if job.get("status") == "queued":
+            processed = process_one_ai_job(int(job["id"]))
+            if processed.get("id"):
+                job = processed
+        job_id = int(job["id"]) if job.get("id") else None
+        status = str(job.get("status") or "") or None
+        return job_id, status
+    except Exception:  # noqa: BLE001 - deal is committed; AI draft failure must not break lead creation
+        logger.warning("AI reply draft failed for website submission %s (lead %s)", sub_id, lead_id, exc_info=True)
+        return None, None
+
+
+def _notify_slack_lead(
+    sub_id: int,
+    lead_id: int,
+    sub: dict[str, Any],
+    due_at: datetime,
+    owner_id: int | None,
+    ai_job_id: int | None,
+) -> str | None:
+    """Trigger the Slack notification adapter hook (disabled by default; error-tolerant)."""
+    try:
+        from app.adapters import NotificationAdapter
+        from app.safe_input import clean_text
+
+        lead_label = clean_text(str(sub.get("name") or sub.get("email") or "Website lead"), 120, keep_newlines=False)
+        due_str = due_at.astimezone(DHAKA_TZ).strftime("%d %b %H:%M")
+        owner_note = f"Owner #{owner_id}" if owner_id is not None else "Unassigned"
+        draft_note = f"; AI draft #{ai_job_id} awaiting review" if ai_job_id else ""
+        slack_text = (
+            f"New website lead: {lead_label} (Deal #{lead_id}, {owner_note}). "
+            f"Reply due {due_str} Asia/Dhaka{draft_note}."
+        )
+        res = NotificationAdapter.send_slack(
+            "",
+            slack_text,
+            idempotency_key=f"websub:{sub_id}:slack",
+        )
+        return str((res or {}).get("status") or "") or None
+    except Exception:  # noqa: BLE001 - deal is committed; Slack failure must not break lead creation
+        logger.warning("Slack notification failed for website submission %s (lead %s)", sub_id, lead_id, exc_info=True)
+        return None
 
 
 def run_website_lead_intake(limit: int = INTAKE_BATCH) -> dict[str, int]:

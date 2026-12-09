@@ -290,6 +290,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.context_processor
     def inject_globals():
+        from app.quick_wins import quick_wins_enabled
         from app.rbac import get_user_nav_items, has_permission, is_superadmin_user
 
         user = getattr(g, "current_user", None)
@@ -303,6 +304,8 @@ def create_app(test_config: dict | None = None) -> Flask:
             "can": (lambda mod, act="view": has_permission(user, mod, act)),
             "is_superadmin": (lambda: is_superadmin_user(user)),
             "nav_modules": (lambda: get_user_nav_items(user) if user else []),
+            # ERP v3 Phase 0 UI (grouped nav, palette, edit controls); False renders every page exactly as v2.
+            "quick_wins_v3": quick_wins_enabled(),
         }
 
     def _wants_json() -> bool:
@@ -428,6 +431,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.blueprints.work import work_bp
     from app.blueprints.outreach import outreach_bp
     from app.blueprints.ai_center import ai_bp
+    from app.blueprints.shell_v3 import shell_v3_bp
     from app.mcp_server import mcp_bp
 
     app.register_blueprint(crm_bp)
@@ -455,6 +459,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.register_blueprint(work_bp)
     app.register_blueprint(outreach_bp)
     app.register_blueprint(ai_bp)
+    app.register_blueprint(shell_v3_bp)
     app.register_blueprint(mcp_bp)
 
     return app

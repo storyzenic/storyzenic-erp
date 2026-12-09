@@ -59,19 +59,22 @@
 <div class="sz-panel" id="tab-clients">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>Company</th><th>Primary Contact</th><th>Currency</th><th>Terms</th><th>Hide Editor Names</th><th>Status</th></tr></thead>
+      <thead><tr><th>Company</th><th>Primary Contact</th><th>Currency</th><th>Terms</th><th>Hide Editor Names</th><th>Status</th>{% if quick_wins_v3 and can('clients', 'edit') %}<th>Actions</th>{% endif %}</tr></thead>
       <tbody>
         {% for cl in clients %}
-        <tr>
+        <tr{% if quick_wins_v3 %} id="client-{{ cl.id }}"{% endif %}>
           <td><strong>{{ cl.company_name }}</strong></td>
-          <td>{{ cl.primary_contact_name }}<div style="font-size:11px;color:var(--text-muted);">{{ cl.primary_email }}</div></td>
+          <td>{{ cl.primary_contact_name }}<div style="font-size:11px;color:var(--text-muted);">{{ cl.primary_email }}{% if quick_wins_v3 and cl.primary_phone %} · {{ cl.primary_phone }}{% endif %}</div></td>
           <td><span class="br-badge">{{ cl.billing_currency }}</span></td>
           <td>Net {{ cl.payment_terms_days }}d</td>
           <td><span class="br-badge {% if cl.hide_editor_names %}ok{% endif %}">{{ 'Hidden' if cl.hide_editor_names else 'Visible' }}</span></td>
           <td><span class="br-badge accent">{{ cl.status.upper() }}</span></td>
+          {% if quick_wins_v3 and can('clients', 'edit') %}
+          <td><button type="button" class="br-btn" data-v3-action="edit-client" data-id="{{ cl.id }}" data-title="{{ cl.company_name }}">Edit</button></td>
+          {% endif %}
         </tr>
         {% else %}
-        <tr><td colspan="6" class="sz-empty">No clients registered yet.</td></tr>
+        <tr><td colspan="{{ 7 if (quick_wins_v3 and can('clients', 'edit')) else 6 }}" class="sz-empty">No clients registered yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>

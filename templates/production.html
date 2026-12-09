@@ -303,7 +303,7 @@
       <button type="button" class="sz-tab drawer-tab" data-dtab="subtasks">Subtasks</button>
       <button type="button" class="sz-tab drawer-tab" data-dtab="activity">Activity</button>
     </div>
-    <div id="drawer-body" style="min-height:220px;max-height:440px;overflow-y:auto;"></div>
+    <div id="drawer-body" style="min-height:220px;max-height:{{ '70vh' if quick_wins_v3 else '440px' }};overflow-y:auto;"></div>
   </div>
 </div>
 
@@ -642,9 +642,40 @@ function renderDrawerTab(tab) {
   // Overview tab + contextual wiki links
   var item = WORK_ITEMS.find(function (w) { return Number(w.id) === Number(activeDrawerId); }) || {};
   body.innerHTML = '<div style="font-size:13px;line-height:1.5;">' +
-    '<div><strong>Stage:</strong> ' + window.szEsc(item.stage || '') + ' · <strong>Client:</strong> ' + window.szEsc(item.client_name || '') + '</div>' +
-    '<div style="margin-top:6px;"><strong>Estimated:</strong> ' + (item.estimated_hours || 0) + 'h · <strong>Logged:</strong> ' + (item.logged_hours || 0) + 'h</div>' +
+    '<div id="drawer-deliv-meta"><strong>Stage:</strong> ' + window.szEsc(item.stage || '') + ' · <strong>Client:</strong> ' + window.szEsc(item.client_name || '') + '</div>' +
+    '<div id="drawer-deliv-hours" style="margin-top:6px;"><strong>Estimated:</strong> ' + (item.estimated_hours || 0) + 'h · <strong>Logged:</strong> ' + (item.logged_hours || 0) + 'h</div>' +
+    {% if quick_wins_v3 %}'<div id="drawer-edit-mount" style="margin-top:12px;"></div>' +{% endif %}
     '<div id="drawer-wiki-sops" style="margin-top:12px;"></div></div>';
+  {% if quick_wins_v3 %}
+  if (window.SZEdit) {
+    var editMount = document.getElementById('drawer-edit-mount');
+    if (editMount) {
+      window.SZEdit.mount(editMount, {
+        entity: 'deliverable',
+        url: '/production/api/deliverables/' + encodeURIComponent(activeDrawerId),
+        key: 'deliverable',
+        onLoaded: function (rec, payload) {
+          var t = document.getElementById('drawer-title');
+          if (t && rec && rec.title) t.textContent = rec.title;
+          var metaEl = document.getElementById('drawer-deliv-meta');
+          if (metaEl && rec && !item.id) {
+            var cLabel = (payload && payload.labels && payload.labels.project_id) || '';
+            metaEl.innerHTML = '<strong>Stage:</strong> ' + window.szEsc(rec.stage || '') +
+              (cLabel ? ' · <strong>Project:</strong> ' + window.szEsc(cLabel) : '');
+          }
+          var hrsEl = document.getElementById('drawer-deliv-hours');
+          if (hrsEl && rec) {
+            hrsEl.innerHTML = '<strong>Estimated:</strong> ' + (rec.estimated_hours || 0) + 'h · <strong>Logged:</strong> ' + (rec.logged_hours || 0) + 'h';
+          }
+        },
+        onSaved: function () {
+          window.SZEdit.flash('Deliverable updated');
+          location.reload();
+        }
+      });
+    }
+  }
+  {% endif %}
   window.szFetch('/wiki/api/context-links?stage_key=' + encodeURIComponent(item.stage || ''))
     .then(function (r) { return r.json(); }).then(function (w) {
       var el = document.getElementById('drawer-wiki-sops');
@@ -751,6 +782,7 @@ document.addEventListener('click', function (ev) {
   if (t) { toggleResolveComment(Number(t.dataset.id), t.dataset.resolved === '1'); }
 });
 
+{% if quick_wins_v3 %}window.openDelivDrawer = openDelivDrawer;{% endif %}
 document.addEventListener('DOMContentLoaded', initGanttIfVisible);
 </script>
 {% endblock %}

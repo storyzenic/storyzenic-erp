@@ -18,7 +18,7 @@ from app.permissions import (
     replace_role_permissions,
     set_user_overrides,
 )
-from app.quick_wins import require_quick_wins
+from app.quick_wins import quick_wins_enabled, require_quick_wins
 from app.rbac import has_permission, is_superadmin_user, require_login, require_module, require_superadmin
 from app.safe_input import bounded_int
 from app.settings_engine import (
@@ -28,7 +28,7 @@ from app.settings_engine import (
     validate_system_setting,
 )
 from app.site_urls import app_base_url, public_site_host
-from app.utils import get_json_object, utc_now
+from app.utils import get_json_object, today_dhaka, utc_now
 
 settings_hub_bp = Blueprint("settings_hub", __name__)
 
@@ -92,6 +92,16 @@ def settings_home():
     attendance_channels = query_all(
         "SELECT id, channel_key, display_name, role, priority, trust_level, health_status, is_enabled FROM attendance_channels ORDER BY priority"
     )
+    v3 = quick_wins_enabled()
+    hr_pending_approvals = _pending_hr_policy_approvals(user) if v3 else []
+    if v3 and has_permission(user, "crm", "manage_settings"):
+        v3_roles = query_all("SELECT code, name FROM roles WHERE archived_at IS NULL ORDER BY name")
+        v3_staff_users = query_all(
+            "SELECT id, full_name FROM users WHERE status = 'active' AND client_id IS NULL ORDER BY full_name"
+        )
+    else:
+        v3_roles = []
+        v3_staff_users = []
 
     return render_template(
         "settings.html",
@@ -109,6 +119,10 @@ def settings_home():
         hr_policy_current=hr_policy_current,
         hr_policy_versions=hr_policy_versions,
         attendance_channels=attendance_channels,
+        today_dhaka_iso=today_dhaka().isoformat() if v3 else "",
+        hr_pending_approvals=hr_pending_approvals,
+        v3_roles=v3_roles,
+        v3_staff_users=v3_staff_users,
     )
 
 
@@ -444,6 +458,27 @@ def _hr_rule_values(policy: dict) -> dict:
     return {name: (policy.get(sec) or {}).get(key) for name, (sec, key) in HR_RULE_FIELDS.items()}
 
 
+def _pending_hr_policy_approvals(user: dict) -> list[dict]:
+    if not has_permission(user, "payroll", "manage_settings"):
+        return []
+    rows = query_all(
+        """
+        SELECT id, payload_json, created_at, creator_id FROM approvals
+        WHERE entity_type = 'hr_policy_version' AND status = 'pending'
+        ORDER BY id DESC LIMIT 10
+        """
+    )
+    return [
+        {
+            "approval_id": p["id"],
+            "effective_from": (p["payload_json"] or {}).get("effective_from"),
+            "diff": (p["payload_json"] or {}).get("diff", []),
+            "created_at": p["created_at"].isoformat() if p.get("created_at") else None,
+        }
+        for p in rows
+    ]
+
+
 @settings_hub_bp.route("/settings/api/hr/rule-values", methods=["GET"])
 @require_module("payroll", "view")
 @require_quick_wins
@@ -451,18 +486,6 @@ def api_hr_rule_values():
     from app.policy import get_current_policy
 
     current = get_current_policy()
-    # Same read right as /settings/api/hr/policy-versions; pending requests only for people who can file one.
-    pending = (
-        query_all(
-            """
-            SELECT id, payload_json, created_at, creator_id FROM approvals
-            WHERE entity_type = 'hr_policy_version' AND status = 'pending'
-            ORDER BY id DESC LIMIT 10
-            """
-        )
-        if has_permission(g.current_user, "payroll", "manage_settings")
-        else []
-    )
     return jsonify({
         "ok": True,
         "values": _hr_rule_values(current["policy"]),
@@ -472,15 +495,7 @@ def api_hr_rule_values():
             "late_grace_minutes": {"label": "Late grace, minutes", "min": HR_GRACE_MIN, "max": HR_GRACE_MAX, "type": "integer"},
             "friday_lunch_bdt": {"label": "Friday lunch, BDT", "min": 0, "max": HR_LUNCH_MAX_BDT, "type": "money"},
         },
-        "pending": [
-            {
-                "approval_id": p["id"],
-                "effective_from": (p["payload_json"] or {}).get("effective_from"),
-                "diff": (p["payload_json"] or {}).get("diff", []),
-                "created_at": p["created_at"].isoformat() if p.get("created_at") else None,
-            }
-            for p in pending
-        ],
+        "pending": _pending_hr_policy_approvals(g.current_user),
     })
 
 

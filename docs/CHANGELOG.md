@@ -3,6 +3,16 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 0B: quick wins UI, website lead AI/Slack & SOPs (behind `QUICK_WINS_V3`, default `off`)
+
+Decision `ADR-044`. With `QUICK_WINS_V3=off`, v2 navigation, templates, and manual lead intake behaviour remain unchanged and no v3 assets are loaded.
+
+### Added
+- **Grouped navigation & `Ctrl/Cmd+K` palette (`app/nav_v3.py`, `app/blueprints/shell_v3.py`, `static/js/shell-v3.js`):** Grouped sidebar (`Home`, `Work`, `Sales`, `Team`, `Money`, `System`) filtered by `view` and `decide()`, role-filtered `+ New` menu, and rate-limited `GET /api/v3/palette/search` checking `can_access_entity` on every returned record.
+- **Inline edit UI (`static/js/inline-edit.js`, `static/css/v3-ui.css`):** Shared `SZEdit` controls wired behind `quick_wins_v3` across Goals/Key Results (edit, archive/restore, copy to next period, target-change history), Clients (`accounting.edit`-gated billing fields), Production deliverable drawer (controlled reason after delivery), Website submissions (`intake_status` chips and deal links), and Settings (HR rule values dual-control form + CRM assignment rules editor), with zero inline `on*=` handlers.
+- **Website lead AI draft & Slack reuse (`app/lead_intake.py`):** After committing the deal and first-response task, queues and runs an approve-first `outreach_draft` job via `app/ai_center.py` (`_untrusted()` inputs, deterministic template fallback when AI is disabled, never auto-sent) and triggers `NotificationAdapter.send_slack` (`websub:<id>:slack`, disabled no-op by default), both error-tolerant so failures never break lead creation.
+- **Dual-language SOPs:** Added `docs/sop/en/09-erp-v3-quick-wins.md` and `docs/sop/bn/09-erp-v3-quick-wins.md`.
+
 ## [Unreleased] - ERP v3 Phase 0A: quick wins backend (behind `QUICK_WINS_V3`, default `off`)
 
 Migration `051_v3_quick_wins.sql`; decisions `ADR-039` to `ADR-043`. With the flag off every new endpoint answers 404 and v2 behaviour is unchanged.

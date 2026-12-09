@@ -10,6 +10,9 @@
   <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ url_for('static', filename='fonts/inter/InterVariable-latin.woff2') }}">
   <script nonce="{{ csp_nonce }}">(function(){try{var t=localStorage.getItem('sz-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
+  {%- if quick_wins_v3 %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/v3-ui.css') }}">
+  {%- endif %}
   {% block extra_head %}{% endblock %}
 </head>
 <body>
@@ -22,6 +25,11 @@
   </main>
   <script src="{{ url_for('static', filename='js/brand.js') }}"></script>
   <script src="{{ url_for('static', filename='js/csp-actions.js') }}"></script>
+  {%- if quick_wins_v3 %}
+  <script src="{{ url_for('static', filename='js/shell-v3.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/inline-edit.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/v3-phase0-pages.js') }}"></script>
+  {%- endif %}
   {% block extra_scripts %}{% endblock %}
 </body>
 </html>

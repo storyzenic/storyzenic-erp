@@ -90,7 +90,7 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 61 | `app/edit_framework.py:272` | `set_archived` (lock row) | `{table}` | `entity_id` bound | Same literal `EntitySpec.table` as above |
 | 62 | `app/edit_framework.py:286` | `set_archived` (archive) | `{table}` | acting user id, `entity_id` bound | Same literal `EntitySpec.table`; constant SET list |
 | 63 | `app/edit_framework.py:291` | `set_archived` (restore) | `{table}` | `entity_id` bound | Same literal `EntitySpec.table`; constant SET list |
-| 64 | `app/lead_intake.py:396` | `process_website_submission` (repeat inquiry) | `', '.join(updates)` | org id / person id + lead id bound | `updates` holds only the literals `"organization_id = %s"` and `"primary_person_id = %s"`; values bound |
+| 64 | `app/lead_intake.py:397` | `process_website_submission` (repeat inquiry) | `', '.join(updates)` | org id / person id + lead id bound | `updates` holds only the literals `"organization_id = %s"` and `"primary_person_id = %s"`; values bound |
 ## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
 These execute a variable or compose the statement another way, so the rule does not see them. All were read.
 

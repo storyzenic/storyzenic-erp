@@ -676,8 +676,17 @@ def api_nav():
         sla_cnt = int(sc["c"] or 0) if sc else 0
     notif_cnt = int(unread["c"] or 0) if unread else 0
     role_label = user.get("role_name") or user["designation_name"]
+    from app.quick_wins import quick_wins_enabled
+
+    v3_shell: dict = {}
+    if quick_wins_enabled():
+        # ERP v3 Phase 0 (ADR-044): grouped sidebar and "+ New" menu built in code; absent while the flag is off.
+        from app.nav_v3 import create_menu, grouped_nav
+
+        v3_shell = {"nav_version": "v3", "groups": grouped_nav(user), "create_menu": create_menu(user)}
     return jsonify(
         {
+            **v3_shell,
             "user": f"{user['full_name']} ({role_label})",
             "full_name": user["full_name"],
             "role_name": role_label,

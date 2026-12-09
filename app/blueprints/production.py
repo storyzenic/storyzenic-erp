@@ -1115,10 +1115,42 @@ def api_get_deliverable(deliv_id: int):
         return jsonify({"error": "Deliverable not found", "code": "not_found"}), 404
     if not can_access_entity(g.current_user, "deliverable", deliv_id):
         return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    ed_fields = editable_fields(DELIVERABLE_SPEC, deliv, deliv_id, g.current_user)
+    options: dict[str, list[dict[str, Any]]] = {}
+    if "project_id" in ed_fields:
+        proj_rows = query_all(
+            """
+            SELECT p.id, p.title, c.company_name
+            FROM projects p JOIN clients c ON c.id = p.client_id
+            WHERE p.status = 'active' OR p.id = %s
+            ORDER BY p.id DESC
+            """,
+            (deliv["project_id"],),
+        )
+        options["project_id"] = [{"value": p["id"], "label": f"{p['company_name']} — {p['title']}"} for p in proj_rows]
+    if "assigned_editor_id" in ed_fields:
+        ed_rows = query_all(
+            "SELECT id, full_name FROM employees WHERE status = 'active' OR id = %s ORDER BY full_name",
+            (deliv.get("assigned_editor_id") or -1,),
+        )
+        options["assigned_editor_id"] = [{"value": e["id"], "label": e["full_name"]} for e in ed_rows]
+    labels: dict[str, str] = {}
+    proj = query_one(
+        "SELECT p.title, c.company_name FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.id = %s",
+        (deliv["project_id"],),
+    )
+    if proj:
+        labels["project_id"] = f"{proj['company_name']} — {proj['title']}"
+    if deliv.get("assigned_editor_id"):
+        emp = query_one("SELECT full_name FROM employees WHERE id = %s", (deliv["assigned_editor_id"],))
+        if emp:
+            labels["assigned_editor_id"] = emp["full_name"]
     return jsonify({
         "ok": True,
         "deliverable": jsonable(deliv),
-        "editable_fields": editable_fields(DELIVERABLE_SPEC, deliv, deliv_id, g.current_user),
+        "editable_fields": ed_fields,
+        "options": options,
+        "labels": labels,
         "history": field_history("deliverable", deliv_id),
     })
 

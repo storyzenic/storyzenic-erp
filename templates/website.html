@@ -158,10 +158,38 @@
       <tbody>
         {% for sub in submissions %}
         <tr>
-          <td><strong>{{ sub.name }}</strong></td>
+          <td><strong>{{ sub.name }}</strong>{% if quick_wins_v3 and sub.company %}<div style="font-size:11px;color:var(--text-secondary);">{{ sub.company }}</div>{% endif %}</td>
           <td>{{ sub.email }}</td>
           <td>{{ sub.project_type or '—' }}</td>
           <td style="max-width:340px;font-size:12.5px;">{{ sub.brief }}</td>
+          {% if quick_wins_v3 %}
+          <td>
+            {% if sub.converted_lead_id or sub.intake_status == 'done' or sub.status == 'converted' %}
+            <span class="br-badge ok sz-intake">converted</span>
+            {% elif sub.intake_status == 'needs_review' or sub.status == 'needs_review' %}
+            <span class="br-badge warn sz-intake">needs_review</span>
+            {% elif sub.intake_status == 'pending' %}
+            <span class="br-badge accent sz-intake">pending</span>
+            {% elif sub.intake_status == 'failed' %}
+            <span class="br-badge bad sz-intake">failed</span>
+            {% else %}
+            <span class="br-badge sz-intake">{{ sub.status }}</span>
+            {% endif %}
+            {% if sub.intake_note %}<div class="sz-intake-note">{{ sub.intake_note }}</div>{% endif %}
+          </td>
+          <td>
+            {% if not sub.converted_lead_id %}
+            <button class="br-btn br-btn-primary" style="padding:4px 10px;font-size:11.5px;" data-click="convertLead({{ sub.id }})">Convert to CRM Lead</button>
+            {% else %}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <a class="br-btn" style="padding:4px 10px;font-size:11.5px;" href="/crm/pipeline">Deal #{{ sub.converted_lead_id }}</a>
+              {% if sub.person_id %}
+              <a class="br-btn" style="padding:4px 10px;font-size:11.5px;" href="/crm/people/{{ sub.person_id }}">{{ sub.person_name or ('Person #' ~ sub.person_id) }}</a>
+              {% endif %}
+            </div>
+            {% endif %}
+          </td>
+          {% else %}
           <td><span class="br-badge {{ 'ok' if sub.status == 'converted' else 'warn' }}">{{ sub.status }}</span></td>
           <td>
             {% if not sub.converted_lead_id %}
@@ -170,6 +198,7 @@
             <a class="br-btn" style="padding:4px 10px;font-size:11.5px;" href="/crm">Lead #{{ sub.converted_lead_id }}</a>
             {% endif %}
           </td>
+          {% endif %}
         </tr>
         {% else %}
         <tr><td colspan="6" class="sz-empty">No contact submissions received yet.</td></tr>

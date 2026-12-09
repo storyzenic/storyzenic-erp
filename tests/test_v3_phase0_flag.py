@@ -18,6 +18,11 @@ def _quick_win_rules(app):
     return rules
 
 
+# Read-only routes that span modules: login is the route gate and every section and row is re-checked inside
+# (module `view` through decide(), each record through can_access_entity). See ADR-044 and test_v3_phase0_ui_palette.
+SESSION_ONLY = {"/api/v3/palette/search"}
+
+
 def _concrete(rule) -> str:
     return re.sub(r"<(?:int:)?[^>]+>", "1", rule.rule)
 
@@ -59,10 +64,14 @@ def test_every_new_route_is_gated_permissioned_and_404_when_off(app, client, mon
         "/crm/api/assignment-rules",
         "/crm/api/assignment-rules/<int:rule_id>",
         "/settings/api/hr/rule-values",
+        "/api/v3/palette/search",
     }
     assert expected <= {r.rule for r in rules}
     for rule in rules:
         view = app.view_functions[rule.endpoint]
+        if rule.rule in SESSION_ONLY:
+            assert rule.methods - {"HEAD", "OPTIONS"} == {"GET"}, rule.rule
+            continue
         # Server-side RBAC marker set by require_module somewhere in the decorator chain.
         fn, has_permission = view, False
         while fn is not None:
@@ -87,3 +96,11 @@ def test_new_state_changing_routes_need_csrf(app, client, monkeypatch):
             resp = client.open(_concrete(rule), method=method, json={"updated_at": "2026-01-01T00:00:00+00:00"})
             assert resp.status_code == 403, (method, rule.rule, resp.status_code)
             assert "CSRF" in resp.get_data(as_text=True), rule.rule
+
+
+def test_session_only_routes_refuse_anonymous_callers(app, client, monkeypatch):
+    monkeypatch.setenv("QUICK_WINS_V3", "on")
+    client.get("/logout")
+    for rule in _quick_win_rules(app):
+        if rule.rule in SESSION_ONLY:
+            assert client.get(_concrete(rule)).status_code == 401, rule.rule

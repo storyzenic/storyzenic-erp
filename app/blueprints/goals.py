@@ -34,7 +34,7 @@ from app.permissions import decide
 from app.quick_wins import quick_wins_enabled, require_quick_wins
 from app.rbac import is_superadmin_user, require_module
 from app.safe_input import ValidationError, bounded_int, clean_text, json_body, register_input_error_handlers
-from app.utils import get_json_object
+from app.utils import fmt_dhaka, get_json_object
 
 goals_bp = Blueprint("goals", __name__)
 register_input_error_handlers(goals_bp)
@@ -92,7 +92,9 @@ def goals_home():
     emp_row = query_one("SELECT department_id FROM employees WHERE user_id = %s", (user["id"],))
     viewer_dept_id = emp_row["department_id"] if emp_row else None
 
-    hide_archived = quick_wins_enabled() and request.args.get("include_archived") != "1"
+    v3 = quick_wins_enabled()
+    include_archived = v3 and request.args.get("include_archived") == "1"
+    hide_archived = v3 and not include_archived
     if period_id is not None:
         goals_rows = query_all(
             """
@@ -107,16 +109,41 @@ def goals_home():
         )
     else:
         goals_rows = []
-    visible_goals = [g_row for g_row in goals_rows if _can_see_goal(user, g_row, viewer_dept_id)]
+    if v3:
+        visible_goals = [g_row for g_row in goals_rows if goal_visible_to(user, g_row)]
+    else:
+        visible_goals = [g_row for g_row in goals_rows if _can_see_goal(user, g_row, viewer_dept_id)]
     gids = [int(x["id"]) for x in visible_goals]
     krs = (
         query_all(
-            "SELECT * FROM goal_key_results WHERE goal_id = ANY(%s) AND (%s = FALSE OR archived_at IS NULL) ORDER BY id",
+            """
+            SELECT kr.*, ku.full_name AS owner_name
+            FROM goal_key_results kr
+            LEFT JOIN users ku ON ku.id = kr.owner_user_id
+            WHERE kr.goal_id = ANY(%s) AND (%s = FALSE OR kr.archived_at IS NULL)
+            ORDER BY kr.id
+            """,
             (gids, hide_archived),
         )
         if gids
         else []
     )
+    if v3:
+        goal_owner_by_id = {int(g_row["id"]): g_row.get("owner_user_id") for g_row in visible_goals}
+        for g_row in visible_goals:
+            g_row["can_edit"] = decide(user, "goals", "edit", record={"owner_user_id": g_row.get("owner_user_id")}).allowed
+        hist_by_kr = _batch_target_history([int(kr["id"]) for kr in krs])
+        for kr in krs:
+            meta = METRIC_REGISTRY.get(kr["metric_key"]) or {}
+            kr["metric_label"] = meta.get("label", kr["metric_key"])
+            kr["metric_auto"] = bool(meta.get("auto"))
+            kr["can_edit"] = decide(
+                user,
+                "goals",
+                "edit",
+                record={"owner_user_id": goal_owner_by_id.get(int(kr["goal_id"])), "kr_owner_user_id": kr.get("owner_user_id")},
+            ).allowed
+            kr["target_history"] = hist_by_kr.get(int(kr["id"]), [])
     tree = build_goal_tree(visible_goals, krs)
     users_list = query_all("SELECT id, full_name FROM users WHERE status = 'active' ORDER BY full_name")
     depts_list = query_all("SELECT id, name FROM departments WHERE is_active = TRUE ORDER BY name")
@@ -127,6 +154,7 @@ def goals_home():
         "goals.html",
         periods=periods,
         active_period_id=period_id,
+        include_archived=include_archived,
         goal_tree=tree,
         metrics=METRIC_REGISTRY,
         users=users_list,
@@ -491,6 +519,71 @@ KR_SPEC = EntitySpec(
 )
 
 
+def _batch_target_history(kr_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    if not kr_ids:
+        return {}
+    rows = query_all(
+        """
+        SELECT a.entity_id, a.old_data, a.new_data, a.created_at, a.actor_email, u.full_name AS actor_name
+        FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id
+        WHERE a.entity_type = 'key_result' AND a.entity_id = ANY(%s) AND a.action = 'key_result_target_changed'
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT 200
+        """,
+        ([str(kid) for kid in kr_ids],),
+    )
+    out: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        kid = int(r["entity_id"])
+        out.setdefault(kid, []).append({
+            "from": (r["old_data"] or {}).get("target_value"),
+            "to": (r["new_data"] or {}).get("target_value"),
+            "reason": (r["new_data"] or {}).get("reason", ""),
+            "by": r["actor_name"] or r["actor_email"],
+            "at": jsonable(r["created_at"]),
+            "at_dhaka": fmt_dhaka(r["created_at"]),
+        })
+    return out
+
+
+def _active_staff_options() -> list[dict[str, Any]]:
+    rows = query_all("SELECT id, full_name FROM users WHERE status = 'active' AND client_id IS NULL ORDER BY full_name")
+    return [{"value": r["id"], "label": r["full_name"]} for r in rows]
+
+
+def _goal_options_and_labels(goal: dict[str, Any], user: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    periods = query_all("SELECT id, label FROM goal_periods ORDER BY starts_on DESC, id DESC")
+    depts = query_all("SELECT id, name FROM departments WHERE is_active = TRUE ORDER BY name")
+    parents = [
+        p
+        for p in query_all(
+            "SELECT id, title, visibility, department_id, owner_user_id, created_by FROM goals WHERE id <> %s AND archived_at IS NULL ORDER BY id",
+            (goal["id"],),
+        )
+        if goal_visible_to(user, p)
+    ]
+    options = {
+        "owner_user_id": _active_staff_options(),
+        "period_id": [{"value": p["id"], "label": p["label"]} for p in periods],
+        "parent_goal_id": [{"value": p["id"], "label": p["title"]} for p in parents],
+        "department_id": [{"value": d["id"], "label": d["name"]} for d in depts],
+    }
+    labels: dict[str, str] = {}
+    if goal.get("owner_user_id"):
+        u = query_one("SELECT full_name FROM users WHERE id = %s", (goal["owner_user_id"],))
+        if u:
+            labels["owner_user_id"] = u["full_name"]
+    if goal.get("parent_goal_id"):
+        pg = query_one("SELECT title FROM goals WHERE id = %s", (goal["parent_goal_id"],))
+        if pg:
+            labels["parent_goal_id"] = pg["title"]
+    if goal.get("department_id"):
+        dp = query_one("SELECT name FROM departments WHERE id = %s", (goal["department_id"],))
+        if dp:
+            labels["department_id"] = dp["name"]
+    return options, labels
+
+
 def _target_history(kr_id: int) -> list[dict[str, Any]]:
     rows = query_all(
         """
@@ -535,10 +628,13 @@ def api_get_goal(goal_id: int):
     if not can_access_entity(g.current_user, "goal", goal_id):
         return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
     krs = query_all("SELECT * FROM goal_key_results WHERE goal_id = %s ORDER BY id", (goal_id,))
+    options, labels = _goal_options_and_labels(goal, g.current_user)
     return jsonify({
         "ok": True,
         "goal": jsonable(goal),
         "editable_fields": editable_fields(GOAL_SPEC, goal, goal_id, g.current_user),
+        "options": options,
+        "labels": labels,
         "key_results": [
             {**_kr_payload(kr), "editable_fields": editable_fields(KR_SPEC, kr, kr["id"], g.current_user)} for kr in krs
         ],
@@ -649,10 +745,23 @@ def api_get_key_result(kr_id: int):
         return jsonify({"error": "Key Result not found", "code": "not_found"}), 404
     if not can_access_entity(g.current_user, "key_result", kr_id):
         return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    labels: dict[str, str] = {}
+    meta = METRIC_REGISTRY.get(kr["metric_key"])
+    if meta:
+        labels["metric_key"] = f"{meta['label']} ({kr['metric_key']})"
+    if kr.get("owner_user_id"):
+        u = query_one("SELECT full_name FROM users WHERE id = %s", (kr["owner_user_id"],))
+        if u:
+            labels["owner_user_id"] = u["full_name"]
     return jsonify({
         "ok": True,
         "key_result": _kr_payload(kr),
         "editable_fields": editable_fields(KR_SPEC, kr, kr_id, g.current_user),
+        "options": {
+            "metric_key": [{"value": k, "label": f"{m['label']} ({k})"} for k, m in METRIC_REGISTRY.items()],
+            "owner_user_id": _active_staff_options(),
+        },
+        "labels": labels,
         "target_history": _target_history(kr_id),
         "history": field_history("key_result", kr_id),
     })
