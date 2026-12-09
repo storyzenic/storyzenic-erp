@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
+import hmac
 import json
 import logging
 import re
+import secrets
 import time as time_module
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import quote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
@@ -14,7 +17,7 @@ from flask import current_app, has_app_context
 from psycopg.types.json import Jsonb
 
 from app.adapters import get_connection_raw, record_integration_event, refresh_connection_now, safe_http_request
-from app.audit import push_notification
+from app.audit import log_audit, push_notification
 from app.crypto_vault import decrypt_credentials, encrypt_credentials
 from app.db import db_cursor, query_all, query_one
 from app.utils import DHAKA_TZ, utc_now
@@ -634,6 +637,7 @@ def _upsert_external_events(
     default_color: str,
     seen_at: datetime | None = None,
     visibility: str = "shared",
+    owner_user_id: int | None = None,
 ) -> int:
     seen = seen_at or utc_now()
     visibility = visibility if visibility in ("shared", "restricted") else "shared"
@@ -642,6 +646,7 @@ def _upsert_external_events(
         if not ev.get("start_at") or not ev.get("title"):
             continue
         end_at = ev.get("end_at") or ev["start_at"] + timedelta(hours=1)
+        ev_owner = ev.get("owner_user_id") if ev.get("owner_user_id") is not None else owner_user_id
         rows.append((
             feed_id,
             provider,
@@ -657,6 +662,7 @@ def _upsert_external_events(
             str(ev.get("raw_status") or "confirmed")[:40],
             seen,
             visibility,
+            ev_owner,
         ))
     if not rows:
         return 0
@@ -669,8 +675,8 @@ def _upsert_external_events(
         cur.executemany(
             f"""
             INSERT INTO external_calendar_events
-                (feed_id, provider, external_uid, title, start_at, end_at, all_day, location, description, external_url, color, raw_status, last_seen_at, visibility, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                (feed_id, provider, external_uid, title, start_at, end_at, all_day, location, description, external_url, color, raw_status, last_seen_at, visibility, owner_user_id, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
             {conflict} DO UPDATE SET
                 title = EXCLUDED.title,
                 start_at = EXCLUDED.start_at,
@@ -683,6 +689,7 @@ def _upsert_external_events(
                 raw_status = EXCLUDED.raw_status,
                 last_seen_at = EXCLUDED.last_seen_at,
                 visibility = EXCLUDED.visibility,
+                owner_user_id = COALESCE(EXCLUDED.owner_user_id, external_calendar_events.owner_user_id),
                 updated_at = NOW()
             """,  # nosec B608  # conflict is one of two static clauses; values bound, see docs/security/SQL_REVIEW.md
             rows,
@@ -1412,3 +1419,583 @@ def push_studio_event_to_provider(event_id: int, provider: str, include_notes: b
         cur.execute("UPDATE calendar_events SET external_refs_json = %s, updated_at = NOW() WHERE id = %s", (Jsonb(refs), event_id))
     record_integration_event(provider, "calendar.push_event", {"event_id": event_id, "simulated": simulated, "notes_exported": bool(notes)}, status="simulated" if simulated else "sent")
     return {"ok": True, "provider": provider, "simulated": simulated, "external_refs": refs}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Google Calendar Two-Way Sync, Push Watch Channels & Calendly Dedupe
+# ---------------------------------------------------------------------------
+
+_CALENDLY_EVENT_URI_RE = re.compile(
+    r"https://(?:api\.)?calendly\.com/(?:scheduled_events|events)/([A-Za-z0-9-]+)"
+)
+
+
+def _encrypt_sync_token(sync_token: str) -> str:
+    token = (sync_token or "").strip()
+    if not token:
+        return ""
+    return encrypt_credentials({"sync_token": token})
+
+
+def _decrypt_sync_token(ciphertext: str) -> str:
+    raw = (ciphertext or "").strip()
+    if not raw:
+        return ""
+    return (decrypt_credentials(raw).get("sync_token") or "").strip()
+
+
+def _extract_calendly_uris(g_ev: Mapping[str, Any]) -> list[str]:
+    blobs = [
+        str(g_ev.get("description") or ""),
+        str(g_ev.get("location") or ""),
+        str(g_ev.get("htmlLink") or ""),
+    ]
+    ext_props = g_ev.get("extendedProperties") or {}
+    if isinstance(ext_props, Mapping):
+        for scope_name in ("shared", "private"):
+            bag = ext_props.get(scope_name)
+            if isinstance(bag, Mapping):
+                blobs.extend(str(v) for v in bag.values() if v)
+    uris: list[str] = []
+    for blob in blobs:
+        for m in _CALENDLY_EVENT_URI_RE.finditer(blob):
+            uri = m.group(0)
+            canonical = f"https://api.calendly.com/scheduled_events/{m.group(1)}"
+            if uri not in uris:
+                uris.append(uri)
+            if canonical not in uris:
+                uris.append(canonical)
+    return uris
+
+
+def _link_google_event_to_meeting(meeting_id: int, google_event_id: str, external_url: str = "") -> None:
+    if not google_event_id:
+        return
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO external_object_links (provider, entity_kind, entity_id, external_id, external_container_id, last_direction, last_synced_at)
+            VALUES ('google_calendar', 'meeting', %s, %s, %s, 'pull', NOW())
+            ON CONFLICT (provider, entity_kind, entity_id)
+            DO UPDATE SET external_id = EXCLUDED.external_id,
+                          external_container_id = COALESCE(NULLIF(EXCLUDED.external_container_id, ''), external_object_links.external_container_id),
+                          last_direction = 'pull',
+                          last_synced_at = NOW()
+            """,
+            (meeting_id, google_event_id[:200], safe_external_url(external_url)),
+        )
+
+
+def dedupe_google_event_to_meeting(
+    g_ev: Mapping[str, Any],
+    start_at: datetime,
+    end_at: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Match an incoming Google Calendar event to an existing ERP Calendly/booking meeting to prevent duplicate rows."""
+    g_id = str(g_ev.get("id") or "").strip()
+    html_link = str(g_ev.get("htmlLink") or "").strip()
+    join_candidate = safe_external_url(g_ev.get("hangoutLink") or "")
+
+    # 1. Explicit Calendly URI match in description / extendedProperties
+    uris = _extract_calendly_uris(g_ev)
+    if uris:
+        row = query_one(
+            """
+            SELECT * FROM meetings
+            WHERE provider = 'calendly'
+              AND external_uri = ANY(%s)
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (uris,),
+        )
+        if row:
+            _link_google_event_to_meeting(row["id"], g_id, html_link)
+            if join_candidate and not (row.get("join_url") or "").strip():
+                with db_cursor(commit=True) as cur:
+                    cur.execute(
+                        "UPDATE meetings SET join_url = %s, updated_at = NOW() WHERE id = %s AND join_url = ''",
+                        (join_candidate, row["id"]),
+                    )
+            return row
+
+    # 2. Fallback match on exact start window (+/- 60s) + attendee email matching crm_people.email
+    attendees = g_ev.get("attendees") or []
+    emails = [
+        str(a.get("email") or "").strip().lower()
+        for a in attendees
+        if isinstance(a, Mapping) and (a.get("email") or "").strip()
+    ]
+    if emails:
+        win_start = start_at - timedelta(seconds=60)
+        win_end = start_at + timedelta(seconds=60)
+        row = query_one(
+            """
+            SELECT m.*
+            FROM meetings m
+            JOIN crm_people p ON p.id = m.person_id
+            WHERE m.provider = 'calendly'
+              AND m.starts_at BETWEEN %s AND %s
+              AND LOWER(p.email) = ANY(%s)
+            ORDER BY m.id DESC
+            LIMIT 1
+            """,
+            (win_start, win_end, emails),
+        )
+        if row:
+            _link_google_event_to_meeting(row["id"], g_id, html_link)
+            return row
+    return None
+
+
+def _parse_gcal_items(raw_items: list[Any], owner_user_id: int | None = None) -> tuple[list[dict[str, Any]], list[str], int, int]:
+    """Convert raw Google Calendar v3 event dicts into external event rows, canceled UIDs, deduped meeting count, and skipped count."""
+    upserts: list[dict[str, Any]] = []
+    canceled_uids: list[str] = []
+    deduped = 0
+    skipped = 0
+    for g_ev in raw_items:
+        if not isinstance(g_ev, Mapping):
+            skipped += 1
+            continue
+        uid = str(g_ev.get("id") or "").strip()
+        status = str(g_ev.get("status") or "confirmed").strip().lower()
+        if status == "cancelled":
+            if uid:
+                canceled_uids.append(uid[:180])
+            continue
+        st_obj = g_ev.get("start") or {}
+        en_obj = g_ev.get("end") or {}
+        raw_s = st_obj.get("dateTime") or st_obj.get("date")
+        raw_e = en_obj.get("dateTime") or en_obj.get("date")
+        if not raw_s:
+            skipped += 1
+            continue
+        try:
+            s_dt, all_day = _date_or_datetime(str(raw_s), False)
+            e_dt = _date_or_datetime(str(raw_e), True)[0] if raw_e else s_dt + timedelta(hours=1)
+        except (ValueError, TypeError, AttributeError):
+            skipped += 1
+            continue
+
+        matched_meeting = dedupe_google_event_to_meeting(g_ev, s_dt, e_dt)
+        if matched_meeting:
+            deduped += 1
+            if uid:
+                canceled_uids.append(uid[:180])
+            continue
+
+        upserts.append({
+            "external_uid": uid or f"gcal-{s_dt.isoformat()}",
+            "title": g_ev.get("summary") or "Google Calendar Event",
+            "start_at": s_dt,
+            "end_at": e_dt,
+            "all_day": all_day,
+            "location": g_ev.get("location") or g_ev.get("hangoutLink") or "Google Calendar",
+            "description": g_ev.get("description") or "",
+            "external_url": g_ev.get("htmlLink") or "",
+            "raw_status": status or "confirmed",
+            "owner_user_id": owner_user_id,
+        })
+    return upserts, canceled_uids, deduped, skipped
+
+
+def sync_google_channel_incremental(channel_id: str, fetcher=None) -> dict[str, Any]:
+    """Pull Google Calendar deltas using encrypted syncToken; falls back to full window resync on HTTP 410 / SyncTokenInvalid."""
+    channel = query_one(
+        "SELECT * FROM calendar_watch_channels WHERE channel_id = %s",
+        (channel_id,),
+    )
+    if not channel:
+        return {"ok": False, "status": "not_found", "error": "Unknown calendar watch channel"}
+
+    conn = get_connection_raw("google_calendar")
+    if fetcher is None and (not conn or not conn.get("is_enabled")):
+        return {"ok": False, "status": "disabled", "synced": 0, "message": "Google Calendar integration is disabled"}
+
+    sync_token = _decrypt_sync_token(channel.get("sync_token_encrypted") or "")
+    cal_id = (channel.get("calendar_id") or "primary").strip() or "primary"
+    quoted_cal = quote(cal_id, safe="")
+    token = _token_of("google_calendar") if fetcher is None else "offline-fixture"
+    if fetcher is None and _sandbox_or_testing(conn):
+        return {"ok": True, "simulated": True, "synced": 0, "deduped": 0, "full_resync": False, "message": "Google Calendar channel sync skipped in sandbox mode"}
+    if fetcher is None and not token:
+        return _no_token_response("google_calendar")
+
+    def _call_page(active_sync_token: str, page_token: str) -> tuple[int, dict[str, Any], str]:
+        nonlocal token
+        params: dict[str, Any] = {"maxResults": 250}
+        if active_sync_token:
+            params["syncToken"] = active_sync_token
+        else:
+            now_dt = utc_now()
+            params.update({
+                "singleEvents": "true",
+                "orderBy": "startTime",
+                "timeMin": (now_dt - timedelta(days=14)).isoformat(),
+                "timeMax": (now_dt + timedelta(days=90)).isoformat(),
+            })
+        if page_token:
+            params["pageToken"] = page_token
+        if fetcher is not None:
+            code, payload = fetcher(cal_id, active_sync_token, page_token)
+            return int(code), (payload if isinstance(payload, dict) else {}), token
+        url = f"https://www.googleapis.com/calendar/v3/calendars/{quoted_cal}/events?{urlencode(params)}"
+        code, raw, token = _authorized_request("google_calendar", url, token, "Bearer {token}")
+        if code >= 400:
+            return code, {}, token
+        return code, _json_object(raw), token
+
+    full_resync = False
+    active_token = sync_token
+    all_raw_items: list[Any] = []
+    next_sync_token = ""
+    attempt = 0
+
+    while attempt < 2:
+        attempt += 1
+        all_raw_items = []
+        page_token = ""
+        reset_needed = False
+        for _ in range(MAX_PAGES):
+            code, data, token = _call_page(active_token, page_token)
+            if code == 410 or (code == 400 and "SyncToken" in str(data.get("error", ""))):
+                reset_needed = True
+                break
+            if code >= 400:
+                return _failure("google_calendar", "calendar.incremental_pull", code, "Google Calendar API")
+            all_raw_items.extend(data.get("items") or [])
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token:
+                next_sync_token = str(data.get("nextSyncToken") or "")
+                break
+        if reset_needed:
+            full_resync = True
+            active_token = ""
+            with db_cursor(commit=True) as cur:
+                cur.execute(
+                    "UPDATE calendar_watch_channels SET sync_token_encrypted = '', updated_at = NOW() WHERE id = %s",
+                    (channel["id"],),
+                )
+            continue
+        break
+
+    visibility = _provider_visibility("google_calendar", conn)
+    upserts, canceled_uids, deduped, skipped = _parse_gcal_items(all_raw_items, owner_user_id=channel["user_id"])
+    started = utc_now()
+    synced = _upsert_external_events(
+        "google_calendar",
+        None,
+        upserts,
+        PROVIDER_COLORS["google_calendar"],
+        seen_at=started,
+        visibility=visibility,
+        owner_user_id=channel["user_id"],
+    )
+    if canceled_uids:
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                DELETE FROM external_calendar_events
+                WHERE provider = 'google_calendar'
+                  AND feed_id IS NULL
+                  AND external_uid = ANY(%s)
+                  AND (owner_user_id IS NULL OR owner_user_id = %s)
+                """,
+                (canceled_uids, channel["user_id"]),
+            )
+    enc_next = _encrypt_sync_token(next_sync_token) if next_sync_token else ""
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE calendar_watch_channels
+            SET sync_token_encrypted = CASE WHEN %s <> '' THEN %s ELSE sync_token_encrypted END,
+                last_synced_at = NOW(),
+                updated_at = NOW()
+            WHERE id = %s
+            """,
+            (enc_next, enc_next, channel["id"]),
+        )
+    record_integration_event(
+        "google_calendar",
+        "calendar.incremental_pull",
+        {"channel_id": channel_id, "synced": synced, "deduped": deduped, "full_resync": full_resync, "skipped": skipped},
+        status="sent",
+    )
+    return {
+        "ok": True,
+        "provider": "google_calendar",
+        "channel_id": channel_id,
+        "synced": synced,
+        "deduped": deduped,
+        "canceled": len(canceled_uids),
+        "full_resync": full_resync,
+        "skipped": skipped,
+    }
+
+
+def handle_google_calendar_push(headers: Mapping[str, str], fetcher=None) -> tuple[dict[str, Any], int]:
+    """Verify Google Calendar webhook push headers (X-Goog-Channel-ID + constant-time token_hash) and sync deltas."""
+    ci_headers = {str(k).lower(): str(v).strip() for k, v in (headers or {}).items()}
+    channel_id = ci_headers.get("x-goog-channel-id", "")
+    raw_token = ci_headers.get("x-goog-channel-token", "")
+    resource_state = ci_headers.get("x-goog-resource-state", "").lower()
+    resource_id = ci_headers.get("x-goog-resource-id", "")
+
+    if not channel_id or not raw_token:
+        return {"ok": False, "error": "Missing Google watch channel headers"}, 401
+
+    channel = query_one(
+        "SELECT * FROM calendar_watch_channels WHERE channel_id = %s AND is_active = TRUE",
+        (channel_id,),
+    )
+    if not channel:
+        return {"ok": False, "error": "Unknown or inactive Google watch channel"}, 401
+
+    actual_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(actual_hash, str(channel.get("token_hash") or "")):
+        return {"ok": False, "error": "Invalid watch channel token"}, 401
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE calendar_watch_channels
+            SET last_notified_at = NOW(),
+                resource_id = CASE WHEN resource_id = '' AND %s <> '' THEN %s ELSE resource_id END,
+                updated_at = NOW()
+            WHERE id = %s
+            """,
+            (resource_id[:200], resource_id[:200], channel["id"]),
+        )
+
+    if resource_state == "sync":
+        return {"ok": True, "state": "sync", "channel_id": channel_id}, 200
+
+    res = sync_google_channel_incremental(channel_id, fetcher=fetcher)
+    return res, 200 if res.get("ok") else 400
+
+
+def renew_expiring_watch_channels(
+    hours_ahead: int = 48,
+    watcher=None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Renew active Google Calendar watch channels expiring within `hours_ahead` hours (default 48h)."""
+    ref_now = now or utc_now()
+    cutoff = ref_now + timedelta(hours=max(1, int(hours_ahead)))
+    expiring = query_all(
+        """
+        SELECT * FROM calendar_watch_channels
+        WHERE is_active = TRUE AND provider = 'google_calendar' AND expires_at <= %s
+        ORDER BY expires_at ASC
+        """,
+        (cutoff,),
+    )
+    if not expiring:
+        return {"ok": True, "renewed": 0, "errors": 0}
+
+    conn = get_connection_raw("google_calendar")
+    live_allowed = bool(conn and conn.get("is_enabled") and not _sandbox_or_testing(conn))
+    app_base = ""
+    if has_app_context():
+        app_base = str(current_app.config.get("APP_BASE_URL") or "").strip().rstrip("/")
+
+    renewed = 0
+    errors = 0
+    for old_ch in expiring:
+        new_channel_id = f"sz-gcal-{old_ch['user_id']}-{secrets.token_hex(8)}"
+        raw_token = secrets.token_urlsafe(24)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        new_resource_id = old_ch.get("resource_id") or f"sim-res-{secrets.token_hex(6)}"
+        new_expires_at = ref_now + timedelta(days=7)
+
+        if watcher is not None:
+            try:
+                w_res = watcher(old_ch, new_channel_id, raw_token)
+                if not w_res or not w_res.get("ok"):
+                    errors += 1
+                    continue
+                new_resource_id = str(w_res.get("resource_id") or new_resource_id)[:200]
+                if w_res.get("expires_at"):
+                    new_expires_at = w_res["expires_at"]
+            except Exception as exc:
+                logger.warning("Watch channel renewal callback failed for %s: %s", old_ch["channel_id"], exc)
+                errors += 1
+                continue
+        elif live_allowed and app_base.startswith("https://"):
+            token = _token_of("google_calendar")
+            if not token:
+                errors += 1
+                continue
+            cal_id = quote((old_ch.get("calendar_id") or "primary").strip(), safe="")
+            body = json.dumps({
+                "id": new_channel_id,
+                "type": "web_hook",
+                "address": f"{app_base}/api/v1/webhooks/google-calendar",
+                "token": raw_token,
+            }).encode("utf-8")
+            code, raw, token = _authorized_request(
+                "google_calendar",
+                f"https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events/watch",
+                token,
+                "Bearer {token}",
+                "POST",
+                body,
+                {"Content-Type": "application/json"},
+                12,
+            )
+            if code >= 400:
+                errors += 1
+                continue
+            try:
+                remote = _json_object(raw)
+                new_resource_id = str(remote.get("resourceId") or new_resource_id)[:200]
+                if remote.get("expiration"):
+                    new_expires_at = datetime.fromtimestamp(int(remote["expiration"]) / 1000.0, tz=timezone.utc)
+            except (ValueError, TypeError):
+                pass
+
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                "UPDATE calendar_watch_channels SET is_active = FALSE, updated_at = NOW() WHERE id = %s",
+                (old_ch["id"],),
+            )
+            cur.execute(
+                """
+                INSERT INTO calendar_watch_channels
+                    (user_id, provider, calendar_id, channel_id, resource_id, token_hash, expires_at, sync_token_encrypted, is_active, last_synced_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s)
+                RETURNING id
+                """,
+                (
+                    old_ch["user_id"],
+                    old_ch["provider"],
+                    old_ch["calendar_id"],
+                    new_channel_id,
+                    new_resource_id,
+                    token_hash,
+                    new_expires_at,
+                    old_ch.get("sync_token_encrypted") or "",
+                    old_ch.get("last_synced_at"),
+                ),
+            )
+            new_row_id = cur.fetchone()["id"]
+            log_audit(
+                "calendar_watch_renewed",
+                "calendar_watch_channel",
+                new_row_id,
+                old_data={"channel_id": old_ch["channel_id"], "expires_at": old_ch["expires_at"].isoformat() if old_ch.get("expires_at") else ""},
+                new_data={"channel_id": new_channel_id, "expires_at": new_expires_at.isoformat()},
+                cur=cur,
+            )
+        renewed += 1
+
+    record_integration_event(
+        "google_calendar",
+        "calendar.watch_renewal",
+        {"renewed": renewed, "errors": errors, "hours_ahead": hours_ahead},
+        status="sent" if errors == 0 else "failed",
+    )
+    return {"ok": errors == 0, "renewed": renewed, "errors": errors}
+
+
+def push_meeting_to_google_calendar(meeting_id: int, actor_id: int | None = None) -> dict[str, Any]:
+    """Push an ERP `meetings` row to Google Calendar (`safe_http_request` when live, simulated otherwise)."""
+    meeting = query_one(
+        """
+        SELECT m.*, p.full_name AS person_name, p.email AS person_email
+        FROM meetings m
+        LEFT JOIN crm_people p ON p.id = m.person_id
+        WHERE m.id = %s
+        """,
+        (meeting_id,),
+    )
+    if not meeting:
+        return {"ok": False, "error": "Meeting not found"}
+
+    conn = get_connection_raw("google_calendar")
+    if not conn or not conn.get("is_enabled"):
+        return {"ok": False, "status": "disabled", "error": "Google Calendar adapter is disabled"}
+
+    sec = decrypt_credentials(conn.get("credentials_encrypted") or "")
+    bad = _credentials_unreadable("google_calendar", conn, sec)
+    if bad:
+        return bad
+
+    cfg = conn.get("config_json") or {}
+    cal_id = quote((cfg.get("calendar_id") or "primary").strip(), safe="")
+    token = (sec.get("access_token") or "").strip()
+    existing_link = query_one(
+        "SELECT * FROM external_object_links WHERE provider = 'google_calendar' AND entity_kind = 'meeting' AND entity_id = %s",
+        (meeting_id,),
+    )
+    title = f"{meeting.get('event_type_name') or 'Call'} - {meeting.get('person_name') or 'Lead'}"
+    simulated = True
+    ext_id = (existing_link or {}).get("external_id") or f"sz-sim-mtg-{meeting_id}"
+    ext_url = (existing_link or {}).get("external_container_id") or ""
+
+    if not _sandbox_or_testing(conn) and token:
+        payload: dict[str, Any] = {
+            "summary": title[:240],
+            "location": meeting.get("join_url") or "Online",
+            "description": f"Calendly/ERP meeting #{meeting_id}\n{meeting.get('external_uri') or ''}".strip(),
+            "start": {"dateTime": meeting["starts_at"].astimezone(timezone.utc).isoformat()},
+            "end": {"dateTime": meeting["ends_at"].astimezone(timezone.utc).isoformat()},
+        }
+        if meeting.get("person_email"):
+            payload["attendees"] = [{"email": meeting["person_email"]}]
+        base = f"https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events"
+        if existing_link and existing_link.get("external_id") and not existing_link["external_id"].startswith("sz-sim-"):
+            code, raw, token = _authorized_request(
+                "google_calendar",
+                f"{base}/{quote(existing_link['external_id'], safe='')}",
+                token,
+                "Bearer {token}",
+                "PATCH",
+                json.dumps(payload).encode("utf-8"),
+                {"Content-Type": "application/json"},
+                12,
+            )
+        else:
+            code, raw, token = _authorized_request(
+                "google_calendar",
+                base,
+                token,
+                "Bearer {token}",
+                "POST",
+                json.dumps(payload).encode("utf-8"),
+                {"Content-Type": "application/json"},
+                12,
+            )
+        if code >= 400:
+            return {"ok": False, "error": f"Google Calendar push HTTP {code}"}
+        try:
+            remote = _json_object(raw)
+        except ValueError:
+            return {"ok": False, "error": "Google Calendar push returned an invalid response"}
+        ext_id = str(remote.get("id") or ext_id)[:200]
+        ext_url = safe_external_url(remote.get("htmlLink") or "")
+        simulated = False
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO external_object_links (provider, entity_kind, entity_id, external_id, external_container_id, last_direction, last_synced_at)
+            VALUES ('google_calendar', 'meeting', %s, %s, %s, 'push', NOW())
+            ON CONFLICT (provider, entity_kind, entity_id)
+            DO UPDATE SET external_id = EXCLUDED.external_id,
+                          external_container_id = EXCLUDED.external_container_id,
+                          last_direction = 'push',
+                          last_synced_at = NOW()
+            """,
+            (meeting_id, ext_id, ext_url),
+        )
+        log_audit("meeting_pushed_google_calendar", "meeting", meeting_id, actor_id=actor_id, new_data={"external_id": ext_id, "simulated": simulated}, cur=cur)
+
+    record_integration_event(
+        "google_calendar",
+        "meeting.push",
+        {"meeting_id": meeting_id, "external_id": ext_id, "simulated": simulated},
+        status="simulated" if simulated else "sent",
+    )
+    return {"ok": True, "meeting_id": meeting_id, "external_id": ext_id, "external_url": ext_url, "simulated": simulated}

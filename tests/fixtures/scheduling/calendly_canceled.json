@@ -1,0 +1,19 @@
+{
+  "event": "invitee.canceled",
+  "created_at": "2026-10-17T10:00:00.000000Z",
+  "payload": {
+    "uri": "https://api.calendly.com/scheduled_events/evt-cal-1002/invitees/inv-1002",
+    "email": "maya@northstarstudios.io",
+    "name": "Maya Rahman",
+    "status": "canceled",
+    "rescheduled": false,
+    "cancellation": {
+      "canceled_by": "Invitee",
+      "reason": "Need to align internal budget first"
+    },
+    "scheduled_event": {
+      "uri": "https://api.calendly.com/scheduled_events/evt-cal-1002",
+      "name": "Discovery Call - Video Retainer"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "calendar#events",
+  "nextSyncToken": "gcal-sync-tok-001",
+  "items": [
+    {
+      "id": "gcal-evt-private-1",
+      "status": "confirmed",
+      "summary": "Dentist Appointment - Private",
+      "description": "Personal personal clinic visit",
+      "location": "Banani Clinic",
+      "htmlLink": "https://www.google.com/calendar/event?eid=private1",
+      "start": { "dateTime": "2026-10-21T05:00:00Z" },
+      "end": { "dateTime": "2026-10-21T06:00:00Z" }
+    }
+  ]
+}

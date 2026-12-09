@@ -34,6 +34,44 @@
     <input class="br-input" id="prov-search" aria-label="Search integration providers" placeholder="Search 44 providers..." style="max-width:240px;" data-input="filterSearch(this.value)">
   </div>
 
+  <div class="br-card" id="calendly-webhook-panel" style="margin-bottom:14px;border-color:var(--border-strong);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <span class="br-badge accent">SCHEDULING</span>
+        <strong style="margin-left:6px;font-size:14.5px;">Calendly Webhook &amp; Get-a-Call Setup</strong>
+      </div>
+      <span class="br-badge {{ 'ok' if calendly_webhooks_enabled else 'warn' }}">
+        CALENDLY_WEBHOOKS={{ 'ON' if calendly_webhooks_enabled else 'OFF' }}
+      </span>
+    </div>
+    <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
+      Inbound Webhook Endpoint: <code>{{ calendly_webhook_url }}</code> · Signed with <code>Calendly-Webhook-Signature</code> (3-minute replay window).
+    </div>
+    <form id="calendly-connect-form" class="sz-form-grid" style="gap:8px;">
+      <div class="sz-field">
+        <label for="cal-scheduling-url">Public Calendly Booking URL (https://)</label>
+        <input id="cal-scheduling-url" class="br-input" name="scheduling_url" value="{{ ((calendly_conn or {}).get('config_json') or {}).get('scheduling_url', '') }}" placeholder="https://calendly.com/storyzenic/discovery-call">
+      </div>
+      <div class="sz-field">
+        <label for="cal-org-uri">Organization URI</label>
+        <input id="cal-org-uri" class="br-input" name="organization_uri" value="{{ ((calendly_conn or {}).get('config_json') or {}).get('organization_uri', '') }}" placeholder="https://api.calendly.com/organizations/...">
+      </div>
+      <div class="sz-field">
+        <label for="cal-pat-in">Personal Access Token (Encrypted)</label>
+        <input id="cal-pat-in" class="br-input" type="password" name="personal_access_token" placeholder="Enter new PAT to update">
+      </div>
+      <div class="sz-field">
+        <label for="cal-sig-in">Webhook Signing Key (Encrypted)</label>
+        <input id="cal-sig-in" class="br-input" type="password" name="webhook_signing_key" placeholder="Enter new signing key to update">
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:12px;align-items:center;font-size:12px;">
+        <label><input type="checkbox" name="is_enabled" {{ 'checked' if (calendly_conn or {}).get('is_enabled') }}> Enabled</label>
+        <label><input type="checkbox" name="sandbox_mode" {{ 'checked' if calendly_conn is none or calendly_conn.get('sandbox_mode', True) }}> Sandbox Mode</label>
+        <button class="br-btn br-btn-primary" type="button" data-action="connect-calendly">Connect Calendly Webhook</button>
+      </div>
+    </form>
+  </div>
+
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;" id="prov-grid">
     {% for c in connections %}
     <div class="br-card prov-card" data-cat="{{ c.category }}" data-name="{{ (c.display_name ~ ' ' ~ c.provider ~ ' ' ~ c.category) | lower }}">
@@ -385,9 +423,35 @@ function dryRunBridge(bridge) {
     .then(function (d) { window.szToast(d.status === 'verified' ? ('Verified ' + bridge.toUpperCase() + ' bridge') : ('Not ready: ' + JSON.stringify(d.checks || d.error || {})), d.status !== 'verified'); });
 }
 
+function connectCalendlyWebhook() {
+  var f = document.getElementById('calendly-connect-form');
+  if (!f) return;
+  window.szFetch('/integrations/api/calendly/connect', {
+    method: 'POST',
+    body: JSON.stringify({
+      scheduling_url: f.scheduling_url.value,
+      organization_uri: f.organization_uri.value,
+      personal_access_token: f.personal_access_token.value,
+      webhook_signing_key: f.webhook_signing_key.value,
+      is_enabled: f.is_enabled.checked,
+      sandbox_mode: f.sandbox_mode.checked
+    })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) {
+      window.szToast('Calendly webhook saved (' + (d.simulated ? 'sandbox' : 'live') + ')');
+      f.personal_access_token.value = '';
+      f.webhook_signing_key.value = '';
+    } else {
+      window.szToast((d && d.error) || 'Failed to connect Calendly', 'error');
+    }
+  });
+}
+
 document.addEventListener('click', function (ev) {
   var b = ev.target.closest('[data-action="test-conn"]');
   if (b) testConn(b.dataset.provider);
+  var c = ev.target.closest('[data-action="connect-calendly"]');
+  if (c) connectCalendlyWebhook();
 });
 document.addEventListener('submit', function (ev) {
   var f = ev.target.closest('form[data-action="save-conn"]');

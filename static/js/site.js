@@ -46,20 +46,84 @@
     }
   });
 
+  function buildCalendlyUrl(baseUrl, name, email) {
+    if (!baseUrl || String(baseUrl).indexOf('https://') !== 0) return '';
+    try {
+      var target = new URL(baseUrl);
+      var pageParams = new URLSearchParams(window.location.search || '');
+      ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'].forEach(function (key) {
+        var val = pageParams.get(key);
+        if (val) target.searchParams.set(key, val);
+      });
+      if (name) target.searchParams.set('name', name);
+      if (email) target.searchParams.set('email', email);
+      return target.toString();
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function refreshCalendlyCtas() {
+    var nameIn = document.getElementById('site-contact-name');
+    var emailIn = document.getElementById('site-contact-email');
+    var nameVal = nameIn ? nameIn.value.trim() : '';
+    var emailVal = emailIn ? emailIn.value.trim() : '';
+    document.querySelectorAll('[data-calendly-cta]').forEach(function (link) {
+      var base = link.getAttribute('data-calendly-base') || '';
+      var built = buildCalendlyUrl(base, nameVal, emailVal);
+      if (built) link.setAttribute('href', built);
+    });
+  }
+
+  refreshCalendlyCtas();
+  var nameField = document.getElementById('site-contact-name');
+  var emailField = document.getElementById('site-contact-email');
+  if (nameField) nameField.addEventListener('input', refreshCalendlyCtas);
+  if (emailField) emailField.addEventListener('input', refreshCalendlyCtas);
+
   var form = document.getElementById('site-contact-form');
   if (form) {
     form.onsubmit = function (e) {
       e.preventDefault();
       var body = {};
       new FormData(form).forEach(function (v, k) { body[k] = v; });
+      var submittedName = (body.name || '').trim();
+      var submittedEmail = (body.email || '').trim();
+      var pageParams = new URLSearchParams(window.location.search || '');
+      ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'].forEach(function (key) {
+        var val = pageParams.get(key);
+        if (val && !body[key]) body[key] = val;
+      });
       fetch('/api/public/v1/website/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       }).then(function (r) { return r.json(); }).then(function (d) {
         var msg = document.getElementById('site-contact-msg');
-        if (d.ok) { form.reset(); msg.style.color = 'var(--site-yellow)'; msg.textContent = 'Inquiry received. Our producer team will reply shortly.'; }
-        else { msg.style.color = '#f87171'; msg.textContent = d.error || 'Please check your input.'; }
+        var calBox = document.getElementById('site-contact-calendly');
+        if (d.ok) {
+          form.reset();
+          msg.style.color = 'var(--site-yellow)';
+          msg.textContent = 'Inquiry received. Our producer team will reply shortly.';
+          if (calBox) {
+            calBox.textContent = '';
+            var calBase = d.calendly_url || calBox.getAttribute('data-calendly-base') || '';
+            var bookUrl = buildCalendlyUrl(calBase, submittedName, submittedEmail);
+            if (bookUrl) {
+              var bookLink = document.createElement('a');
+              bookLink.href = bookUrl;
+              bookLink.target = '_blank';
+              bookLink.rel = 'noopener noreferrer';
+              bookLink.className = 'btn-primary';
+              bookLink.style.display = 'inline-block';
+              bookLink.textContent = 'Book a call now';
+              calBox.appendChild(bookLink);
+            }
+          }
+        } else {
+          msg.style.color = '#f87171';
+          msg.textContent = d.error || 'Please check your input.';
+        }
       });
     };
   }

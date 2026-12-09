@@ -1,0 +1,23 @@
+{
+  "event": "routing_form_submission.created",
+  "created_at": "2026-10-18T12:00:00.000000Z",
+  "payload": {
+    "uri": "https://api.calendly.com/routing_form_submissions/rfs-2001",
+    "name": "Tariq Aziz",
+    "email": "tariq@apexmedia.co",
+    "questions_and_answers": [
+      {
+        "question": "Company Name",
+        "answer": "Apex Media Co"
+      },
+      {
+        "question": "Monthly budget range",
+        "answer": "$3000 - $5000"
+      }
+    ],
+    "tracking": {
+      "utm_source": "linkedin",
+      "utm_campaign": "outbound_oct"
+    }
+  }
+}

@@ -426,7 +426,7 @@ PURGE_BATCH_ROWS = 2000
 PURGE_MAX_BATCHES = 25
 PURGEABLE_TABLES = frozenset({
     "integration_events", "notifications", "raw_punches", "oauth_states", "rate_limit_events", "webhook_idempotency_events",
-    "plugin_executions", "email_deliveries", "lead_touchpoints", "website_submissions", "api_idempotency_keys",
+    "webhook_receipts", "plugin_executions", "email_deliveries", "lead_touchpoints", "website_submissions", "api_idempotency_keys",
     "ai_jobs", "outreach_drafts",
 })
 
@@ -665,6 +665,12 @@ def run_payout_hold_escalation() -> dict[str, Any]:
     return _run()
 
 
+def run_calendar_watch_renewal() -> dict[str, Any]:
+    from app.calendar_sync import renew_expiring_watch_channels
+
+    return renew_expiring_watch_channels(hours_ahead=48)
+
+
 STEP_STATUS: dict[str, dict[str, Any]] = {}
 CORE_STEPS = (
     "sla_check",
@@ -730,6 +736,7 @@ def purge_expired_operational_rows() -> dict[str, int]:
     statements = (
         ("api_idempotency_keys", "api_idempotency_keys", "created_at < NOW() - make_interval(days => %s)", (idem_days,)),
         ("webhook_idempotency_events", "webhook_idempotency_events", "created_at < NOW() - make_interval(days => %s)", (_webhook_events_days(),)),
+        ("webhook_receipts", "webhook_receipts", "received_at < NOW() - INTERVAL '90 days'", ()),
         ("oauth_states", "oauth_states", "expires_at < NOW() - INTERVAL '1 hour'", ()),
         ("ai_jobs", "ai_jobs", "status IN ('rejected', 'failed', 'cancelled') AND finished_at IS NOT NULL AND finished_at < NOW() - INTERVAL '180 days'", ()),
         ("outreach_drafts", "outreach_drafts", "status IN ('rejected', 'cancelled') AND created_at < NOW() - INTERVAL '180 days'", ()),
@@ -916,6 +923,7 @@ def run_once() -> "TickResult | bool":
         oauth_ref = step("oauth_refresh", refresh_expiring_oauth_tokens)
         from app.crm_journey import process_due_email_sequences, resume_pending_campaigns
         cal_sync = step("calendar_sync", run_calendar_sync)
+        cal_watch = step("calendar_watch_renewal", run_calendar_watch_renewal)
         seq_runs = step("crm_email_sequences", process_due_email_sequences)
         camp_resumed = step("crm_campaign_resume", resume_pending_campaigns)
         retention_events = step("retention_cleanup_events", cleanup_retention)
@@ -923,8 +931,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

@@ -70,7 +70,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("brevo", "Brevo (Sendinblue)", "email", "manual", ["api_key"], ["sender_name", "sender_email"]),
     _prov("zoho_mail", "Zoho Mail", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "account_id"], "https://accounts.zoho.com/oauth/v2/auth", "https://accounts.zoho.com/oauth/v2/token", "ZohoMail.messages.ALL"),
     _prov("google_calendar", "Google Calendar", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "calendar_id"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/calendar.events"),
-    _prov("calendly", "Calendly Scheduling", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "ics_feed_url", "scheduling_url"], "https://auth.calendly.com/oauth/authorize", "https://auth.calendly.com/oauth/token", "default"),
+    _prov("calendly", "Calendly Scheduling", "email", "oauth2", ["client_secret", "refresh_token", "access_token", "personal_access_token", "webhook_signing_key"], ["client_id", "ics_feed_url", "scheduling_url", "organization_uri", "webhook_uri", "webhook_scope"], "https://auth.calendly.com/oauth/authorize", "https://auth.calendly.com/oauth/token", "default"),
     _prov("apple_ical", "Apple iCloud / CalDAV ICS", "email", "manual", [], ["ics_feed_url", "calendar_name"]),
     # Storage & Video Review (8)
     _prov("google_drive", "Google Drive", "storage", "oauth2", ["client_secret", "oauth_refresh_token"], ["client_id", "root_folder_id", "template_folders"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/drive.file"),
@@ -195,6 +195,7 @@ def get_connection_public(provider: str) -> dict[str, Any] | None:
 
 _EXTRA_SECRET_KEYS = {
     "access_token", "refresh_token", "client_secret", "webhook_secret", "signing_secret",
+    "webhook_signing_key", "personal_access_token",
     "api_key", "api_secret", "smtp_user", "smtp_password", "app_password", "bot_token",
 }
 _SMTP_ALLOWED_PORTS = {25, 465, 587, 2525}

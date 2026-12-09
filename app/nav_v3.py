@@ -42,6 +42,7 @@ NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str, str, str, str], ...]], .
         ("crm", "Leads", "/crm", "crm", "view", "briefcase"),
         ("crm_people", "People", "/crm/people", "crm", "view", "users"),
         ("crm_organizations", "Organizations", "/crm/organizations", "crm", "view", "briefcase"),
+        ("crm_meetings", "Meetings", "/crm/meetings", "crm", "view", "calendar"),
         ("clients", "Clients", "/clients", "clients", "view", "briefcase"),
         ("outreach", "Sequences", "/outreach", "outreach", "view", "file"),
         ("outreach_inbox", "Replies", "/outreach/inbox", "outreach", "view", "bell"),

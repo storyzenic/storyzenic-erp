@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% block title %}Meetings — {{ app_name }}{% endblock %}
+{% block page_title %}CRM MEETINGS{% endblock %}
+{% block page_sub %}CALENDLY &amp; GOOGLE CALENDAR CALLS · PREP &amp; OUTCOMES{% endblock %}
+{% block back_url %}/crm/pipeline{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <form method="get" action="/crm/meetings" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <select name="status" class="br-select" aria-label="Filter by meeting status">
+      <option value="">All statuses</option>
+      {% for st in ('scheduled', 'completed', 'no_show', 'canceled') %}
+      <option value="{{ st }}" {% if status_filter == st %}selected{% endif %}>{{ st|replace('_', ' ')|title }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="br-btn">Filter</button>
+    <a href="/crm/pipeline" class="br-btn">Pipeline</a>
+    <a href="/calendar" class="br-btn">Master Calendar</a>
+  </form>
+</div>
+
+<div class="br-card" style="overflow-x:auto;">
+  <table class="br-table">
+    <thead>
+      <tr>
+        <th scope="col">When (Asia/Dhaka)</th>
+        <th scope="col">Call</th>
+        <th scope="col">Contact</th>
+        <th scope="col">Host</th>
+        <th scope="col">Status</th>
+        <th scope="col">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in meetings %}
+      <tr>
+        <td>
+          <span class="mtg-dhaka-time" data-iso="{{ m.starts_at.isoformat() if m.starts_at else '' }}">
+            {{ m.starts_at.strftime('%Y-%m-%d %H:%M UTC') if m.starts_at else '-' }}
+          </span>
+        </td>
+        <td>
+          <strong>{{ m.event_type_name or 'Discovery Call' }}</strong>
+          <div style="font-size:11.5px;color:var(--text-muted);">{{ m.provider }}</div>
+        </td>
+        <td>
+          {% if m.person_id %}
+          <a href="/crm/people/{{ m.person_id }}">{{ m.person_name or m.person_email or 'Contact' }}</a>
+          {% else %}
+          {{ m.person_name or m.lead_title or '-' }}
+          {% endif %}
+          {% if m.org_name %}<div style="font-size:11.5px;color:var(--text-muted);">{{ m.org_name }}</div>{% endif %}
+        </td>
+        <td>{{ m.host_name or 'Unassigned' }}</td>
+        <td><span class="br-badge">{{ m.status }}</span></td>
+        <td style="display:flex;gap:6px;flex-wrap:wrap;">
+          {% if m.join_url and m.join_url.startswith('https://') %}
+          <a href="{{ m.join_url }}" target="_blank" rel="noopener noreferrer" class="br-btn">Join</a>
+          {% endif %}
+          {% if can('crm', 'edit') %}
+          <button type="button" class="br-btn br-btn-primary js-log-outcome" data-meeting-id="{{ m.id }}" data-meeting-title="{{ (m.event_type_name or 'Call') ~ ' · ' ~ (m.person_name or 'Contact') }}">Log Outcome</button>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" style="color:var(--text-secondary);">No scheduled or recorded meetings yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if can('crm', 'edit') %}
+<div class="sz-modal-backdrop" id="mtg-outcome-modal">
+  <div class="sz-modal">
+    <h3 id="mtg-outcome-heading" style="margin-top:0;">Log Call Outcome</h3>
+    <form id="mtg-outcome-form" class="sz-form-grid">
+      <input type="hidden" id="mtg-outcome-id" value="">
+      <div class="sz-field">
+        <label for="mtg-outcome-select">Outcome</label>
+        <select id="mtg-outcome-select" name="outcome" class="br-select" required>
+          <option value="completed">Completed</option>
+          <option value="follow_up">Follow Up Required</option>
+          <option value="no_show">No Show</option>
+          <option value="canceled">Canceled</option>
+        </select>
+      </div>
+      <div class="sz-field">
+        <label for="mtg-outcome-value">Deal Value (optional)</label>
+        <input id="mtg-outcome-value" name="value" type="number" step="0.01" min="0" class="br-input" placeholder="1500">
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="mtg-outcome-next-step">Next Step</label>
+        <input id="mtg-outcome-next-step" name="next_step" class="br-input" placeholder="Send 4-video retainer proposal">
+      </div>
+      <div class="sz-field">
+        <label for="mtg-outcome-next-date">Next Follow-Up Date</label>
+        <input id="mtg-outcome-next-date" name="next_date" type="date" class="br-input">
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="mtg-outcome-notes">Call Notes</label>
+        <textarea id="mtg-outcome-notes" name="notes" rows="3" class="br-input" placeholder="Summary of needs, scope, and blockers..."></textarea>
+      </div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button type="button" class="br-btn" id="mtg-outcome-close">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Outcome</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script nonce="{{ csp_nonce }}">
+(function () {
+  var fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  });
+  document.querySelectorAll('.mtg-dhaka-time').forEach(function (el) {
+    var iso = el.getAttribute('data-iso') || '';
+    if (!iso) return;
+    var d = new Date(iso);
+    if (!isNaN(d.getTime())) {
+      el.textContent = fmt.format(d);
+    }
+  });
+
+  var modal = document.getElementById('mtg-outcome-modal');
+  var form = document.getElementById('mtg-outcome-form');
+  var closeBtn = document.getElementById('mtg-outcome-close');
+  var idInput = document.getElementById('mtg-outcome-id');
+  var heading = document.getElementById('mtg-outcome-heading');
+  if (!modal || !form) return;
+
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('.js-log-outcome') : null;
+    if (!btn) return;
+    idInput.value = btn.getAttribute('data-meeting-id') || '';
+    heading.textContent = 'Log Outcome — ' + (btn.getAttribute('data-meeting-title') || 'Call');
+    modal.classList.add('open');
+  });
+
+  if (closeBtn) {
+    closeBtn.addEventListener('click', function () {
+      modal.classList.remove('open');
+    });
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var mid = idInput.value;
+    if (!mid) return;
+    var payload = {
+      outcome: form.outcome.value,
+      value: form.value.value || null,
+      next_step: form.next_step.value,
+      next_date: form.next_date.value || null,
+      notes: form.notes.value
+    };
+    window.szFetch('/crm/api/meetings/' + encodeURIComponent(mid) + '/outcome', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.ok) {
+        modal.classList.remove('open');
+        window.location.reload();
+      } else {
+        window.szToast((d && d.error) || 'Failed to save outcome', 'error');
+      }
+    });
+  });
+})();
+</script>
+{% endblock %}

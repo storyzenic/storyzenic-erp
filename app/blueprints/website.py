@@ -294,7 +294,10 @@ def public_site():
         else:
             abort(403)
     raw_settings = query_one("SELECT * FROM website_settings WHERE id = 1") or {}
-    db_ver = str(raw_settings.get("updated_at") or "")
+    from app.scheduling_service import configured_calendly_url
+
+    calendly_url = configured_calendly_url()
+    db_ver = f"{raw_settings.get('updated_at') or ''}|{calendly_url}"
     if not use_draft:
         cached = _SITE_CACHE.get("html")
         if cached and cached[1] == db_ver and (time.monotonic() - cached[0]) < _SITE_CACHE_TTL_SEC:
@@ -314,6 +317,7 @@ def public_site():
         creators=creators,
         services=services,
         testimonials=testimonials,
+        calendly_url=calendly_url,
         is_preview=use_draft,
         csp_nonce=g.csp_nonce if use_draft else _SITE_NONCE_PLACEHOLDER,
     )
@@ -1103,4 +1107,6 @@ def public_website_contact():
         push_notification(title=title, body=brief[:160], link="/website", severity="info", role_code="bd")
     if is_form_post:
         return redirect("/site#contact", 303)
-    return _with_cors(make_response(jsonify({"ok": True, "submission_id": sub["id"]}), 201))
+    from app.scheduling_service import configured_calendly_url
+
+    return _with_cors(make_response(jsonify({"ok": True, "submission_id": sub["id"], "calendly_url": configured_calendly_url()}), 201))

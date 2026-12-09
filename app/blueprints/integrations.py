@@ -37,6 +37,7 @@ from app.adapters import (
     webhook_secret_for,
 )
 from app.audit import log_audit
+from app.calendar_sync import handle_google_calendar_push
 from app.auth import require_recent_auth, verify_reauth_password
 from app.crypto_vault import CredentialDecryptionError, decrypt_credentials, decrypt_credentials_strict, encrypt_credentials, encrypt_sensitive_field
 from app.db import db_cursor, query_all, query_one
@@ -52,8 +53,9 @@ from app.safe_input import (
     json_body,
     register_input_error_handlers,
 )
+from app.scheduling_service import calendly_webhooks_enabled, handle_calendly_webhook
 from app.site_urls import is_production, public_site_host, public_site_url
-from app.utils import today_dhaka, utc_now
+from app.utils import get_json_object, today_dhaka, utc_now
 
 logger = logging.getLogger("storyzenic.integrations")
 
@@ -124,6 +126,10 @@ def integrations_home():
         ORDER BY t.id DESC
         """
     )
+    app_base = str(current_app.config.get("APP_BASE_URL") or "").strip().rstrip("/")
+    if not app_base:
+        app_base = request.url_root.rstrip("/")
+    calendly_conn = next((c for c in connections if c.get("provider") == "calendly"), None)
     return render_template(
         "integrations.html",
         connections=connections,
@@ -138,6 +144,9 @@ def integrations_home():
         mcp_read_only_tools=sorted(MCP_READ_ONLY_TOOLS),
         mcp_tool_count=len(MCP_TOOLS),
         default_dns_domain=public_site_host(),
+        calendly_conn=calendly_conn,
+        calendly_webhook_url=f"{app_base}/api/v1/webhooks/calendly",
+        calendly_webhooks_enabled=calendly_webhooks_enabled(),
     )
 
 
@@ -337,6 +346,10 @@ def api_save_connection(provider: str):
         new_secrets=new_secrets,
         user_id=g.current_user["id"],
     )
+    if provider == "calendly":
+        from app.blueprints.website import _invalidate_site_cache
+
+        _invalidate_site_cache()
     # Never log secret values in audit_log
     log_audit(
         "integration_updated",
@@ -1359,3 +1372,93 @@ def api_rotate_inbound_webhook(ep_id: int):
         cur.execute("UPDATE inbound_webhook_endpoints SET secret_encrypted = %s, rotated_at = NOW() WHERE id = %s", (enc, ep_id))
     log_audit("inbound_webhook_rotated", "inbound_webhook_endpoint", ep_id)
     return jsonify({"ok": True, "secret": new_sec, "previous_valid_until": exp})
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Calendly & Google Calendar Inbound Webhooks + Calendly Connect
+# ---------------------------------------------------------------------------
+
+
+@integrations_bp.route("/api/v1/webhooks/calendly", methods=["POST"])
+def api_webhook_calendly():
+    if not calendly_webhooks_enabled():
+        return jsonify({"ok": False, "error": "Calendly webhooks are disabled"}), 404
+    raw_body = request.get_data(cache=False, as_text=False) or b""
+    sig_header = request.headers.get("Calendly-Webhook-Signature", "")
+    result, status = handle_calendly_webhook(raw_body, sig_header)
+    return jsonify(result), status
+
+
+@integrations_bp.route("/api/v1/webhooks/google-calendar", methods=["POST"])
+def api_webhook_google_calendar():
+    result, status = handle_google_calendar_push(request.headers)
+    return jsonify(result), status
+
+
+@integrations_bp.route("/integrations/api/calendly/connect", methods=["POST"])
+@require_module("integrations", "edit")
+def api_calendly_connect():
+    data = get_json_object()
+    raw_cfg = as_dict(data.get("config_json") or {
+        "scheduling_url": data.get("scheduling_url") or "",
+        "organization_uri": data.get("organization_uri") or "",
+        "webhook_scope": data.get("webhook_scope") or "organization",
+    })
+    raw_sec = as_dict(data.get("secrets") or {
+        "personal_access_token": data.get("personal_access_token") or "",
+        "webhook_signing_key": data.get("webhook_signing_key") or "",
+    })
+    app_base = str(current_app.config.get("APP_BASE_URL") or "").strip().rstrip("/") or request.url_root.rstrip("/")
+    webhook_url = f"{app_base}/api/v1/webhooks/calendly"
+    raw_cfg["webhook_uri"] = webhook_url
+    config_json, new_secrets = sanitize_connection_payload("calendly", raw_cfg, raw_sec, strict=True)
+
+    existing = get_connection_raw("calendly")
+    want_sandbox = bool(data.get("sandbox_mode", True))
+    want_enabled = bool(data.get("is_enabled", True))
+    going_live = (not want_sandbox) and (existing is None or bool(existing["sandbox_mode"]))
+    existing_live = existing is not None and not bool(existing["sandbox_mode"])
+    if going_live or (existing_live and not want_sandbox):
+        from app.rbac import is_superadmin_user
+
+        if not is_superadmin_user(g.current_user):
+            return jsonify({"error": "Only the owner can switch Calendly to live mode"}), 403
+        reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
+        if reauth == "limited":
+            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+        if reauth != "ok":
+            return jsonify({"error": "confirm_password is required to enable or modify live mode"}), 403
+
+    saved = upsert_connection(
+        provider="calendly",
+        is_enabled=want_enabled,
+        sandbox_mode=want_sandbox,
+        config_json=config_json,
+        new_secrets=new_secrets,
+        user_id=g.current_user["id"],
+    )
+    from app.blueprints.website import _invalidate_site_cache
+
+    _invalidate_site_cache()
+
+    simulated = want_sandbox or bool(current_app.config.get("TESTING"))
+    log_audit(
+        "calendly_connected",
+        "integration",
+        "calendly",
+        actor_id=g.current_user["id"],
+        new_data={"is_enabled": saved["is_enabled"], "sandbox_mode": saved["sandbox_mode"], "webhook_url": webhook_url, "simulated": simulated},
+    )
+    record_integration_event(
+        "calendly",
+        "calendly.webhook_connected",
+        {"webhook_url": webhook_url, "simulated": simulated},
+        status="simulated" if simulated else "sent",
+    )
+    return jsonify({
+        "ok": True,
+        "connection": saved,
+        "webhook_url": webhook_url,
+        "webhooks_enabled": calendly_webhooks_enabled(),
+        "simulated": simulated,
+    })

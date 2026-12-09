@@ -3,6 +3,20 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 3: Calendly webhooks, Google Calendar two-way sync, Meetings & Get-a-call (behind `CALENDLY_WEBHOOKS`, default `off`)
+
+Migration `056_scheduling.sql`; decision `ADR-047`. With `CALENDLY_WEBHOOKS=off` (default), `/api/v1/webhooks/calendly` returns `404` and external adapters perform zero outbound HTTP calls.
+
+### Added
+- **Schema (`056_scheduling.sql`):** `meetings`, `webhook_receipts` (operational 90-day retention; non-financial), `calendar_watch_channels`, `assignment_rules` widened for `'scheduling'`/`'meetings'` (ADR-039), `external_object_links` widened for `'calendly'`/`'meeting'`, `leads.no_show_count`, `internal_tasks.meeting_id`/`reminder_at`/`task_kind`, `external_calendar_events.owner_user_id`, `.env.example` (`CALENDLY_WEBHOOKS=off`, `CALENDLY_WEBHOOK_SIGNING_KEY=`), `scripts/setup_dml_role.sql`, and `docs/MIGRATION_GUIDE.md` row 056.
+- **Calendly Webhooks & CRM Meetings (`app/scheduling_service.py`, `app/blueprints/integrations.py`, `app/blueprints/crm.py`, `templates/crm_meetings.html`):** `POST /api/v1/webhooks/calendly` (HMAC-SHA256 + 3-minute replay window `401`, `webhook_receipts` dedupe `200`, `invitee.created`/`invitee.canceled` reschedule+cancel/`invitee_no_show.created`/`routing_form_submission.created`), prep task 2h before with 15m reminder & `_untrusted()` approve-first AI brief, outcome task 30m after end, and `/crm/meetings` outcome logging (`POST /crm/api/meetings/<id>/outcome`).
+- **Google Calendar Two-Way Sync & Workload Hook (`app/calendar_sync.py`, `worker.py`, `app/blueprints/capacity.py`, `app/blueprints/calendar_mod.py`):** `POST /api/v1/webhooks/google-calendar` (`token_hash` verification), encrypted `sync_token_encrypted` incremental pull with `410` full resync, Calendly-Google dedupe via `external_object_links`, colleague privacy (`"Busy"` masking for others' personal events), `push_meeting_to_google_calendar`, worker `calendar_watch_renewal` (48h expiry threshold) + 90-day `webhook_receipts` purge, Master Calendar `Meetings` layer, and `/api/v3/workload` meeting-hour deduction.
+- **Main Site Get-a-call & Integrations Panel (`app/blueprints/website.py`, `templates/public_site.html`, `static/js/site.js`, `templates/integrations.html`):** `/site` `"Get a call"` CTA and post-contact `"Book a call now"` link with `name`/`email`/`utm_*` Calendly prefill (D9), plus Settings > Integrations > Calendly Webhook setup & encrypted connect endpoint (`POST /integrations/api/calendly/connect`).
+- **Dual-language SOPs:** Added `docs/sop/en/12-scheduling-calendly-gcal.md` and `docs/sop/bn/12-scheduling-calendly-gcal.md`.
+
+### Changed
+- `docs/security/SQL_REVIEW.md` section A updated against `ruff check --isolated --select S608 app` (68 sites: added `app/scheduling_service.py:472` and `app/blueprints/crm.py:1938`, updated shifted line numbers).
+
 ## [Unreleased] - ERP v3 Phase 2: Gamification, points ledger, incentive tiers & cutovers (behind `GAMIFICATION_ENGINE`, default `off`)
 
 Migration `055_points_ledger.sql`; decision `ADR-046`. With `GAMIFICATION_ENGINE=off`, v2/Phase 1 production and payroll behaviour remain untouched.

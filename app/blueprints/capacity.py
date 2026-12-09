@@ -284,6 +284,11 @@ def api_v3_workload():
                         meeting_min_by_emp_day[(eid, cur_day)] = meeting_min_by_emp_day.get((eid, cur_day), 0.0) + ov_min
                 cur_day += timedelta(days=1)
 
+        from app.scheduling_service import get_employee_meeting_minutes_by_day
+
+        for (eid, m_day), m_mins in get_employee_meeting_minutes_by_day(emp_ids, calc_start, calc_end).items():
+            meeting_min_by_emp_day[(eid, m_day)] = meeting_min_by_emp_day.get((eid, m_day), 0.0) + m_mins
+
     def _day_capacity_minutes(emp: dict[str, Any], d: date) -> int:
         eid = int(emp["id"])
         if d.weekday() == 4 or d in holidays or d in leaves.get(eid, set()):

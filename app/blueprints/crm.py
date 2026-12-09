@@ -1923,3 +1923,65 @@ def api_update_assignment_rule(rule_id: int):
     except EditError as exc:
         return exc.response()
     return jsonify(body), status
+
+
+@crm_bp.route("/crm/meetings")
+@require_module("crm", "view")
+def crm_meetings_page():
+    status_filter = clean_text(request.args.get("status") or "", 30, keep_newlines=False).lower()
+    params: list = []
+    where_sql = ""
+    if status_filter in ("scheduled", "canceled", "no_show", "completed"):
+        where_sql = "WHERE m.status = %s"
+        params.append(status_filter)
+    rows = query_all(
+        f"""
+        SELECT m.*, p.full_name AS person_name, p.email AS person_email,
+               o.name AS org_name, COALESCE(NULLIF(l.brand_name, ''), l.lead_name) AS lead_title, l.stage AS lead_stage,
+               u.full_name AS host_name
+        FROM meetings m
+        LEFT JOIN crm_people p ON p.id = m.person_id
+        LEFT JOIN organizations o ON o.id = m.organization_id
+        LEFT JOIN leads l ON l.id = m.lead_id
+        LEFT JOIN users u ON u.id = m.host_user_id
+        {where_sql}
+        ORDER BY m.starts_at DESC, m.id DESC
+        LIMIT 100
+        """,  # nosec B608  # where_sql is a static filter clause matching allowlisted status
+        params,
+    )
+    return render_template("crm_meetings.html", meetings=rows, status_filter=status_filter)
+
+
+@crm_bp.route("/crm/api/meetings", methods=["GET"])
+@require_module("crm", "view")
+def api_list_meetings():
+    rows = query_all(
+        """
+        SELECT m.*, p.full_name AS person_name, p.email AS person_email,
+               o.name AS org_name, COALESCE(NULLIF(l.brand_name, ''), l.lead_name) AS lead_title, u.full_name AS host_name
+        FROM meetings m
+        LEFT JOIN crm_people p ON p.id = m.person_id
+        LEFT JOIN organizations o ON o.id = m.organization_id
+        LEFT JOIN leads l ON l.id = m.lead_id
+        LEFT JOIN users u ON u.id = m.host_user_id
+        ORDER BY m.starts_at DESC, m.id DESC
+        LIMIT 100
+        """
+    )
+    return jsonify({"ok": True, "meetings": [jsonable(r) for r in rows]})
+
+
+@crm_bp.route("/crm/api/meetings/<int:meeting_id>/outcome", methods=["POST"])
+@require_module("crm", "edit")
+def api_log_meeting_outcome(meeting_id: int):
+    from app.scheduling_service import log_meeting_outcome
+
+    data = get_json_object()
+    try:
+        updated = log_meeting_outcome(meeting_id, g.current_user["id"], data)
+    except ValidationError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    return jsonify({"ok": True, "meeting": jsonable(updated)})

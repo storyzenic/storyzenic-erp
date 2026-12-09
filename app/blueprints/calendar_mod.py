@@ -376,8 +376,9 @@ def collect_unified_events(
                 """,
                 (end_dt, start_dt),
             )
-            show_detail = can_hr
             for er in erows:
+                is_owner = er.get("owner_user_id") is not None and er.get("owner_user_id") == user["id"]
+                show_detail = can_hr or is_owner
                 restricted = (er.get("visibility") or "shared") == "restricted" and not show_detail
                 ext_item = {
                     "id": f"ext-{er['id']}",
@@ -401,6 +402,53 @@ def collect_unified_events(
             logger.exception("External calendar layer query failed")
             if warnings is not None:
                 warnings.append("external layer unavailable")
+
+    # 8. Scheduled CRM / Calendly / Google Meetings
+    if want("meetings"):
+        try:
+            mrows = query_all(
+                """
+                SELECT m.id, m.provider, m.event_type_name, m.starts_at, m.ends_at, m.status,
+                       m.host_user_id, m.lead_id, m.person_id, m.organization_id, m.join_url,
+                       p.full_name AS person_name, o.name AS org_name,
+                       u.full_name AS host_name, COALESCE(NULLIF(l.brand_name, ''), l.lead_name) AS lead_title
+                FROM meetings m
+                LEFT JOIN crm_people p ON p.id = m.person_id
+                LEFT JOIN organizations o ON o.id = m.organization_id
+                LEFT JOIN leads l ON l.id = m.lead_id
+                LEFT JOIN users u ON u.id = m.host_user_id
+                WHERE m.starts_at <= %s AND m.ends_at >= %s
+                  AND m.status <> 'canceled'
+                ORDER BY m.starts_at ASC
+                """,
+                (end_dt, start_dt),
+            )
+            can_crm = is_admin or can_cal_appr or has_permission(user, "crm", "view")
+            for mr in mrows:
+                if not can_crm and mr.get("host_user_id") != user["id"]:
+                    continue
+                guest = mr.get("person_name") or mr.get("org_name") or mr.get("lead_title") or "Lead"
+                label = mr.get("event_type_name") or "Discovery Call"
+                items.append({
+                    "id": f"meeting-{mr['id']}",
+                    "raw_id": mr["id"],
+                    "layer": "meetings",
+                    "category": mr["provider"],
+                    "title": f"{label}: {guest}",
+                    "start": mr["starts_at"].isoformat(),
+                    "end": mr["ends_at"].isoformat(),
+                    "all_day": False,
+                    "color": "#006bff",
+                    "location": mr.get("join_url") or "",
+                    "notes": f"Host: {mr.get('host_name') or 'Unassigned'} · Status: {mr['status']}",
+                    "source_url": "/crm/meetings",
+                    "editable": False,
+                    "status": mr["status"],
+                })
+        except Exception:
+            logger.exception("Meetings calendar layer query failed")
+            if warnings is not None:
+                warnings.append("meetings layer unavailable")
 
     items.sort(key=lambda x: x["start"])
     return items
