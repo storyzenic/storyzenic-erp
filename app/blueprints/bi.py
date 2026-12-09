@@ -232,6 +232,13 @@ def executive_overview():
         """
     )
 
+    from app.gamification import get_leaderboard, is_gamification_active
+
+    points_widget = None
+    if is_gamification_active():
+        lb = get_leaderboard(today_dhaka().strftime("%Y-%m"), user)
+        points_widget = {"month_key": lb["month_key"], "rows": lb["rows"][:5]}
+
     return render_template(
         "overview.html",
         currency=currency,
@@ -252,4 +259,5 @@ def executive_overview():
         goals_summary=goals_summary,
         at_risk_items=at_risk_items,
         approvals_waiting=approvals_waiting,
+        points_widget=points_widget,
     )

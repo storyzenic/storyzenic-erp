@@ -43,6 +43,7 @@
   {% endif %}
   <button class="sz-tab {% if active_tab == 'documents' %}active{% endif %}" data-tab="documents">Documents &amp; Contacts</button>
   <button class="sz-tab {% if active_tab == 'goals' %}active{% endif %}" data-tab="goals">Goals ({{ goals | length }})</button>
+  <button class="sz-tab {% if active_tab == 'points' %}active{% endif %}" data-tab="points">Points</button>
 </div>
 
 <div class="sz-panel {% if active_tab == 'overview' %}active{% endif %}" id="tab-overview">
@@ -248,6 +249,104 @@
     </table>
   </div>
 </div>
+
+<div class="sz-panel {% if active_tab == 'points' %}active{% endif %}" id="tab-points">
+  {% set ps = points_data.summary %}
+  <div class="br-card" style="margin-bottom:14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <div>
+        <h3 style="margin:0;">This Month ({{ ps.month_key }}) · {{ ps.scheme_name }}</h3>
+        <div style="font-size:13px;color:var(--text-secondary);margin-top:4px;">
+          Confirmed: <strong style="color:var(--text-primary);">{{ '%.2f'|format(ps.confirmed_points) }}</strong> pts ·
+          Provisional: <strong>+{{ '%.2f'|format(ps.provisional_points) }}</strong> pts ·
+          Tier: <span class="br-badge">{{ ps.current_tier_label }}</span>
+          {% if ps.can_see_money %}
+          · Est. Incentive: <strong>&#2547; {{ '{:,.0f}'.format(ps.amount_bdt | default(0)) }}</strong>
+          {% endif %}
+        </div>
+      </div>
+      <a class="br-btn" href="/points">Full Leaderboard</a>
+    </div>
+    <div style="height:10px;background:var(--bg-elevated);border-radius:6px;overflow:hidden;margin-bottom:10px;">
+      <div style="height:100%;width:{{ ps.progress_pct }}%;background:var(--brand-yellow);"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      {% for t in ps.tiers %}
+      <span class="br-badge {% if t.reached %}ok{% endif %}">
+        {{ t.label }} ({{ t.min_points|int }} pts{% if ps.can_see_money and t.amount_bdt is defined %}: &#2547;{{ '{:,.0f}'.format(t.amount_bdt) }}{% endif %})
+      </span>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="sz-grid-2" style="margin-bottom:14px;">
+    <div class="br-card">
+      <h3>Monthly History</h3>
+      <table class="br-table">
+        <thead>
+          <tr>
+            <th scope="col">Month</th>
+            <th scope="col" class="sz-num">Confirmed Pts</th>
+            <th scope="col">Tier</th>
+            {% if ps.can_see_money %}<th scope="col" class="sz-num">Incentive</th>{% endif %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for h in points_data.history %}
+          <tr>
+            <td>{{ h.month_key }}</td>
+            <td class="sz-num">{{ '%.2f'|format(h.confirmed_points) }}</td>
+            <td><span class="br-badge">{{ h.tier_label }}</span></td>
+            {% if ps.can_see_money %}<td class="sz-num">&#2547; {{ '{:,.0f}'.format(h.amount_bdt | default(0)) }}</td>{% endif %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="br-card">
+    <h3>Point Awards ({{ points_data.awards | length }})</h3>
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead>
+          <tr>
+            <th scope="col">Task</th>
+            <th scope="col">Type</th>
+            <th scope="col" class="sz-num">Points</th>
+            <th scope="col">State</th>
+            <th scope="col">Cause / Dispute</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for aw in points_data.awards %}
+          <tr>
+            <td>
+              {% if aw.deliverable_id %}
+              <a href="/production?open={{ aw.deliverable_id }}"><strong>{{ aw.task_code }}</strong> {{ aw.deliverable_title }}</a>
+              {% else %}
+              {{ aw.deliverable_title }}
+              {% endif %}
+            </td>
+            <td>{{ aw.work_type_label }}</td>
+            <td class="sz-num">{{ '%.2f'|format(aw.points) }}</td>
+            <td><span class="br-badge {% if aw.state == 'confirmed' %}ok{% elif aw.state == 'forfeited' %}bad{% else %}warn{% endif %}">{{ aw.state }}</span></td>
+            <td>
+              {% if aw.forfeit_cause %}<span class="br-badge warn">{{ aw.forfeit_cause }}</span>{% endif %}
+              {% if aw.dispute_status %}<span class="br-badge">Dispute: {{ aw.dispute_status }}</span>{% endif %}
+              {% if aw.can_contest %}
+              <button type="button" class="br-btn pts-contest-btn" data-deliverable-id="{{ aw.deliverable_id }}">Contest</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" class="sz-empty">No point awards recorded yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block extra_scripts %}
@@ -304,6 +403,22 @@ document.addEventListener('DOMContentLoaded', function () {
         .then(function (res) {
           if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
           window.szToast('Response saved');
+        });
+    });
+  });
+  document.querySelectorAll('.pts-contest-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var did = btn.getAttribute('data-deliverable-id');
+      var note = window.prompt('Explain why you are contesting this editor_error revision cause (min 5 chars):');
+      if (!note || note.trim().length < 5) return;
+      window.szFetch('/points/api/disputes', {
+        method: 'POST',
+        body: JSON.stringify({ deliverable_id: Number(did), note: note.trim() })
+      }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) return window.szToast((res.j && res.j.error) || 'Contest failed', 'error');
+          window.szToast('Dispute submitted');
+          location.href = '/people/' + EMP_ID + '?tab=points';
         });
     });
   });

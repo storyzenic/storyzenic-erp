@@ -3,6 +3,15 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 2: Gamification, points ledger, incentive tiers & cutovers (behind `GAMIFICATION_ENGINE`, default `off`)
+
+Migration `055_points_ledger.sql`; decision `ADR-046`. With `GAMIFICATION_ENGINE=off`, v2/Phase 1 production and payroll behaviour remain untouched.
+
+### Added
+- **Schema (`055_points_ledger.sql`):** Extended `revisions` with `cause`, `cause_set_by`, `cause_set_at`, and `fault_scope` JSONB; added immutable `point_awards`, append-only `point_award_events`, `point_disputes`, `incentive_schemes`, and `incentive_tiers` (default scheme seeded; conditional custom scheme for Sakib); added DB no-delete/transition triggers and updated `scripts/setup_dml_role.sql` + `docs/security/SECURITY_MODEL.md`.
+- **Gamification Engine & Cutovers (`app/gamification.py`, `app/payroll_engine.py`, `app/attendance_engine.py`, `worker.py`):** Implemented Rules R1–R12 (`provisional` on first `delivered` and `done` typed subtasks, `fault_scope` selective forfeiture, non-self `cause_set_by`, `work_type_key` lock after `in_progress`, `gamification_auto_confirm` worker step, dual-control `points_adjustment` & `incentive_scheme_change` approvals, once-per-task `point_disputes`), payroll v2 incentive calculation & payslip PDF `"Performance incentive (X pts)"` + void release (`GAMIFICATION_ENGINE=on`), `gamification.auto_confirm_days` & `gamification.enabled` settings, and `GET /attendance/api/v2/shadow-diff`.
+- **UI & SOPs (`templates/points.html`, `templates/people_profile.html`, `templates/production.html`, `static/js/board-v3.js`):** Added `/points` leaderboard & `/points/api/leaderboard` with server-side BDT/fault stripping, Profile **Points** tab with tier progress bar & Contest action, Board v3 `fault_scope` picker & R12 prompt, `/overview` & `/inbox` widgets, and dual-language SOPs (`docs/sop/en/11-gamification-payroll-cutover.md`, `docs/sop/bn/11-gamification-payroll-cutover.md`).
+
 ## [Unreleased] - ERP v3 Phase 1: ClickUp-parity board, auto time & workload (behind `BOARD_STATUS_MODEL`, default `legacy`)
 
 Migrations `052_work_status_v3.sql`, `053_work_types_checklists.sql`, `054_time_capacity_v3.sql`; decision `ADR-045`. With `BOARD_STATUS_MODEL=legacy`, `/production` keeps the v2 7-stage board and drawer unchanged.

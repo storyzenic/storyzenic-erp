@@ -173,11 +173,16 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "global_daily_cap": 150,
         "sending_enabled": True,
     },
+    "gamification": {
+        "auto_confirm_days": 7,
+        "enabled": False,
+    },
 }
 
 
 _ADMIN_SCOPED_SETTING_MODULES = ("automations",)
 _PAYROLL_SCOPED_SETTING_MODULES = ("hr",)
+_PEOPLE_SCOPED_SETTING_MODULES = ("gamification",)
 
 
 def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bool:
@@ -192,6 +197,8 @@ def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bo
         return has_permission(user, "admin", "view") or has_permission(user, "settings", "view")
     if module_key in _PAYROLL_SCOPED_SETTING_MODULES:
         return has_permission(user, "payroll", "view")
+    if module_key in _PEOPLE_SCOPED_SETTING_MODULES:
+        return has_permission(user, "people", "view") or has_permission(user, "settings", "view")
     return has_permission(user, module_key, "view")
 
 
@@ -299,6 +306,8 @@ FINANCIAL_MODULE_SETTINGS = {
     ("hr", "reconcile.skew_tolerance_minutes"),
     ("hr", "reconcile.require_corroboration_on_office_days"),
     ("ai", "monthly_budget_usd"),
+    ("gamification", "auto_confirm_days"),
+    ("gamification", "enabled"),
 }
 
 # Settings that may change immediately. Every MODULE_DEFAULTS key must be in exactly one of the two sets
@@ -658,6 +667,8 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("ai", "enabled"): _v_bool,
     ("outreach", "global_daily_cap"): _v_num(1, 5_000, True),
     ("outreach", "sending_enabled"): _v_bool,
+    ("gamification", "auto_confirm_days"): _v_num(0, 90, True),
+    ("gamification", "enabled"): _v_bool,
 }
 
 

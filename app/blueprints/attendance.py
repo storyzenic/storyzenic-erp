@@ -2443,3 +2443,31 @@ def api_v2_employee_streaks(employee_id: int):
         (employee_id,),
     )
     return jsonify({"ok": True, "employee_id": employee_id, "counter": streak["counter"], "current_dates": [d.isoformat() for d in streak["current_dates"]], "penalties": penalties})
+
+
+@attendance_bp.route("/attendance/api/v2/shadow-diff", methods=["GET"])
+@require_module("attendance", "approve")
+def api_v2_shadow_diff():
+    """Compare legacy vs v2 attendance statuses per person per day before engine cutover (§4.9, §8.4)."""
+    from calendar import monthrange
+    from app.attendance_engine import generate_attendance_shadow_diff
+    from app.safe_input import bounded_int
+
+    today = business_today()
+    month_key = (request.args.get("month") or "").strip()
+    if month_key:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month_key):
+            return jsonify({"error": "month must be YYYY-MM", "code": "validation_error"}), 400
+        yy, mm = map(int, month_key.split("-", 1))
+        from_d = date(yy, mm, 1)
+        to_d = date(yy, mm, monthrange(yy, mm)[1])
+    else:
+        to_d = _query_date("to", today)
+        from_d = _query_date("from", to_d.replace(day=1))
+    if to_d < from_d or (to_d - from_d).days > 62:
+        return jsonify({"error": "Date range must be between 0 and 62 days", "code": "validation_error"}), 400
+
+    emp_id = bounded_int(request.args.get("employee_id"), 1, 2**31 - 1) if request.args.get("employee_id") else None
+    with db_cursor(commit=False) as cur:
+        report = generate_attendance_shadow_diff(cur, from_d, to_d, employee_id=emp_id)
+    return jsonify({"ok": True, **report})

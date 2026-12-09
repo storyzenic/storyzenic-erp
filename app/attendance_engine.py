@@ -1639,3 +1639,113 @@ def run_attendance_channel_health() -> dict[str, Any]:
 
 def store_channel_secret(channel_id: int, secret_obj: dict[str, Any]) -> str:
     return encrypt_credentials(secret_obj)
+
+
+def generate_attendance_shadow_diff(
+    cur: Any,
+    from_date: date,
+    to_date: date,
+    *,
+    employee_id: int | None = None,
+) -> dict[str, Any]:
+    """Compare stored/legacy attendance_days against v2 reconcile_day(write_db=False) per person per day."""
+    cur.execute(
+        """
+        SELECT ad.*, e.full_name, e.employee_code
+        FROM attendance_days ad
+        JOIN employees e ON e.id = ad.employee_id
+        WHERE ad.work_date BETWEEN %s AND %s
+          AND (%s::int IS NULL OR ad.employee_id = %s::int)
+        ORDER BY ad.work_date ASC, e.full_name ASC, ad.employee_id ASC
+        """,
+        (from_date, to_date, employee_id, employee_id),
+    )
+    rows = cur.fetchall()
+
+    # Load logged shadow mismatches in range for audit cross-reference
+    cur.execute(
+        """
+        SELECT entity_id, old_data, new_data, created_at
+        FROM audit_log
+        WHERE action = 'attendance_shadow_mismatch' AND entity_type = 'attendance_day'
+          AND created_at >= %s
+        ORDER BY id DESC
+        LIMIT 500
+        """,
+        (datetime.combine(from_date, time(0, 0), tzinfo=DHAKA_TZ).astimezone(UTC_TZ),),
+    )
+    audit_by_day_id = {str(r["entity_id"]): r for r in cur.fetchall()}
+
+    compared: list[dict[str, Any]] = []
+    diffs_only: list[dict[str, Any]] = []
+    unexplained_count = 0
+
+    for row in rows:
+        eid = int(row["employee_id"])
+        wd = row["work_date"]
+        cur.execute("SAVEPOINT sp_att_shadow_rpt")
+        try:
+            v2_row = reconcile_day(cur, eid, wd, write_db=False)
+        finally:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_att_shadow_rpt")
+            cur.execute("RELEASE SAVEPOINT sp_att_shadow_rpt")
+
+        field_diffs: dict[str, dict[str, str]] = {}
+        for field in ("status", "first_in_utc", "last_out_utc", "worked_minutes", "late_minutes"):
+            lv = row.get(field)
+            vv = v2_row.get(field)
+            if lv != vv:
+                field_diffs[field] = {"legacy": str(lv), "v2": str(vv)}
+
+        flags = list(v2_row.get("conflict_flags") or [])
+        verif = v2_row.get("verification_state") or "verified"
+        explained_reasons: list[str] = []
+        if flags:
+            explained_reasons.append(f"v2 flags: {', '.join(flags)}")
+        if verif in ("conflict", "pending_review", "uncorroborated", "manual"):
+            explained_reasons.append(f"verification_state={verif}")
+        if row.get("source") == "reconcile_v2":
+            explained_reasons.append("already reconciled by v2")
+
+        has_diff = bool(field_diffs)
+        explained = (not has_diff) or bool(explained_reasons)
+        if has_diff and not explained:
+            unexplained_count += 1
+
+        entry = {
+            "attendance_day_id": int(row["id"]),
+            "employee_id": eid,
+            "employee_code": row["employee_code"],
+            "full_name": row["full_name"],
+            "work_date": wd.isoformat(),
+            "legacy_status": row.get("status"),
+            "v2_status": v2_row.get("status"),
+            "legacy_worked_minutes": int(row.get("worked_minutes") or 0),
+            "v2_worked_minutes": int(v2_row.get("worked_minutes") or 0),
+            "legacy_late_minutes": int(row.get("late_minutes") or 0),
+            "v2_late_minutes": int(v2_row.get("late_minutes") or 0),
+            "v2_verification_state": verif,
+            "conflict_flags": flags,
+            "has_diff": has_diff,
+            "explained": explained,
+            "explanation": "; ".join(explained_reasons) if explained_reasons else (
+                "Logged in audit_log" if str(row["id"]) in audit_by_day_id and not has_diff else ""
+            ),
+            "diffs": field_diffs,
+        }
+        compared.append(entry)
+        if has_diff:
+            diffs_only.append(entry)
+
+    return {
+        "mode": attendance_engine_mode(),
+        "from": from_date.isoformat(),
+        "to": to_date.isoformat(),
+        "total_days_checked": len(compared),
+        "matched_count": len(compared) - len(diffs_only),
+        "diff_count": len(diffs_only),
+        "unexplained_diff_count": unexplained_count,
+        "ready_for_cutover": unexplained_count == 0,
+        "diffs": diffs_only,
+        "rows": compared,
+    }

@@ -83,6 +83,8 @@ APPROVAL_ENTITY_MODULE = {
     "time_entry_edit": "time",
     "work_type_points": "production",
     "subtask_type_points": "people",
+    "points_adjustment": "people",
+    "incentive_scheme_change": "people",
 }
 
 
@@ -906,6 +908,15 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
         st_key = str(payload.get("key") or "")
         pts = Decimal(str(payload.get("points")))
         cur.execute("UPDATE subtask_types SET points = %s, updated_at = NOW() WHERE key = %s", (pts, st_key))
+    elif etype == "points_adjustment":
+        from app.gamification import apply_approved_points_adjustment
+
+        apply_approved_points_adjustment(cur, approval, approver_id)
+    elif etype == "incentive_scheme_change":
+        from app.gamification import apply_approved_incentive_scheme_change
+
+        _require_owner_in_pair(cur, approval, approver_id, "Incentive scheme changes")
+        apply_approved_incentive_scheme_change(cur, approval, approver_id)
     else:
         raise ValueError(f"No apply handler for approval entity_type '{etype}'")
 

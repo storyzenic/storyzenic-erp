@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
 
@@ -9,11 +10,18 @@ from flask import Blueprint, Response, abort, g, jsonify, render_template, reque
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
-from app.approvals import PendingApprovalConflict, create_approval_request
+from app.approvals import PendingApprovalConflict, create_approval_request, request_fingerprint
 from app.audit import log_audit
 from app.auth import require_recent_auth
 from app.crypto_vault import decrypt_sensitive_field, encrypt_sensitive_field
 from app.db import db_cursor, query_all, query_one
+from app.gamification import (
+    contest_deliverable_cause,
+    decide_points_dispute,
+    get_employee_points_profile,
+    get_leaderboard,
+    is_gamification_active,
+)
 from app.people_service import (
     MAX_AVATAR_UPLOAD_BYTES,
     AvatarValidationError,
@@ -25,7 +33,7 @@ from app.people_service import (
 from app.permissions import decide, scope_sql
 from app.rbac import has_permission, is_superadmin_user, require_login, require_module
 from app.safe_input import bounded_int, clean_text, register_input_error_handlers
-from app.utils import get_json_object, is_valid_external_link
+from app.utils import get_json_object, is_valid_external_link, today_dhaka
 
 people_bp = Blueprint("people", __name__)
 register_input_error_handlers(people_bp)
@@ -236,8 +244,10 @@ def people_profile(employee_id: int):
     )
 
     tab = (request.args.get("tab") or "overview").strip().lower()
-    if tab not in ("overview", "skills", "attendance", "compensation", "documents", "goals"):
+    if tab not in ("overview", "skills", "attendance", "compensation", "documents", "goals", "points"):
         tab = "overview"
+
+    points_data = get_employee_points_profile(employee_id, user)
 
     return render_template(
         "people_profile.html",
@@ -261,6 +271,7 @@ def people_profile(employee_id: int):
         red_flags=red_flags,
         pay_profiles=pay_profiles,
         recent_payslips=recent_payslips,
+        points_data=points_data,
     )
 
 
@@ -822,7 +833,189 @@ def api_create_red_flag():
         return jsonify({"error": str(exc), "code": "not_found"}), 404
     except ValueError as exc:
         return jsonify({"error": str(exc), "code": "validation_error"}), 400
-    return jsonify({"ok": True, "red_flag": rf}), 201
+    return jsonify({"ok": True, "red_flag": rf})
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 2: Points Leaderboard, Manual Adjustments & Cause Disputes
+# ---------------------------------------------------------------------------
+
+def _normalize_month_key(raw: str | None) -> str:
+    mk = (raw or "").strip() or today_dhaka().strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", mk):
+        raise ValueError("month must be in YYYY-MM format")
+    return mk
+
+
+def _can_request_points_adjustment(user: dict[str, Any] | None) -> bool:
+    if not user:
+        return False
+    return bool(
+        is_superadmin_user(user)
+        or has_permission(user, "people", "edit")
+        or has_permission(user, "people", "approve")
+        or has_permission(user, "production", "approve")
+    )
+
+
+@people_bp.route("/points", methods=["GET"])
+@require_login
+def points_leaderboard_page():
+    user = g.current_user
+    try:
+        month_key = _normalize_month_key(request.args.get("month"))
+    except ValueError:
+        month_key = today_dhaka().strftime("%Y-%m")
+    board = get_leaderboard(month_key, user)
+    employees = query_all("SELECT id, full_name, employee_code FROM employees WHERE status = 'active' ORDER BY full_name")
+    can_decide_disputes = is_superadmin_user(user) or has_permission(user, "people", "approve")
+    open_disputes = (
+        query_all(
+            """
+            SELECT pd.*, e.full_name AS employee_name, d.title AS deliverable_title,
+                   r.cause, r.cause_set_by
+            FROM point_disputes pd
+            JOIN employees e ON e.id = pd.employee_id
+            JOIN deliverables d ON d.id = pd.deliverable_id
+            LEFT JOIN revisions r ON r.id = pd.revision_id
+            WHERE pd.status = 'open'
+            ORDER BY pd.created_at DESC, pd.id DESC
+            LIMIT 100
+            """
+        )
+        if can_decide_disputes
+        else []
+    )
+    return render_template(
+        "points.html",
+        board=board,
+        month_key=month_key,
+        employees=employees,
+        can_request_adjustment=_can_request_points_adjustment(user),
+        can_decide_disputes=can_decide_disputes,
+        open_disputes=open_disputes,
+    )
+
+
+@people_bp.route("/points/api/leaderboard", methods=["GET"])
+@require_login
+def api_points_leaderboard():
+    try:
+        month_key = _normalize_month_key(request.args.get("month"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    board = get_leaderboard(month_key, g.current_user)
+    return jsonify({"ok": True, **board})
+
+
+@people_bp.route("/points/api/adjustments", methods=["POST"])
+@require_login
+def api_request_points_adjustment():
+    user = g.current_user
+    if not _can_request_points_adjustment(user):
+        return jsonify({"error": "Forbidden: people.edit, people.approve, or production.approve required"}), 403
+    if not is_gamification_active():
+        return jsonify({"error": "Gamification engine is currently off", "code": "disabled"}), 409
+
+    data = get_json_object()
+    try:
+        emp_id = bounded_int(data.get("employee_id"), 1, 2**31 - 1)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Valid employee_id is required"}), 400
+    if not query_one("SELECT id FROM employees WHERE id = %s AND status = 'active'", (emp_id,)):
+        return jsonify({"error": "Active employee not found"}), 404
+
+    try:
+        pts = Decimal(str(data.get("points"))).quantize(Decimal("0.01"))
+    except (InvalidOperation, TypeError, ValueError):
+        return jsonify({"error": "points must be numeric"}), 400
+    if pts == Decimal("0.00") or pts < Decimal("-500.00") or pts > Decimal("500.00"):
+        return jsonify({"error": "points adjustment must be non-zero between -500 and 500"}), 400
+
+    reason = clean_text(data.get("reason") or "", 500)
+    if len(reason) < 5:
+        return jsonify({"error": "A reason (5+ characters) is required"}), 400
+
+    fp = request_fingerprint("points_adj", emp_id, str(pts), reason, user["id"])
+    try:
+        approval_id = create_approval_request(
+            entity_type="points_adjustment",
+            entity_id=emp_id,
+            action_type="points_adjustment",
+            payload={"employee_id": emp_id, "points": str(pts), "reason": reason},
+            reason=reason,
+            creator_id=user["id"],
+            fingerprint=fp,
+        )
+    except PendingApprovalConflict as exc:
+        return jsonify({"error": str(exc), "pending_approval_id": exc.approval_id}), 409
+    return jsonify({"ok": True, "pending_approval_id": approval_id, "status": "pending"}), 202
+
+
+@people_bp.route("/points/api/disputes", methods=["GET"])
+@require_module("people", "approve")
+def api_list_points_disputes():
+    status_f = clean_text(request.args.get("status") or "open", 20, keep_newlines=False).lower()
+    if status_f not in ("open", "reinstated", "upheld", "all"):
+        status_f = "open"
+    rows = query_all(
+        """
+        SELECT pd.*, e.full_name AS employee_name, d.title AS deliverable_title,
+               r.cause, r.cause_set_by
+        FROM point_disputes pd
+        JOIN employees e ON e.id = pd.employee_id
+        JOIN deliverables d ON d.id = pd.deliverable_id
+        LEFT JOIN revisions r ON r.id = pd.revision_id
+        WHERE (%s = 'all' OR pd.status = %s)
+        ORDER BY pd.created_at DESC, pd.id DESC
+        LIMIT 200
+        """,
+        (status_f, status_f),
+    )
+    return jsonify({"ok": True, "disputes": rows})
+
+
+@people_bp.route("/points/api/disputes", methods=["POST"])
+@require_login
+def api_contest_points_dispute():
+    if not is_gamification_active():
+        return jsonify({"error": "Gamification engine is currently off", "code": "disabled"}), 409
+    data = get_json_object()
+    try:
+        deliv_id = bounded_int(data.get("deliverable_id"), 1, 2**31 - 1)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Valid deliverable_id is required"}), 400
+    note = clean_text(data.get("note") or "", 2000)
+    try:
+        dispute = contest_deliverable_cause(deliv_id, g.current_user["id"], note)
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if "already contested" in msg else 400
+        return jsonify({"error": msg, "code": "conflict" if status_code == 409 else "validation_error"}), status_code
+    return jsonify({"ok": True, "dispute": dispute}), 201
+
+
+@people_bp.route("/points/api/disputes/<int:dispute_id>/decide", methods=["POST"])
+@require_module("people", "approve")
+def api_decide_points_dispute(dispute_id: int):
+    data = get_json_object()
+    decision = clean_text(data.get("decision") or "", 20, keep_newlines=False)
+    note = clean_text(data.get("note") or "", 1000)
+    try:
+        res = decide_points_dispute(dispute_id, decision, g.current_user["id"], note)
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if "already decided" in msg else 400
+        return jsonify({"error": msg, "code": "conflict" if status_code == 409 else "validation_error"}), status_code
+    return jsonify({"ok": True, **res}), 201
 
 
 @people_bp.route("/people/api/red-flags/<int:flag_id>/confirm", methods=["POST"])

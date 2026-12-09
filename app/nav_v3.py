@@ -49,6 +49,7 @@ NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str, str, str, str], ...]], .
     )),
     ("Team", (
         ("people", "People", "/people", "people", "view", "users"),
+        ("points", "Points", "/points", "people", "view", "chart"),
         ("attendance", "Attendance", "/attendance", "attendance", "view", "clock"),
         ("leave", "Leave", "/leave-calendar", "attendance", "view", "calendar"),
         ("red_flags", "Red flags", "/people/red-flags", "people", "approve", "shield"),
@@ -120,6 +121,10 @@ def can_open_settings(user: dict[str, Any] | None) -> bool:
 def _item_visible(user: dict[str, Any], visible_modules: set[str], module_key: str, action: str, key: str) -> bool:
     if key == "settings":
         return can_open_settings(user)
+    if key == "points":
+        from app.gamification import is_gamification_active
+
+        return is_gamification_active()
     if module_key not in visible_modules:
         return False
     return action == "view" or decide(user, module_key, action).allowed

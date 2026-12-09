@@ -695,6 +695,7 @@
     if (code === 'footage_link_required' || code === 'review_link_required' ||
         code === 'final_link_required' || code === 'qc_blocked' ||
         code === 'reason_required' || code === 'wip_limit_exceeded' ||
+        code === 'revision_cause_required' ||
         j.needs_footage_link || j.needs_review_link || j.needs_final_link ||
         j.needs_revision_cause || j.needs_reason || j.wip_limit_exceeded ||
         j.qc_gate_failed) {
@@ -741,10 +742,27 @@
             '<textarea class="br-textarea" id="b3-tr-qc" name="qc_override_reason" rows="2" placeholder="Explain why QC gate is overridden..."></textarea></div>'
           : '');
     }
-    if (j.needs_revision_cause || (fromSt === 'delivered' && (toSt === 'client_feedback' || toSt === 'in_revision')) || msg.indexOf('cause') > -1) {
+    if (code === 'revision_cause_required' || j.needs_revision_cause || (fromSt === 'delivered' && (toSt === 'client_feedback' || toSt === 'in_revision')) || msg.indexOf('cause') > -1) {
+      var itemObj = state.items.find(function (x) { return Number(x.id) === Number(delivId); }) || {};
+      var typedSubs = itemObj.typed_subtasks || [];
+      if (!typedSubs.length && state.activeTaskDetail && Number((state.activeTaskDetail.deliverable || {}).id) === Number(delivId)) {
+        typedSubs = (state.activeTaskDetail.subtasks || []).filter(function (s) { return !!s.subtask_type_key; });
+      }
+      var faultSubHtml = typedSubs.map(function (s) {
+        return '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">' +
+          '<input type="checkbox" name="fault_subtask_id" value="' + Number(s.id) + '"> ' +
+          esc(s.title) + ' (' + esc(s.assignee_name || 'Unassigned') + ')</label>';
+      }).join('');
       html += '<div class="sz-field"><label for="b3-tr-cause">Revision Cause*</label><select class="br-select" id="b3-tr-cause" name="revision_cause" required>' +
         REVISION_CAUSES.map(function (c) { return '<option value="' + c[0] + '">' + esc(c[1]) + '</option>'; }).join('') +
         '</select></div>' +
+        '<div class="sz-field" id="b3-tr-fault-scope">' +
+          '<label>Fault Scope (for Editor Error)</label>' +
+          '<div style="display:flex;flex-direction:column;gap:5px;padding:8px;background:var(--bg-canvas);border-radius:6px;">' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;"><input type="checkbox" name="fault_main" value="1" checked> Main Assignee (' + esc(itemObj.editor_name || 'Main') + ')</label>' +
+            faultSubHtml +
+          '</div>' +
+        '</div>' +
         '<div class="sz-field"><label for="b3-tr-rev-note">Revision Note</label><input class="br-input" id="b3-tr-rev-note" name="note" placeholder="Client feedback summary"></div>';
     }
     if (code === 'final_link_required' || j.needs_final_link || (toSt === 'completed' && msg.indexOf('final') > -1)) {
@@ -763,6 +781,15 @@
       html = '<div class="sz-field"><label for="b3-tr-note">Note / Reason</label><input class="br-input" id="b3-tr-note" name="note"></div>';
     }
     fieldsBox.innerHTML = html;
+    var causeSel = el('b3-tr-cause');
+    var faultBox = el('b3-tr-fault-scope');
+    if (causeSel && faultBox) {
+      var syncFaultVis = function () {
+        faultBox.style.display = (causeSel.value === 'editor_error') ? 'flex' : 'none';
+      };
+      syncFaultVis();
+      causeSel.addEventListener('change', syncFaultVis);
+    }
     modal.classList.add('open');
   }
 
@@ -1247,7 +1274,22 @@
         ev.preventDefault();
         var pt = state.pendingTransition;
         var extra = {};
-        new FormData(f).forEach(function (v, k) { if (String(v).trim() !== '') extra[k] = String(v).trim(); });
+        new FormData(f).forEach(function (v, k) {
+          if (k === 'fault_main' || k === 'fault_subtask_id') return;
+          if (String(v).trim() !== '') extra[k] = String(v).trim();
+        });
+        var causeInp = f.querySelector('#b3-tr-cause');
+        if (causeInp) {
+          var faultMainInp = f.querySelector('input[name="fault_main"]');
+          var subIds = [];
+          f.querySelectorAll('input[name="fault_subtask_id"]:checked').forEach(function (cb) {
+            subIds.push(Number(cb.value));
+          });
+          extra.fault_scope = {
+            main: faultMainInp ? !!faultMainInp.checked : true,
+            subtask_ids: subIds
+          };
+        }
         el('b3-transition-modal').classList.remove('open');
         state.pendingTransition = null;
         attemptTransition(pt.delivId, pt.toStatus, extra);
@@ -1266,6 +1308,12 @@
           brief_notes: f.brief_notes.value
         };
         if (f.due_at.value) body.due_at = f.due_at.value + '+06:00';
+        var startedStatuses = ['in_progress', 'in_review', 'in_revision', 'delivered', 'client_feedback', 'completed'];
+        if (d.work_type_key && body.work_type_key !== d.work_type_key && startedStatuses.indexOf(d.status) > -1) {
+          var wtReason = window.prompt('Changing work type after work started requires a reason (5+ chars):');
+          if (!wtReason || wtReason.trim().length < 5) return;
+          body.reason = wtReason.trim();
+        }
         patchDeliverableFields(state.activeTaskId, body, d.updated_at).then(function (res) {
           if (!res.ok) return toast((res.j && res.j.error) || 'Could not save', 'error');
           toast('Deliverable saved');

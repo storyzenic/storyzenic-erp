@@ -1242,8 +1242,14 @@ def _collect_inbox_items(user: dict) -> list[dict]:
 @core_bp.route("/inbox")
 @require_module("inbox", "view")
 def inbox_home():
+    from app.gamification import get_leaderboard, is_gamification_active
+
     items = _collect_inbox_items(g.current_user)
-    return render_template("inbox.html", items=items, nav_items=get_user_nav_items(g.current_user))
+    points_widget = None
+    if is_gamification_active():
+        lb = get_leaderboard(today_dhaka().strftime("%Y-%m"), g.current_user)
+        points_widget = {"month_key": lb["month_key"], "rows": lb["rows"][:5]}
+    return render_template("inbox.html", items=items, nav_items=get_user_nav_items(g.current_user), points_widget=points_widget)
 
 
 @core_bp.route("/inbox/api/items")

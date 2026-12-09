@@ -13,6 +13,11 @@ from psycopg.types.json import Jsonb
 
 from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
+from app.gamification import (
+    get_employee_confirmed_uncounted_incentive,
+    is_gamification_payroll_enabled,
+    mark_awards_counted_in_run,
+)
 from app.i18n import t
 from app.policy import get_policy
 from app.settings_engine import get_setting
@@ -355,12 +360,14 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
         )
         od_rows = cur.fetchall()
 
+        points_incentive = get_employee_confirmed_uncounted_incentive(cur, eid, month_end) if is_gamification_payroll_enabled() else None
+
         needs_salary_rate = bool(ot_rows or od_rows or accrued_penalties or reversal_penalties)
         if prof is None:
             if needs_salary_rate:
                 warnings.append({"code": "missing_pay_profile", "blocking": True, "employee_id": eid, "message": f"{emp['employee_code']} ({emp['full_name']}) has salary-based activity but no active pay profile"})
                 continue
-            if not pay_items:
+            if not pay_items and not points_incentive:
                 continue
 
         # Exclude days unblocked as converted_to_paid_leave / not_absent
@@ -399,6 +406,11 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
             "ot": [[o["id"], o["approved_minutes"], str(o["multiplier"])] for o in ot_rows],
             "od": [[o["id"], str(o["day_fraction"]), o["verification"], str(o["lunch_amount_bdt"])] for o in od_rows],
             "pi": [[i["id"], i["source_type"], str(i["amount_bdt"])] for i in pay_items],
+            "pts_inc": {
+                "award_ids": points_incentive["award_ids"],
+                "total_points": str(points_incentive["total_points"]),
+                "amount_bdt": str(points_incentive["amount_bdt"]),
+            } if points_incentive else None,
             "held": held_map.get(eid, []),
         })
 
@@ -502,6 +514,24 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
             desc = item["description"] or item["source_type"].title()
             add_line("pay_item_addition", "earning", Decimal("1"), "item", amt, Decimal("1"), amt, desc, t("pay.pay_item_addition", "bn"), "pay_items", [item["id"]])
 
+        # 5b. Gamification Points Incentive (GAMIFICATION_ENGINE=on)
+        if points_incentive:
+            inc_amt = _q2(points_incentive["amount_bdt"])
+            pts_bn = str(points_incentive["total_points"])
+            add_line(
+                "pay_item_addition",
+                "earning",
+                Decimal("1"),
+                "item",
+                inc_amt,
+                Decimal("1"),
+                inc_amt,
+                points_incentive["payslip_desc"],
+                t("pay.points_incentive", "bn", points=pts_bn),
+                "pay_items",
+                [],
+            )
+
         # 6. Unnotified Absence Deduction
         if prof and prof["attendance_affects_pay"] and absent_rows and daily > Decimal("0.00"):
             ab_cnt = Decimal(len(absent_rows))
@@ -597,6 +627,7 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
             "reversal_penalties": reversal_penalties,
             "ot_rows": ot_rows,
             "od_rows": od_rows,
+            "points_incentive": points_incentive,
         })
 
     if not emp_bundles and not any(w.get("blocking") for w in warnings):
@@ -670,6 +701,10 @@ def create_or_rebuild_draft_run(
     if existing:
         supersedes_id = existing["id"]
         cur.execute(
+            "UPDATE pay_items SET status = 'voided' WHERE payroll_run_id = %s AND bonus_or_deduction_kind = 'points_incentive' AND status IN ('pending', 'approved')",
+            (supersedes_id,),
+        )
+        cur.execute(
             "UPDATE payroll_runs SET status = 'superseded' WHERE id = %s AND status IN ('draft', 'verified')",
             (supersedes_id,),
         )
@@ -729,6 +764,28 @@ def create_or_rebuild_draft_run(
                 ln["source_ids"],
             ),
         )
+
+    for bundle in plan["employees"]:
+        pinc = bundle.get("points_incentive")
+        if pinc:
+            cur.execute(
+                """
+                INSERT INTO pay_items (
+                    employee_id, source_type, bonus_or_deduction_kind, description,
+                    amount, currency, fx_rate_to_bdt, amount_bdt, status,
+                    creator_id, payroll_run_id
+                )
+                VALUES (%s, 'bonus', 'points_incentive', %s, %s, 'BDT', 1.0000, %s, 'pending', %s, %s)
+                """,
+                (
+                    bundle["employee"]["id"],
+                    pinc["pay_item_desc"],
+                    pinc["amount_bdt"],
+                    pinc["amount_bdt"],
+                    actor_id,
+                    run_id,
+                ),
+            )
 
     log_audit(
         "payroll_draft_rebuilt" if supersedes_id else "payroll_draft_created",
@@ -871,6 +928,18 @@ def finalize_verified_run(
                 "UPDATE pay_items SET status = 'accrued', payroll_run_id = %s WHERE id = ANY(%s) AND status = 'approved'",
                 (run_id, pi_ids),
             )
+        pinc = bundle.get("points_incentive")
+        if pinc:
+            cur.execute(
+                """
+                UPDATE pay_items
+                SET status = 'accrued', approver_id = %s, approved_at = NOW()
+                WHERE payroll_run_id = %s AND employee_id = %s
+                  AND bonus_or_deduction_kind = 'points_incentive' AND status = 'pending'
+                """,
+                (actor_id, run_id, bundle["employee"]["id"]),
+            )
+            mark_awards_counted_in_run(cur, pinc["award_ids"], run_id, run["month_key"], actor_id)
     hook(3)
 
     # Step 4: Insert immutable payslips rows

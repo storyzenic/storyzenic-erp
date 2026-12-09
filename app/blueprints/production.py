@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from flask import Blueprint, g, jsonify, render_template, request
+from psycopg.types.json import Jsonb
 
 from app.audit import log_audit, push_notification
 from app.board_v3 import (
@@ -22,7 +23,16 @@ from app.board_v3 import (
     v3_status_for_stage,
 )
 from app.db import db_cursor, query_all, query_one
-from app.permissions import scope_sql
+from app.gamification import (
+    is_gamification_active,
+    normalize_fault_scope,
+    on_deliverable_completed,
+    on_deliverable_delivered,
+    on_deliverable_rejected,
+    on_deliverable_revision,
+    validate_revision_cause_actor,
+)
+from app.permissions import decide, scope_sql
 from app.rbac import editor_scope_employee_id, has_permission, is_superadmin_user, require_module
 from app.safe_input import bounded_decimal, bounded_int, clean_text, json_body, register_input_error_handlers, validate_asset_link
 from app.settings_engine import get_custom_fields, get_custom_values, get_setting
@@ -453,6 +463,8 @@ def execute_stage_transition(
     version_label: str = "",
     integration_actor: str | None = None,
     qc_override_reason: str = "",
+    revision_cause: str = "",
+    fault_scope: dict[str, Any] | None = None,
 ) -> tuple[dict, int]:
     """Perform deliverable stage transition with state machine, RBAC, SLA pause/resume & revision overage guard.
 
@@ -481,6 +493,9 @@ def execute_stage_transition(
     pause_enabled = bool(get_setting("production", "sla_pause_on_client_review", True))
     now_utc = utc_now()
     overage_triggered = False
+    clean_cause = (revision_cause or "").strip().lower()
+    if clean_cause and clean_cause not in REVISION_CAUSES:
+        return {"error": f"revision_cause must be one of {sorted(REVISION_CAUSES)}", "code": "validation_error"}, 400
 
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT * FROM deliverables WHERE id = %s FOR UPDATE", (deliv_id,))
@@ -550,6 +565,18 @@ def execute_stage_transition(
 
         # Increment client revision counter only on client_review -> revisions (never on internal_qc)
         if from_stage == "client_review" and to_stage == "revisions":
+            if is_gamification_active():
+                if not clean_cause and not integration_actor:
+                    return {
+                        "error": "A revision cause is required when returning a delivered item for revision.",
+                        "code": "revision_cause_required",
+                        "needs_revision_cause": True,
+                    }, 422
+                if actor_user_id is not None:
+                    cause_err = validate_revision_cause_actor(cur, locked_d, actor_user_id)
+                    if cause_err:
+                        return cause_err
+            f_scope = normalize_fault_scope(cur, deliv_id, clean_cause, fault_scope) if clean_cause else {}
             new_rev_count = (locked_d["revision_count"] or 0) + 1
             if new_rev_count > (locked_d["included_revisions_snapshot"] or 0):
                 overage_triggered = True
@@ -558,11 +585,20 @@ def execute_stage_transition(
                 fee = d2(proj_meta.get("extra_revision_fee") or 150)
                 cur.execute(
                     """
-                    INSERT INTO revisions (deliverable_id, round_number, requested_by_type, requested_by_id, notes, is_overage, overage_fee)
-                    VALUES (%s, %s, 'client', %s, %s, TRUE, %s)
+                    INSERT INTO revisions (
+                        deliverable_id, round_number, requested_by_type, requested_by_id, notes,
+                        is_overage, overage_fee, cause, cause_set_by, cause_set_at, fault_scope
+                    )
+                    VALUES (%s, %s, 'client', %s, %s, TRUE, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (deliv_id, new_rev_count, actor_user_id, note or "Extra revision round", fee),
+                    (
+                        deliv_id, new_rev_count, actor_user_id, note or "Extra revision round", fee,
+                        clean_cause or None, actor_user_id if clean_cause else None,
+                        now_utc if clean_cause else None, Jsonb(f_scope),
+                    ),
                 )
+                rev_id = int(cur.fetchone()["id"])
                 push_notification(
                     title=f"Revision Overage Flag: {locked_d['title']}",
                     body=f"Round {new_rev_count} exceeds contract limit ({locked_d['included_revisions_snapshot']}). PM approval required.",
@@ -575,11 +611,22 @@ def execute_stage_transition(
             else:
                 cur.execute(
                     """
-                    INSERT INTO revisions (deliverable_id, round_number, requested_by_type, requested_by_id, notes, is_overage)
-                    VALUES (%s, %s, 'client', %s, %s, FALSE)
+                    INSERT INTO revisions (
+                        deliverable_id, round_number, requested_by_type, requested_by_id, notes,
+                        is_overage, cause, cause_set_by, cause_set_at, fault_scope
+                    )
+                    VALUES (%s, %s, 'client', %s, %s, FALSE, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (deliv_id, new_rev_count, actor_user_id, note or f"Revision round {new_rev_count}"),
+                    (
+                        deliv_id, new_rev_count, actor_user_id, note or f"Revision round {new_rev_count}",
+                        clean_cause or None, actor_user_id if clean_cause else None,
+                        now_utc if clean_cause else None, Jsonb(f_scope),
+                    ),
                 )
+                rev_id = int(cur.fetchone()["id"])
+            if clean_cause:
+                on_deliverable_revision(cur, deliv_id, rev_id, clean_cause, f_scope, note, actor_user_id)
 
         synced_status = v3_status_for_stage(to_stage)
         cur.execute(
@@ -630,8 +677,11 @@ def execute_stage_transition(
             )
 
         pay_item = None
+        if to_stage == "client_review":
+            on_deliverable_delivered(cur, updated, actor_user_id, now_utc=now_utc)
         if to_stage == "final_delivery":
             pay_item = _maybe_generate_editor_pay_item(cur, updated, "final_delivery", actor_user_id)
+            on_deliverable_completed(cur, updated, actor_user_id, now_utc=now_utc)
 
         log_audit(
             "deliverable_stage_changed",
@@ -703,6 +753,8 @@ def api_transition_deliverable(deliv_id: int):
         link_url=clean_text(data.get("link_url"), 2048, keep_newlines=False),
         version_label=clean_text(data.get("version_label"), 40, keep_newlines=False),
         qc_override_reason=clean_text(data.get("qc_override_reason") or "", 500),
+        revision_cause=clean_text(data.get("revision_cause") or "", 40, keep_newlines=False),
+        fault_scope=data.get("fault_scope") if isinstance(data.get("fault_scope"), dict) else None,
     )
     return jsonify(payload), code
 
@@ -1166,6 +1218,13 @@ def _finalize_deliverable(cur: Any, row: dict[str, Any], changes: dict[str, Any]
         delta = timedelta(hours=int(changes["sla_hours"]) - int(row["sla_hours"]))
         changes["due_at"] = row["due_at"] + delta
     if "work_type_key" in changes:
+        if _deliverable_started(row) and not decide(_user, "production", "approve").allowed:
+            raise EditError(
+                403,
+                "field_forbidden",
+                "Changing work_type_key after work has started requires PM approval rights (production.approve)",
+                fields=["work_type_key"],
+            )
         cur.execute("SELECT label, checklist_template_id FROM work_types WHERE key = %s", (changes["work_type_key"],))
         wt = cur.fetchone()
         if wt:
@@ -1343,6 +1402,7 @@ def execute_v3_transition(
     version_label: str = "",
     qc_override_reason: str = "",
     revision_cause: str = "",
+    fault_scope: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute a Phase 1 10-status transition enforcing all §3.3 rules inside one DB transaction."""
     clean_to = (to_status or "").strip().lower()
@@ -1545,6 +1605,17 @@ def execute_v3_transition(
 
         # Client revision round only increments when leaving 'delivered' into 'client_feedback' or 'in_revision'
         if from_status == "delivered" and clean_to in ("client_feedback", "in_revision"):
+            if is_gamification_active():
+                if not clean_cause:
+                    return {
+                        "error": "A revision cause is required when returning a delivered item for revision.",
+                        "code": "revision_cause_required",
+                        "needs_revision_cause": True,
+                    }, 422
+                cause_err = validate_revision_cause_actor(cur, locked_d, actor_user_id)
+                if cause_err:
+                    return cause_err
+            f_scope = normalize_fault_scope(cur, deliv_id, clean_cause, fault_scope) if clean_cause else {}
             new_rev_count += 1
             cause_prefix = f"[{clean_cause}] " if clean_cause else ""
             rev_note = f"{cause_prefix}{clean_reason or clean_note or f'Revision round {new_rev_count}'}"
@@ -1555,11 +1626,20 @@ def execute_v3_transition(
                 fee = d2(proj_meta.get("extra_revision_fee") or 150)
                 cur.execute(
                     """
-                    INSERT INTO revisions (deliverable_id, round_number, requested_by_type, requested_by_id, notes, is_overage, overage_fee)
-                    VALUES (%s, %s, 'client', %s, %s, TRUE, %s)
+                    INSERT INTO revisions (
+                        deliverable_id, round_number, requested_by_type, requested_by_id, notes,
+                        is_overage, overage_fee, cause, cause_set_by, cause_set_at, fault_scope
+                    )
+                    VALUES (%s, %s, 'client', %s, %s, TRUE, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (deliv_id, new_rev_count, actor_user_id, rev_note, fee),
+                    (
+                        deliv_id, new_rev_count, actor_user_id, rev_note, fee,
+                        clean_cause or None, actor_user_id if clean_cause else None,
+                        now_utc if clean_cause else None, Jsonb(f_scope),
+                    ),
                 )
+                rev_id = int(cur.fetchone()["id"])
                 push_notification(
                     title=f"Revision Overage Flag: {locked_d['title']}",
                     body=f"Round {new_rev_count} exceeds contract limit ({locked_d['included_revisions_snapshot']}). PM approval required.",
@@ -1572,11 +1652,22 @@ def execute_v3_transition(
             else:
                 cur.execute(
                     """
-                    INSERT INTO revisions (deliverable_id, round_number, requested_by_type, requested_by_id, notes, is_overage)
-                    VALUES (%s, %s, 'client', %s, %s, FALSE)
+                    INSERT INTO revisions (
+                        deliverable_id, round_number, requested_by_type, requested_by_id, notes,
+                        is_overage, cause, cause_set_by, cause_set_at, fault_scope
+                    )
+                    VALUES (%s, %s, 'client', %s, %s, FALSE, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (deliv_id, new_rev_count, actor_user_id, rev_note),
+                    (
+                        deliv_id, new_rev_count, actor_user_id, rev_note,
+                        clean_cause or None, actor_user_id if clean_cause else None,
+                        now_utc if clean_cause else None, Jsonb(f_scope),
+                    ),
                 )
+                rev_id = int(cur.fetchone()["id"])
+            if clean_cause:
+                on_deliverable_revision(cur, deliv_id, rev_id, clean_cause, f_scope, rev_note, actor_user_id)
 
         # Keep stage synced while BOARD_STATUS_MODEL=legacy
         new_stage = legacy_stage_for_status(clean_to, from_stage) if not is_board_v3() else from_stage
@@ -1667,8 +1758,13 @@ def execute_v3_transition(
                         auto_timer_action = "notified"
 
         pay_item = None
-        if clean_to == "completed":
+        if clean_to == "delivered":
+            on_deliverable_delivered(cur, updated, actor_user_id, now_utc=now_utc)
+        elif clean_to == "rejected":
+            on_deliverable_rejected(cur, deliv_id, clean_reason, actor_user_id)
+        elif clean_to == "completed":
             pay_item = _maybe_generate_editor_pay_item(cur, updated, "final_delivery", actor_user_id)
+            on_deliverable_completed(cur, updated, actor_user_id, now_utc=now_utc)
 
         log_audit(
             "deliverable_status_changed",
@@ -1765,20 +1861,33 @@ def api_v3_board():
 
         st_rows = query_all(
             """
-            SELECT deliverable_id,
-                   COUNT(*) AS total,
-                   COUNT(*) FILTER (WHERE status = 'done') AS done,
-                   COUNT(*) FILTER (WHERE status NOT IN ('done', 'cancelled') AND due_on IS NOT NULL AND due_on < %s) AS overdue
-            FROM deliverable_subtasks
-            WHERE deliverable_id = ANY(%s)
-            GROUP BY deliverable_id
+            SELECT ds.id, ds.deliverable_id, ds.title, ds.status, ds.due_on,
+                   ds.subtask_type_key, ds.assignee_employee_id, e.full_name AS assignee_name
+            FROM deliverable_subtasks ds
+            LEFT JOIN employees e ON e.id = ds.assignee_employee_id
+            WHERE ds.deliverable_id = ANY(%s)
+            ORDER BY ds.sort_order ASC, ds.id ASC
             """,
-            (today_d, deliv_ids),
+            (deliv_ids,),
         )
-        sub_counts = {
-            int(r["deliverable_id"]): {"total": int(r["total"]), "done": int(r["done"]), "overdue": int(r["overdue"])}
-            for r in st_rows
-        }
+        sub_list_map: dict[int, list[dict[str, Any]]] = {}
+        sub_counts = {}
+        for sr in st_rows:
+            did_s = int(sr["deliverable_id"])
+            bucket = sub_counts.setdefault(did_s, {"total": 0, "done": 0, "overdue": 0})
+            bucket["total"] += 1
+            if sr["status"] == "done":
+                bucket["done"] += 1
+            elif sr["status"] not in ("done", "cancelled") and sr.get("due_on") and sr["due_on"] < today_d:
+                bucket["overdue"] += 1
+            if sr.get("subtask_type_key"):
+                sub_list_map.setdefault(did_s, []).append({
+                    "id": int(sr["id"]),
+                    "title": sr["title"],
+                    "subtask_type_key": sr["subtask_type_key"],
+                    "assignee_name": sr.get("assignee_name") or "Unassigned",
+                    "status": sr["status"],
+                })
 
         chk_rows = query_all(
             """
@@ -1903,6 +2012,7 @@ def api_v3_board():
             "subtask_done": sc["done"],
             "subtask_total": sc["total"],
             "overdue_subtasks": sc["overdue"],
+            "typed_subtasks": sub_list_map.get(did, []) if deliv_ids else [],
             "checklist_done": cc["done"],
             "checklist_total": cc["total"],
             "tags": it_tags,
@@ -1949,6 +2059,7 @@ def api_v3_transition_deliverable(deliv_id: int):
         version_label=clean_text(data.get("version_label") or "", 40, keep_newlines=False),
         qc_override_reason=clean_text(data.get("qc_override_reason") or "", 500),
         revision_cause=clean_text(data.get("revision_cause") or "", 40, keep_newlines=False),
+        fault_scope=data.get("fault_scope") if isinstance(data.get("fault_scope"), dict) else None,
     )
     return jsonify(payload), code
 
@@ -2151,10 +2262,12 @@ def api_v3_deliverable_detail(deliv_id: int):
         )
     revisions = query_all(
         """
-        SELECT r.*, u.full_name AS requested_by_name, pu.full_name AS pm_approver_name
+        SELECT r.*, u.full_name AS requested_by_name, pu.full_name AS pm_approver_name,
+               cb.full_name AS cause_set_by_name
         FROM revisions r
         LEFT JOIN users u ON u.id = r.requested_by_id
         LEFT JOIN users pu ON pu.id = r.pm_approver_id
+        LEFT JOIN users cb ON cb.id = r.cause_set_by
         WHERE r.deliverable_id = %s
         ORDER BY r.round_number DESC, r.id DESC
         """,

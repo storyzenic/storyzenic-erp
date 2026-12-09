@@ -1228,6 +1228,9 @@ def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) ->
             _reverse_entry(cur, legacy["id"], today, "payroll_disbursement_void", run_id, label, approver_id)
     if run.get("journal_entry_id"):
         _reverse_entry(cur, run["journal_entry_id"], today, "payroll_run_void", run_id, label, approver_id)
+    from app.gamification import release_awards_on_payroll_void
+
+    release_awards_on_payroll_void(cur, run_id, approver_id, reason)
     cur.execute(
         "UPDATE pay_items SET status = 'approved', payroll_run_id = NULL, paid_at = NULL WHERE payroll_run_id = %s AND status IN ('accrued', 'paid')",
         (run_id,),

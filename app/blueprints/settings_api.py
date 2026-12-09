@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import re
+from typing import Any
 
 from flask import Blueprint, g, jsonify, request
 
-from app.approvals import create_approval_request
+from app.approvals import create_approval_request, request_fingerprint
 from app.audit import log_audit
 from app.board_v3 import load_board_reference_data
 from app.db import db_cursor, query_all, query_one
@@ -34,7 +35,7 @@ settings_bp = Blueprint("settings_api", __name__)
 
 
 def _can_modify_module_settings(user: dict, module_key: str) -> bool:
-    eff_mod = "payroll" if module_key == "hr" else module_key
+    eff_mod = "payroll" if module_key == "hr" else ("people" if module_key == "gamification" else module_key)
     return is_superadmin_user(user) or has_permission(user, eff_mod, "approve") or has_permission(user, eff_mod, "manage_settings")
 
 
@@ -347,3 +348,113 @@ def api_update_subtask_type(key: str):
         body["pending_approval_id"] = pending_id
         return jsonify(body), 202
     return jsonify(body)
+
+
+@settings_bp.route("/settings/api/incentive-schemes", methods=["GET"])
+@require_login
+def api_get_incentive_schemes():
+    user = g.current_user
+    if not (
+        is_superadmin_user(user)
+        or has_permission(user, "people", "view")
+        or has_permission(user, "payroll", "view")
+        or has_permission(user, "settings", "view")
+    ):
+        return jsonify({"error": "Forbidden"}), 403
+    schemes = query_all(
+        """
+        SELECT s.id, s.name, s.employee_id, e.full_name AS employee_name, s.effective_from, s.is_active, s.created_at
+        FROM incentive_schemes s
+        LEFT JOIN employees e ON e.id = s.employee_id
+        ORDER BY (s.employee_id IS NOT NULL), s.effective_from DESC, s.id DESC
+        """
+    )
+    tiers = query_all("SELECT id, scheme_id, tier_number, label, min_points, amount_bdt FROM incentive_tiers ORDER BY scheme_id, min_points ASC")
+    by_scheme: dict[int, list[dict]] = {}
+    for tr in tiers:
+        by_scheme.setdefault(int(tr["scheme_id"]), []).append(jsonable(tr))
+    can_view_amounts = is_superadmin_user(user) or has_permission(user, "payroll", "approve") or has_permission(user, "people", "approve")
+    out = []
+    for s in schemes:
+        s_tiers = by_scheme.get(int(s["id"]), [])
+        if not can_view_amounts:
+            s_tiers = [{k: v for k, v in tr.items() if k != "amount_bdt"} for tr in s_tiers]
+        out.append({**jsonable(s), "tiers": s_tiers})
+    return jsonify({"ok": True, "schemes": out})
+
+
+@settings_bp.route("/settings/api/incentive-schemes", methods=["POST"])
+@require_login
+def api_request_incentive_scheme_change():
+    from datetime import date as _date
+
+    user = g.current_user
+    if not (
+        is_superadmin_user(user)
+        or has_permission(user, "people", "approve")
+        or has_permission(user, "people", "manage_settings")
+        or has_permission(user, "payroll", "manage_settings")
+    ):
+        return jsonify({"error": "Forbidden: people.approve or settings permission required"}), 403
+
+    data = get_json_object()
+    name = clean_text(data.get("name") or "", 120, keep_newlines=False)
+    if not name:
+        return jsonify({"error": "Scheme name is required"}), 400
+    emp_id = bounded_int(data["employee_id"], 1, 2**31 - 1) if data.get("employee_id") else None
+    if emp_id is not None and not query_one("SELECT id FROM employees WHERE id = %s", (emp_id,)):
+        return jsonify({"error": "Employee not found"}), 404
+    eff_raw = str(data.get("effective_from") or "").strip()
+    try:
+        eff = _date.fromisoformat(eff_raw) if eff_raw else _date.today()
+    except ValueError:
+        return jsonify({"error": "effective_from must be YYYY-MM-DD"}), 400
+    raw_tiers = data.get("tiers")
+    if not isinstance(raw_tiers, list) or not raw_tiers:
+        return jsonify({"error": "tiers must be a non-empty list"}), 400
+
+    cleaned_tiers: list[dict[str, Any]] = []
+    seen_mins: set[str] = set()
+    seen_nums: set[int] = set()
+    for idx, tr in enumerate(raw_tiers):
+        if not isinstance(tr, dict):
+            return jsonify({"error": f"tiers[{idx}] must be an object"}), 400
+        t_num = bounded_int(tr.get("tier_number", idx + 1), 1, 100)
+        t_lbl = clean_text(tr.get("label") or f"Tier {t_num}", 80, keep_newlines=False)
+        try:
+            min_p = Decimal(str(tr.get("min_points"))).quantize(Decimal("0.01"))
+            amt = Decimal(str(tr.get("amount_bdt"))).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError, TypeError):
+            return jsonify({"error": f"tiers[{idx}] min_points and amount_bdt must be numeric"}), 400
+        if min_p <= Decimal("0") or amt < Decimal("0"):
+            return jsonify({"error": f"tiers[{idx}] min_points must be > 0 and amount_bdt >= 0"}), 400
+        if str(min_p) in seen_mins or t_num in seen_nums:
+            return jsonify({"error": "Tier numbers and min_points must be unique within a scheme"}), 400
+        seen_mins.add(str(min_p))
+        seen_nums.add(t_num)
+        cleaned_tiers.append({
+            "tier_number": t_num,
+            "label": t_lbl,
+            "min_points": str(min_p),
+            "amount_bdt": str(amt),
+        })
+
+    reason = clean_text(data.get("reason") or f"Update incentive scheme '{name}' effective {eff.isoformat()}", 500)
+    if len(reason) < 5:
+        return jsonify({"error": "A reason (5+ characters) is required"}), 400
+
+    approval_id = create_approval_request(
+        entity_type="incentive_scheme_change",
+        entity_id=emp_id,
+        action_type="incentive_scheme_change",
+        payload={
+            "name": name,
+            "employee_id": emp_id,
+            "effective_from": eff.isoformat(),
+            "tiers": cleaned_tiers,
+        },
+        reason=reason,
+        creator_id=user["id"],
+        fingerprint=request_fingerprint("incentive_scheme", emp_id or 0, eff.isoformat()),
+    )
+    return jsonify({"ok": True, "pending_approval_id": approval_id, "status": "pending"}), 202

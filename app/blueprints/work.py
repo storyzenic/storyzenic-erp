@@ -332,6 +332,10 @@ def api_update_subtask(sub_id: int):
             (title, status, assignee, due_on, sub_type, est_min, sort_ord, points_ov, completed_at, sub_id),
         )
         updated = cur.fetchone()
+        if status == "done" and updated:
+            from app.gamification import on_subtask_done
+
+            on_subtask_done(cur, updated, g.current_user["id"])
     return jsonify({"ok": True, "subtask": updated})
 
 
