@@ -3,6 +3,17 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 1: ClickUp-parity board, auto time & workload (behind `BOARD_STATUS_MODEL`, default `legacy`)
+
+Migrations `052_work_status_v3.sql`, `053_work_types_checklists.sql`, `054_time_capacity_v3.sql`; decision `ADR-045`. With `BOARD_STATUS_MODEL=legacy`, `/production` keeps the v2 7-stage board and drawer unchanged.
+
+### Added
+- **Schema (`052`–`054`):** `work_statuses` (10 ClickUp statuses), `deliverables.status`, `status_transition_rules`, `clients.task_prefix` + `deliverables.seq` task codes, `tags`/`deliverable_tags`/`internal_task_tags`, `work_types`, `subtask_types`, template checklists (`Long form`, `Short form`, `Demo`, `Thumbnail`), `time_entries` auto/subtask/void-replacement columns, `timesheet_weeks`, `employee_capacity`, and `capacity_overrides`.
+- **Board v3 UI (`templates/production.html`, `static/css/board-v3.css`, `static/js/board-v3.js`):** 10-status Kanban behind `{% if is_board_v3 %}` with collapsed `COMPLETED`/`REJECTED` strips, WIP limits, quick add (`POST /production/api/v3/quick-add`), clean ClickUp cards, Group by, filters, Shift+click bulk bar, keyboard shortcuts (`S`, `A`, `P`, `D`, `T`, `Enter`), List/Table/Calendar/Gantt/Workload/Activity views, 2-pane Wide Task View (`GET /production/api/v3/deliverables/<id>/detail`), and §3.3 transition prompt modals (`POST /production/api/v3/deliverables/<id>/transition`).
+- **Time Tracking UI (`templates/time.html`, `static/js/time-v3.js`):** `My week` grid with inline cell add and Submit Week, `Team` live tracking & approval tab, `Reports` tab with CSV export, and `Edit` (atomic void + replace with reason) modal (`PATCH /work/api/v3/time/entries/<id>`).
+- **Workload UI (`templates/capacity.html`, `static/js/workload-v3.js`):** 2-week daily / 8-week weekly utilization matrix with WCAG-compliant load/capacity bands, click-for-day-tasks detail, drag-to-reassign (`POST /capacity/api/v3/workload/reassign`), unassigned task tray with suggestions, 4-week free capacity footer, and inline capacity edit (`PATCH /capacity/api/v3/capacity/<employee_id>`).
+- **Dual-language SOPs:** Added `docs/sop/en/10-board-v3-time-workload.md` and `docs/sop/bn/10-board-v3-time-workload.md`.
+
 ## [Unreleased] - ERP v3 Phase 0B: quick wins UI, website lead AI/Slack & SOPs (behind `QUICK_WINS_V3`, default `off`)
 
 Decision `ADR-044`. With `QUICK_WINS_V3=off`, v2 navigation, templates, and manual lead intake behaviour remain unchanged and no v3 assets are loaded.

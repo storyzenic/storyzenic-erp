@@ -1,10 +1,320 @@
 {% extends "base.html" %}
 {% block title %}Production Board — {{ app_name }}{% endblock %}
 {% block page_title %}PRODUCTION BOARD{% endblock %}
-{% block page_sub %}5 VIEWS (BOARD · LIST · TABLE · GANTT · CALENDAR) · WIP LIMITS · QC GATES · TIMERS{% endblock %}
+{% block page_sub %}{% if is_board_v3 %}10 STATUSES · LIST · TABLE · CALENDAR · GANTT · WORKLOAD · ACTIVITY{% else %}5 VIEWS (BOARD · LIST · TABLE · GANTT · CALENDAR) · WIP LIMITS · QC GATES · TIMERS{% endif %}{% endblock %}
 {% block back_url %}/{% endblock %}
 
+{% block extra_head %}
+{% if is_board_v3 %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/board-v3.css') }}">
+{% endif %}
+{% endblock %}
+
 {% block content %}
+{% if is_board_v3 %}
+<div id="sz-b3-root">
+  <div class="sz-b3-top">
+    <div class="sz-tabs" role="tablist" aria-label="Production views" style="margin-bottom:0;border-bottom:0;padding-bottom:0;">
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if (active_view or 'board') == 'board' else '' }}" role="tab" aria-selected="{{ 'true' if (active_view or 'board') == 'board' else 'false' }}" data-b3-view="board">Board ({{ total_deliverables | default(deliverables | length) }})</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'list' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'list' else 'false' }}" data-b3-view="list">List</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'table' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'table' else 'false' }}" data-b3-view="table">Table</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'calendar' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'calendar' else 'false' }}" data-b3-view="calendar">Calendar</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'gantt' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'gantt' else 'false' }}" data-b3-view="gantt">Gantt</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'workload' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'workload' else 'false' }}" data-b3-view="workload">Workload</button>
+      <button type="button" class="sz-tab sz-b3-vtab {{ 'active' if active_view == 'activity' else '' }}" role="tab" aria-selected="{{ 'true' if active_view == 'activity' else 'false' }}" data-b3-view="activity">Activity</button>
+    </div>
+    <div class="sz-b3-actions">
+      <select id="b3-saved-view-select" class="br-select" aria-label="Saved views" style="width:auto;min-width:140px;">
+        <option value="">Saved Views...</option>
+        {% for sv in (saved_views or []) %}
+        <option value="{{ sv.id }}" {{ 'selected' if saved_view_id == sv.id }}>{{ sv.name }} ({{ sv.visibility }})</option>
+        {% endfor %}
+      </select>
+      <button class="br-btn" type="button" id="b3-save-view-btn">Save View</button>
+      <a class="br-btn" href="/time">Timesheet</a>
+      <button class="br-btn" type="button" data-modal-open="b3-tools-modal">Reviews &amp; Templates</button>
+      {% if is_superadmin() or can('production', 'approve') or can('production', 'create') %}
+      <button class="br-btn" type="button" data-click="window.szOpenModuleSettings('production', 'deliverable')">Settings</button>
+      <button class="br-btn br-btn-primary" type="button" data-modal-open="deliv-modal">+ New Deliverable</button>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="sz-b3-toolbar" role="region" aria-label="Board controls and filters">
+    <button type="button" class="sz-b3-toggle-pill" id="b3-flt-me" aria-pressed="false">Me</button>
+    <input type="search" class="br-input sz-b3-search" id="b3-flt-q" placeholder="Search code, title, client..." aria-label="Search deliverables">
+    <select class="br-select" id="b3-groupby" aria-label="Group by">
+      <option value="status" selected>Group: Status</option>
+      <option value="assignee">Group: Assignee</option>
+      <option value="client">Group: Client</option>
+      <option value="priority">Group: Priority</option>
+      <option value="due_week">Group: Due week</option>
+    </select>
+    <label class="sz-b3-chk-pill"><input type="checkbox" id="b3-swimlanes"> Swimlanes</label>
+    <select class="br-select" id="b3-flt-assignee" aria-label="Filter by assignee">
+      <option value="">All Assignees</option>
+      {% for ed in editors %}<option value="{{ ed.id }}">{{ ed.full_name }}</option>{% endfor %}
+    </select>
+    <select class="br-select" id="b3-flt-client" aria-label="Filter by client">
+      <option value="">All Clients</option>
+      {% for cl in clients_list %}<option value="{{ cl.id }}">{{ cl.company_name }}</option>{% endfor %}
+    </select>
+    <select class="br-select" id="b3-flt-worktype" aria-label="Filter by work type">
+      <option value="">All Types</option>
+      {% for wt in (work_types or []) %}<option value="{{ wt.key }}">{{ wt.label }}</option>{% endfor %}
+    </select>
+    <select class="br-select" id="b3-flt-prio" aria-label="Filter by priority">
+      <option value="">All Priorities</option>
+      <option value="1">P1 Urgent</option><option value="2">P2 High</option><option value="3">P3 Normal</option><option value="4">P4 Low</option>
+    </select>
+    <select class="br-select" id="b3-flt-due" aria-label="Filter by due date">
+      <option value="">Any Due</option>
+      <option value="overdue">Overdue</option>
+      <option value="today">Due Today</option>
+      <option value="this_week">This Week</option>
+      <option value="no_due">No Due</option>
+    </select>
+    <select class="br-select" id="b3-flt-tag" aria-label="Filter by tag">
+      <option value="">All Tags</option>
+      {% for tg in (tags or []) %}<option value="{{ tg.slug }}">{{ tg.name }}</option>{% endfor %}
+    </select>
+    <label class="sz-b3-chk-pill"><input type="checkbox" id="b3-flt-overdue-sub"> Overdue subtasks</label>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if (active_view or 'board') == 'board' else '' }}" id="tab-v3-board">
+    <div id="sz-b3-mobile-col-nav" class="sz-b3-mobile-col-nav" aria-label="Status columns"></div>
+    <div id="sz-b3-board" aria-live="polite">
+      <div class="sz-b3-board-wrap">
+        {% for st in (work_statuses or []) %}
+        <section class="sz-b3-col{{ ' sz-b3-col-collapsed' if st.key in ('completed', 'rejected') else '' }}" data-col-status="{{ st.key }}">
+          <header class="sz-b3-col-head">
+            <div class="sz-b3-col-title">
+              <span class="sz-status-dot" data-status="{{ st.key }}"></span>
+              <span>{{ st.label }}</span>
+            </div>
+            <span class="br-badge">{{ deliverables | selectattr('status', 'equalto', st.key) | list | length }}</span>
+          </header>
+        </section>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="sz-b3-kbd-hint">
+      <span><kbd>Enter</kbd> Open</span>
+      <span><kbd>S</kbd> Status</span>
+      <span><kbd>A</kbd> Assignee</span>
+      <span><kbd>P</kbd> Priority</span>
+      <span><kbd>D</kbd> Due</span>
+      <span><kbd>T</kbd> Timer</span>
+      <span><kbd>Shift+Click</kbd> Multi-select</span>
+    </div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'list' else '' }}" id="tab-v3-list">
+    <div id="sz-b3-list"></div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'table' else '' }}" id="tab-v3-table">
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead><tr><th>Code</th><th>Task</th><th>Client</th><th>Assignee</th><th>Status</th><th>Priority</th><th>Due</th><th>Tracked</th></tr></thead>
+        <tbody id="sz-b3-table-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'calendar' else '' }}" id="tab-v3-calendar">
+    <div class="br-card">
+      <h3 style="margin:0 0 12px;font-size:15px;">Deliverables Due Schedule</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Due (Dhaka)</th><th>Deliverable</th><th>Client</th><th>Assignee</th><th>Status</th></tr></thead>
+          <tbody id="sz-b3-calendar-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'gantt' else '' }}" id="tab-v3-gantt">
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+        <strong>Gantt Timeline</strong>
+        <span class="br-badge">Max 300 bars</span>
+      </div>
+      <div id="gantt-v3-container"></div>
+    </div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'workload' else '' }}" id="tab-v3-workload">
+    <div class="br-card" id="sz-b3-workload-box"></div>
+  </div>
+
+  <div class="sz-panel sz-b3-panel {{ 'active' if active_view == 'activity' else '' }}" id="tab-v3-activity">
+    <div class="br-card">
+      <h3 style="margin:0 0 10px;font-size:15px;">Recent Production Activity</h3>
+      <div id="sz-b3-activity-feed" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Bulk Action Bar -->
+  <div class="sz-b3-bulk-bar" id="sz-b3-bulk-bar" role="region" aria-label="Bulk actions">
+    <strong id="sz-b3-bulk-count">0 selected</strong>
+    <select class="br-select" id="sz-b3-bulk-action" aria-label="Bulk action">
+      <option value="">Bulk action...</option>
+      <option value="status">Set Status</option>
+      <option value="assign">Assign Editor ID</option>
+      <option value="set_priority">Set Priority (1-4)</option>
+      <option value="set_due">Set Due (YYYY-MM-DD)</option>
+      <option value="add_tag">Add Tag</option>
+    </select>
+    <input class="br-input" id="sz-b3-bulk-val" placeholder="Value (e.g. in_progress, 1, 2026-12-20)" aria-label="Bulk action value">
+    <button type="button" class="br-btn br-btn-primary" id="sz-b3-bulk-apply">Apply</button>
+    <button type="button" class="br-btn" id="sz-b3-bulk-clear">Clear</button>
+  </div>
+</div>
+
+<!-- Wide Task View Panel -->
+<div class="sz-modal-backdrop" id="b3-task-modal">
+  <div class="sz-modal sz-b3-task-modal">
+    <div class="sz-b3-task-head">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+        <span class="sz-b3-code" id="b3-task-code">#0</span>
+        <h3 id="b3-task-title-display" style="margin:0;font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Deliverable</h3>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="br-btn br-btn-primary" id="b3-task-timer-btn">▶ Start Timer</button>
+        <button type="button" class="br-btn" data-modal-close="b3-task-modal">Close</button>
+      </div>
+    </div>
+    <div class="sz-b3-task-body">
+      <div class="sz-b3-task-left" id="b3-task-left"></div>
+      <aside class="sz-b3-task-right">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13.5px;">Activity</strong>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="sz-tab active" style="padding:4px 10px;font-size:11.5px;" data-b3-act-filter="all">All</button>
+            <button type="button" class="sz-tab" style="padding:4px 10px;font-size:11.5px;" data-b3-act-filter="comments">Comments</button>
+            <button type="button" class="sz-tab" style="padding:4px 10px;font-size:11.5px;" data-b3-act-filter="history">History</button>
+          </div>
+        </div>
+        <div id="b3-task-stream" style="display:flex;flex-direction:column;gap:8px;flex:1;"></div>
+        <form id="b3-comment-form" style="display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border-subtle);padding-top:10px;">
+          <textarea class="br-textarea" name="body" rows="2" placeholder="Write a comment... (@mention teammate)" required></textarea>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="br-btn br-btn-primary">Comment</button>
+          </div>
+        </form>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<!-- Transition Prompt Modal -->
+<div class="sz-modal-backdrop" id="b3-transition-modal">
+  <div class="sz-modal" style="width:min(520px,100%);">
+    <h3 id="b3-trans-title" style="margin-top:0;">Transition Deliverable</h3>
+    <p id="b3-trans-err" style="font-size:12.5px;color:var(--st-warn);margin-top:-4px;"></p>
+    <form id="b3-trans-form" style="display:flex;flex-direction:column;gap:10px;">
+      <div id="b3-trans-fields" style="display:flex;flex-direction:column;gap:10px;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button type="button" class="br-btn" data-modal-close="b3-transition-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Confirm Move</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Keyboard Quick Picker Modal -->
+<div class="sz-modal-backdrop" id="b3-quick-picker-modal">
+  <div class="sz-modal" style="width:min(400px,100%);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 id="b3-qp-title" style="margin:0;font-size:15px;">Quick Edit</h3>
+      <button type="button" class="br-btn" data-modal-close="b3-quick-picker-modal">Close</button>
+    </div>
+    <div id="b3-qp-body"></div>
+  </div>
+</div>
+
+<!-- Reviews, SLA & Templates Modal (moved from tab bar per spec §3.8) -->
+<div class="sz-modal-backdrop" id="b3-tools-modal">
+  <div class="sz-modal" style="width:min(820px,100%);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;font-size:16px;">Reviews, SLA &amp; Deliverable Templates</h3>
+      <button type="button" class="br-btn" data-modal-close="b3-tools-modal">Close</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div>
+        <h4 style="margin:0 0 6px;">Open Review Comments ({{ review_queue | length }})</h4>
+        <div style="display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto;">
+          {% for rq in review_queue %}
+          <div style="padding:6px 8px;background:var(--bg-canvas);border-radius:6px;font-size:12.5px;">
+            <span class="sz-tc-pill">{{ rq.timecode_label }}</span> <strong>{{ rq.deliverable_title }}</strong> ({{ rq.client_name }}): {{ rq.body }}
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">All review comments resolved.</div>
+          {% endfor %}
+        </div>
+      </div>
+      <div>
+        <h4 style="margin:0 0 6px;">Deliverable Templates ({{ packages | length }})</h4>
+        <div class="br-table-wrap">
+          <table class="br-table">
+            <thead><tr><th>Code</th><th>Name</th><th>Type</th><th class="sz-num">Est.</th></tr></thead>
+            <tbody>
+              {% for pk in packages %}
+              <tr><td><code>{{ pk.code }}</code></td><td>{{ pk.name }}</td><td>{{ pk.deliverable_type }}</td><td class="sz-num">{{ pk.default_estimated_hours }}h</td></tr>
+              {% else %}
+              <tr><td colspan="4" class="sz-empty">No package templates active.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Cascade Preview Modal -->
+<div class="sz-modal-backdrop" id="cascade-modal">
+  <div class="sz-modal" style="width:min(560px,100%);">
+    <h3 style="margin-top:0;">Cascade Schedule Preview</h3>
+    <p id="cascade-summary" style="font-size:13px;color:var(--text-secondary);"></p>
+    <div id="cascade-list" style="max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:14px;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" class="br-btn" data-modal-close="cascade-modal">Cancel</button>
+      <button type="button" class="br-btn br-btn-primary" id="cascade-apply-btn">Apply Schedule Cascade</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Deliverable Modal -->
+<div class="sz-modal-backdrop" id="deliv-modal">
+  <div class="sz-modal">
+    <h3 style="margin-top:0;">New Deliverable</h3>
+    <form id="deliv-form" class="sz-form-grid">
+      <div class="sz-field" style="grid-column:1/-1;"><label for="deliv-project-id">Project *</label>
+        <select class="br-select" id="deliv-project-id" name="project_id" required>
+          {% for p in projects %}<option value="{{ p.id }}">{{ p.company_name }} — {{ p.title }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="deliv-title">Title *</label><input class="br-input" id="deliv-title" name="title" required placeholder="EP16: Macro Liquidity Deep Dive"></div>
+      <div class="sz-field"><label for="deliv-editor-id">Editor</label>
+        <select class="br-select" id="deliv-editor-id" name="assigned_editor_id">
+          <option value="">Unassigned</option>
+          {% for e in editors %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field"><label for="deliv-sla-hours">SLA Turnaround (hours)</label><input class="br-input" id="deliv-sla-hours" name="sla_hours" type="number" value="48"></div>
+      <div class="sz-field"><label for="deliv-est-hours">Est. Hours</label><input class="br-input" id="deliv-est-hours" name="estimated_hours" type="number" step="0.5" value="12"></div>
+      <div class="sz-field"><label for="deliv-fin-mins">Finished Minutes</label><input class="br-input" id="deliv-fin-mins" name="finished_minutes" type="number" step="0.5" value="15"></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="deliv-raw-url">Raw Footage Link (Drive/Dropbox)</label><input class="br-input" id="deliv-raw-url" name="raw_footage_url" type="url" placeholder="https://drive.google.com/..."></div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+        <button type="button" class="br-btn" data-modal-close="deliv-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Create Deliverable</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% else %}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
   <div class="sz-tabs" role="tablist" aria-label="Production views" style="margin-bottom:0;flex-wrap:wrap;gap:6px;">
     <button class="sz-tab {{ 'active' if (active_view or 'board') == 'board' }}" role="tab" aria-selected="{{ 'true' if (active_view or 'board') == 'board' else 'false' }}" data-tab="kanban" data-view="board">Board ({{ total_deliverables | default(deliverables | length) }})</button>
@@ -401,9 +711,36 @@
     <div id="rv-list" style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;"></div>
   </div>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block extra_scripts %}
+{% if is_board_v3 %}
+<script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='js/gantt.js') }}"></script>
+<script id="sz-b3-boot" type="application/json" nonce="{{ csp_nonce }}">
+{{ {
+  'statuses': work_statuses | default([]),
+  'workTypes': work_types | default([]),
+  'subtaskTypes': subtask_types | default([]),
+  'tags': tags | default([]),
+  'editors': editors | default([]),
+  'clients': clients_list | default([]),
+  'projects': projects | default([]),
+  'wipLimits': wip_limits | default({}),
+  'savedViews': saved_views | default([]),
+  'activeView': active_view | default('board'),
+  'canEdit': is_superadmin() or can('production', 'edit'),
+  'canApprove': is_superadmin() or can('production', 'approve'),
+  'canCreate': is_superadmin() or can('production', 'create'),
+  'items': deliverables | default([])
+} | tojson }}
+</script>
+<script nonce="{{ csp_nonce }}">
+var WORK_DEPS = {{ dependencies | default([]) | tojson }};
+var HOLIDAYS = {{ holidays_list | default([]) | tojson }};
+</script>
+<script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='js/board-v3.js') }}"></script>
+{% else %}
 <script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='js/gantt.js') }}"></script>
 <script nonce="{{ csp_nonce }}">
 var WORK_ITEMS = {{ work_items | default([]) | tojson }};
@@ -785,4 +1122,5 @@ document.addEventListener('click', function (ev) {
 {% if quick_wins_v3 %}window.openDelivDrawer = openDelivDrawer;{% endif %}
 document.addEventListener('DOMContentLoaded', initGanttIfVisible);
 </script>
+{% endif %}
 {% endblock %}

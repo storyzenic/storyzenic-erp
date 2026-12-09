@@ -14,6 +14,9 @@
     {% if quick_wins_v3 and can('crm', 'manage_settings') %}
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'assignment-rules' else '' }}" data-stab="assignment-rules">Lead Assignment Rules</button>
     {% endif %}
+    {% if is_board_v3 and can('production', 'manage_settings') %}
+    <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'work-config' else '' }}" data-stab="work-config">Work Statuses &amp; Types</button>
+    {% endif %}
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'custom-fields' else '' }}" data-stab="custom-fields">Custom Fields Studio ({{ custom_fields | length }})</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'security' else '' }}" data-stab="security">Access Control &amp; Security</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'system' else '' }}" data-stab="system">Backup, Export &amp; Health</button>
@@ -305,6 +308,68 @@
       </div>
     </section>
     {% endif %}
+    {% if is_board_v3 and can('production', 'manage_settings') %}
+    <!-- Work Statuses, Work Types & Subtask Types -->
+    <section class="br-card sz-set-panel {{ 'active' if active_tab == 'work-config' else '' }}" id="stab-work-config" style="display:{{ 'block' if active_tab == 'work-config' else 'none' }};">
+      <div style="margin-bottom:14px;">
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Board v3 Configuration</span>
+        <h2 style="margin:6px 0 0;font-size:18px;">Work Statuses, Work Types &amp; Subtask Types</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Customize status labels &amp; theme colors, or edit work/subtask type defaults (point edits queue a dual-control 202 approval).</div>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">10 Board Statuses</h3>
+      <div class="br-table-wrap" style="margin-bottom:16px;">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Dark Hex</th><th>Light Hex</th><th>Order</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for ws in (work_statuses or []) %}
+            <tr data-ws-key="{{ ws.key }}">
+              <td><code>{{ ws.key }}</code></td>
+              <td><input class="br-input ws-label" value="{{ ws.label }}" aria-label="Label for {{ ws.key }}"></td>
+              <td><input class="br-input ws-dark" value="{{ ws.color_dark }}" style="width:96px;font-family:var(--font-mono);" aria-label="Dark color for {{ ws.key }}"></td>
+              <td><input class="br-input ws-light" value="{{ ws.color_light }}" style="width:96px;font-family:var(--font-mono);" aria-label="Light color for {{ ws.key }}"></td>
+              <td><input class="br-input ws-order" type="number" value="{{ ws.sort_order }}" style="width:72px;" aria-label="Sort order for {{ ws.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary ws-save-btn" data-ws-save="{{ ws.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">Work Types</h3>
+      <div class="br-table-wrap" style="margin-bottom:16px;">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Est (min)</th><th>SLA (hrs)</th><th>Points (202)</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for wt in (work_types or []) %}
+            <tr data-wt-key="{{ wt.key }}">
+              <td><code>{{ wt.key }}</code></td>
+              <td><input class="br-input wt-label" value="{{ wt.label }}" aria-label="Label for {{ wt.key }}"></td>
+              <td><input class="br-input wt-est" type="number" min="0" value="{{ wt.default_estimate_minutes if wt.default_estimate_minutes is not none else '' }}" style="width:88px;" aria-label="Estimate minutes for {{ wt.key }}"></td>
+              <td><input class="br-input wt-sla" type="number" min="1" value="{{ wt.default_sla_hours if wt.default_sla_hours is not none else '' }}" style="width:80px;" aria-label="SLA hours for {{ wt.key }}"></td>
+              <td><input class="br-input wt-pts" type="number" step="0.01" min="0" value="{{ wt.points }}" style="width:84px;" aria-label="Points for {{ wt.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary wt-save-btn" data-wt-save="{{ wt.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">Subtask Types</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Points (202)</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for st in (subtask_types or []) %}
+            <tr data-st-key="{{ st.key }}">
+              <td><code>{{ st.key }}</code></td>
+              <td><input class="br-input st-label" value="{{ st.label }}" aria-label="Label for {{ st.key }}"></td>
+              <td><input class="br-input st-pts" type="number" step="0.01" min="0" value="{{ st.points }}" style="width:84px;" aria-label="Points for {{ st.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary st-save-btn" data-st-save="{{ st.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
   </div>
 </div>
 {% endblock %}
@@ -430,5 +495,65 @@ document.addEventListener('submit', function (ev) {
       });
   });
 })();
+{% if is_board_v3 and can('production', 'manage_settings') %}
+document.addEventListener('click', function (ev) {
+  var wsBtn = ev.target.closest('[data-ws-save]');
+  if (wsBtn) {
+    var k = wsBtn.dataset.wsSave;
+    var row = wsBtn.closest('tr');
+    window.szFetch('/settings/api/work-statuses/' + encodeURIComponent(k), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: row.querySelector('.ws-label').value.trim(),
+        color_dark: row.querySelector('.ws-dark').value.trim(),
+        color_light: row.querySelector('.ws-light').value.trim(),
+        sort_order: Number(row.querySelector('.ws-order').value || 0)
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast('Status updated');
+      });
+    return;
+  }
+  var wtBtn = ev.target.closest('[data-wt-save]');
+  if (wtBtn) {
+    var wk = wtBtn.dataset.wtSave;
+    var wrow = wtBtn.closest('tr');
+    var estV = wrow.querySelector('.wt-est').value.trim();
+    var slaV = wrow.querySelector('.wt-sla').value.trim();
+    window.szFetch('/settings/api/work-types/' + encodeURIComponent(wk), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: wrow.querySelector('.wt-label').value.trim(),
+        default_estimate_minutes: estV === '' ? null : Number(estV),
+        default_sla_hours: slaV === '' ? null : Number(slaV),
+        points: wrow.querySelector('.wt-pts').value.trim()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast(res.status === 202 ? 'Work type saved; points change queued for approval' : 'Work type saved');
+      });
+    return;
+  }
+  var stBtn = ev.target.closest('[data-st-save]');
+  if (stBtn) {
+    var sk = stBtn.dataset.stSave;
+    var srow = stBtn.closest('tr');
+    window.szFetch('/settings/api/subtask-types/' + encodeURIComponent(sk), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: srow.querySelector('.st-label').value.trim(),
+        points: srow.querySelector('.st-pts').value.trim()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast(res.status === 202 ? 'Subtask type saved; points change queued for approval' : 'Subtask type saved');
+      });
+  }
+});
+{% endif %}
 </script>
 {% endblock %}

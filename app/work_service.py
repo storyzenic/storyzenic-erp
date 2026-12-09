@@ -337,6 +337,13 @@ def ensure_deliverable_checklist_for_round(cur: Any, deliverable_id: int, rev_ro
         if not drow:
             return []
         template_id = drow.get("checklist_template_id")
+        if template_id is None:
+            cur.execute("SELECT work_type_key FROM deliverables WHERE id = %s", (deliverable_id,))
+            wt_row = cur.fetchone()
+            if wt_row and wt_row.get("work_type_key"):
+                cur.execute("SELECT checklist_template_id FROM work_types WHERE key = %s", (wt_row["work_type_key"],))
+                wt = cur.fetchone()
+                template_id = wt["checklist_template_id"] if wt else None
         if template_id is None and drow.get("deliverable_type"):
             cur.execute(
                 "SELECT id FROM checklist_templates WHERE is_active = TRUE AND deliverable_type = %s ORDER BY id LIMIT 1",
@@ -670,25 +677,257 @@ def query_work_items(user: dict[str, Any], filters: dict[str, Any]) -> dict[str,
     return {"items": filtered, "groups": groups, "dependencies": deps}
 
 
-def start_timer(employee_id: int, actor_id: int, *, deliverable_id: int | None = None, internal_task_id: int | None = None, is_billable: bool = True, note: str = "") -> dict[str, Any]:
+def start_timer(
+    employee_id: int,
+    actor_id: int,
+    *,
+    deliverable_id: int | None = None,
+    internal_task_id: int | None = None,
+    subtask_id: int | None = None,
+    is_billable: bool = True,
+    note: str = "",
+) -> dict[str, Any]:
     """Start a single running timer per employee (uq_time_entries_one_running enforces uniqueness under concurrency)."""
     if deliverable_id is not None and internal_task_id is not None:
         raise ValueError("Specify either deliverable_id or internal_task_id, not both")
     try:
         with db_cursor(commit=True) as cur:
+            if subtask_id is not None:
+                cur.execute("SELECT deliverable_id, internal_task_id FROM deliverable_subtasks WHERE id = %s", (subtask_id,))
+                srow = cur.fetchone()
+                if not srow:
+                    raise ValueError("Subtask not found")
+                if deliverable_id is None and srow.get("deliverable_id") is not None:
+                    deliverable_id = int(srow["deliverable_id"])
+                if internal_task_id is None and srow.get("internal_task_id") is not None:
+                    internal_task_id = int(srow["internal_task_id"])
+                if deliverable_id is None:
+                    raise ValueError("Subtask timer requires a parent deliverable")
             cur.execute(
                 """
-                INSERT INTO time_entries (employee_id, deliverable_id, internal_task_id, started_at, ended_at, source, is_billable, note, status, created_by)
-                VALUES (%s, %s, %s, NOW(), NULL, 'timer', %s, %s, 'active', %s)
+                INSERT INTO time_entries
+                    (employee_id, deliverable_id, internal_task_id, subtask_id, started_at, ended_at, source, is_billable, note, status, created_by)
+                VALUES (%s, %s, %s, %s, NOW(), NULL, 'timer', %s, %s, 'active', %s)
                 RETURNING *
                 """,
-                (employee_id, deliverable_id, internal_task_id, bool(is_billable), (note or "")[:500], actor_id),
+                (employee_id, deliverable_id, internal_task_id, subtask_id, bool(is_billable), (note or "")[:500], actor_id),
             )
             row = cur.fetchone()
-            log_audit("timer_started", "time_entry", row["id"], new_data={"employee_id": employee_id, "deliverable_id": deliverable_id, "internal_task_id": internal_task_id}, actor_id=actor_id, cur=cur)
+            log_audit(
+                "timer_started",
+                "time_entry",
+                row["id"],
+                new_data={"employee_id": employee_id, "deliverable_id": deliverable_id, "internal_task_id": internal_task_id, "subtask_id": subtask_id},
+                actor_id=actor_id,
+                cur=cur,
+            )
             return row
     except pg_errors.UniqueViolation as exc:
         raise TimerConflictError("An active timer is already running for this employee") from exc
+
+
+def auto_stop_employee_timer(
+    cur: Any,
+    employee_id: int,
+    actor_id: int | None,
+    *,
+    end_at: datetime | None = None,
+    deliverable_id: int | None = None,
+    auto_stopped: bool = True,
+    reason: str = "auto_stopped",
+) -> dict[str, Any] | None:
+    """Stop active running timer for employee inside caller TX; returns stopped row or None."""
+    if deliverable_id is not None:
+        cur.execute(
+            "SELECT * FROM time_entries WHERE employee_id = %s AND deliverable_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+            (employee_id, deliverable_id),
+        )
+    else:
+        cur.execute(
+            "SELECT * FROM time_entries WHERE employee_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+            (employee_id,),
+        )
+    row = cur.fetchone()
+    if not row:
+        return None
+    target_end = end_at or utc_now()
+    max_end = row["started_at"] + timedelta(hours=16)
+    end_ts = min(target_end, max_end)
+    if end_ts <= row["started_at"]:
+        end_ts = row["started_at"] + timedelta(seconds=1)
+    cur.execute(
+        "UPDATE time_entries SET ended_at = %s, auto_stopped = %s WHERE id = %s RETURNING *",
+        (end_ts, bool(auto_stopped), row["id"]),
+    )
+    stopped = cur.fetchone()
+    if stopped.get("deliverable_id") and stopped.get("duration_seconds"):
+        hrs = (Decimal(int(stopped["duration_seconds"])) / Decimal("3600")).quantize(Decimal("0.01"))
+        cur.execute("UPDATE deliverables SET logged_hours = logged_hours + %s WHERE id = %s", (hrs, stopped["deliverable_id"]))
+    log_audit(
+        "timer_auto_stopped" if auto_stopped else "timer_stopped",
+        "time_entry",
+        stopped["id"],
+        new_data={"reason": reason, "auto_stopped": bool(auto_stopped), "duration_seconds": stopped.get("duration_seconds")},
+        actor_id=actor_id,
+        cur=cur,
+    )
+    return stopped
+
+
+def stop_deliverable_running_timers(cur: Any, deliverable_id: int, actor_id: int | None, *, reason: str = "status_changed") -> list[dict[str, Any]]:
+    """Stop any running timers attached to `deliverable_id` inside caller TX."""
+    cur.execute(
+        "SELECT id, employee_id, started_at FROM time_entries WHERE deliverable_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+        (deliverable_id,),
+    )
+    rows = cur.fetchall()
+    stopped_list: list[dict[str, Any]] = []
+    now_utc = utc_now()
+    for r in rows:
+        max_end = r["started_at"] + timedelta(hours=16)
+        end_ts = min(now_utc, max_end)
+        if end_ts <= r["started_at"]:
+            end_ts = r["started_at"] + timedelta(seconds=1)
+        cur.execute(
+            "UPDATE time_entries SET ended_at = %s, auto_stopped = TRUE WHERE id = %s RETURNING *",
+            (end_ts, r["id"]),
+        )
+        stopped = cur.fetchone()
+        if stopped.get("duration_seconds"):
+            hrs = (Decimal(int(stopped["duration_seconds"])) / Decimal("3600")).quantize(Decimal("0.01"))
+            cur.execute("UPDATE deliverables SET logged_hours = logged_hours + %s WHERE id = %s", (hrs, deliverable_id))
+        log_audit(
+            "timer_auto_stopped",
+            "time_entry",
+            stopped["id"],
+            new_data={"reason": reason, "auto_stopped": True, "duration_seconds": stopped.get("duration_seconds")},
+            actor_id=actor_id,
+            cur=cur,
+        )
+        stopped_list.append(stopped)
+    return stopped_list
+
+
+def auto_start_deliverable_timer(cur: Any, deliverable_id: int, employee_id: int, actor_id: int) -> dict[str, Any]:
+    """Auto-start timer on `deliverable_id` for `employee_id`, stopping any previous running timer on another task."""
+    cur.execute(
+        "SELECT * FROM time_entries WHERE employee_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+        (employee_id,),
+    )
+    existing = cur.fetchone()
+    if existing:
+        if existing.get("deliverable_id") == deliverable_id:
+            return existing
+        auto_stop_employee_timer(cur, employee_id, actor_id, auto_stopped=True, reason="switched_deliverable")
+    cur.execute(
+        """
+        INSERT INTO time_entries (employee_id, deliverable_id, started_at, ended_at, source, is_billable, note, status, created_by)
+        VALUES (%s, %s, NOW(), NULL, 'auto', TRUE, 'Auto-started on active status', 'active', %s)
+        RETURNING *
+        """,
+        (employee_id, deliverable_id, actor_id),
+    )
+    row = cur.fetchone()
+    log_audit(
+        "timer_auto_started",
+        "time_entry",
+        row["id"],
+        new_data={"employee_id": employee_id, "deliverable_id": deliverable_id},
+        actor_id=actor_id,
+        cur=cur,
+    )
+    return row
+
+
+def execute_time_entry_replace(
+    cur: Any,
+    old_entry: dict[str, Any],
+    *,
+    started_at: datetime,
+    ended_at: datetime,
+    deliverable_id: int | None,
+    internal_task_id: int | None,
+    subtask_id: int | None,
+    is_billable: bool,
+    note: str,
+    reason: str,
+    actor_id: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Atomically void `old_entry` and insert replacement row linked by `replaces_entry_id`."""
+    if ended_at <= started_at:
+        raise ValueError("ended_at must be after started_at")
+    if (ended_at - started_at) > timedelta(hours=16):
+        raise ValueError("Time entry cannot exceed 16 hours")
+    if ended_at > utc_now() + timedelta(minutes=2):
+        raise ValueError("Time entry cannot end in the future")
+    if deliverable_id is not None and internal_task_id is not None:
+        raise ValueError("Specify either deliverable_id or internal_task_id, not both")
+    if subtask_id is not None and deliverable_id is None:
+        raise ValueError("subtask_id requires deliverable_id")
+
+    cur.execute(
+        "UPDATE time_entries SET status = 'voided', voided_reason = %s WHERE id = %s AND status = 'active' RETURNING *",
+        (reason[:500], old_entry["id"]),
+    )
+    voided = cur.fetchone()
+    if not voided:
+        raise ValueError("Time entry is already voided")
+
+    if voided.get("deliverable_id") and voided.get("duration_seconds"):
+        old_hrs = (Decimal(int(voided["duration_seconds"])) / Decimal("3600")).quantize(Decimal("0.01"))
+        cur.execute("UPDATE deliverables SET logged_hours = GREATEST(0, logged_hours - %s) WHERE id = %s", (old_hrs, voided["deliverable_id"]))
+
+    src = old_entry.get("source") if old_entry.get("source") in ("timer", "manual", "auto") else "manual"
+    cur.execute(
+        """
+        INSERT INTO time_entries
+            (employee_id, deliverable_id, internal_task_id, subtask_id, started_at, ended_at,
+             source, is_billable, note, status, replaces_entry_id, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s)
+        RETURNING *
+        """,
+        (
+            old_entry["employee_id"],
+            deliverable_id,
+            internal_task_id,
+            subtask_id,
+            started_at,
+            ended_at,
+            src,
+            bool(is_billable),
+            (note or "")[:500],
+            old_entry["id"],
+            actor_id,
+        ),
+    )
+    replaced = cur.fetchone()
+    if deliverable_id and replaced.get("duration_seconds"):
+        new_hrs = (Decimal(int(replaced["duration_seconds"])) / Decimal("3600")).quantize(Decimal("0.01"))
+        cur.execute("UPDATE deliverables SET logged_hours = logged_hours + %s WHERE id = %s", (new_hrs, deliverable_id))
+
+    log_audit(
+        "time_entry_edited",
+        "time_entry",
+        replaced["id"],
+        old_data={
+            "id": old_entry["id"],
+            "started_at": old_entry["started_at"].isoformat(),
+            "ended_at": old_entry["ended_at"].isoformat() if old_entry.get("ended_at") else None,
+            "is_billable": old_entry.get("is_billable"),
+            "note": old_entry.get("note"),
+        },
+        new_data={
+            "id": replaced["id"],
+            "replaces_entry_id": old_entry["id"],
+            "started_at": started_at.isoformat(),
+            "ended_at": ended_at.isoformat(),
+            "is_billable": bool(is_billable),
+            "reason": reason,
+        },
+        actor_id=actor_id,
+        cur=cur,
+    )
+    return voided, replaced
 
 
 def stop_timer(employee_id: int, actor_id: int, *, entry_id: int | None = None, note: str | None = None) -> dict[str, Any]:
@@ -733,6 +972,7 @@ def create_manual_time_entry(
     *,
     deliverable_id: int | None = None,
     internal_task_id: int | None = None,
+    subtask_id: int | None = None,
     is_billable: bool = True,
     note: str = "",
 ) -> dict[str, Any]:
@@ -743,19 +983,31 @@ def create_manual_time_entry(
     if ended_at > utc_now() + timedelta(minutes=2):
         raise ValueError("Time entry cannot end in the future")
     with db_cursor(commit=True) as cur:
+        if subtask_id is not None:
+            cur.execute("SELECT deliverable_id, internal_task_id FROM deliverable_subtasks WHERE id = %s", (subtask_id,))
+            srow = cur.fetchone()
+            if not srow:
+                raise ValueError("Subtask not found")
+            if deliverable_id is None and srow.get("deliverable_id") is not None:
+                deliverable_id = int(srow["deliverable_id"])
+            if internal_task_id is None and srow.get("internal_task_id") is not None:
+                internal_task_id = int(srow["internal_task_id"])
+            if deliverable_id is None:
+                raise ValueError("Subtask time entry requires a parent deliverable")
         cur.execute(
             """
-            INSERT INTO time_entries (employee_id, deliverable_id, internal_task_id, started_at, ended_at, source, is_billable, note, status, created_by)
-            VALUES (%s, %s, %s, %s, %s, 'manual', %s, %s, 'active', %s)
+            INSERT INTO time_entries
+                (employee_id, deliverable_id, internal_task_id, subtask_id, started_at, ended_at, source, is_billable, note, status, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, 'manual', %s, %s, 'active', %s)
             RETURNING *
             """,
-            (employee_id, deliverable_id, internal_task_id, started_at, ended_at, bool(is_billable), (note or "")[:500], actor_id),
+            (employee_id, deliverable_id, internal_task_id, subtask_id, started_at, ended_at, bool(is_billable), (note or "")[:500], actor_id),
         )
         row = cur.fetchone()
         if deliverable_id and row.get("duration_seconds"):
             hrs = (Decimal(int(row["duration_seconds"])) / Decimal("3600")).quantize(Decimal("0.01"))
             cur.execute("UPDATE deliverables SET logged_hours = logged_hours + %s WHERE id = %s", (hrs, deliverable_id))
-        log_audit("time_entry_manual", "time_entry", row["id"], new_data={"duration_seconds": row.get("duration_seconds")}, actor_id=actor_id, cur=cur)
+        log_audit("time_entry_manual", "time_entry", row["id"], new_data={"duration_seconds": row.get("duration_seconds"), "subtask_id": subtask_id}, actor_id=actor_id, cur=cur)
         return row
 
 
@@ -895,7 +1147,7 @@ def run_time_entry_guard() -> dict[str, Any]:
         rows = cur.fetchall()
         for r in rows:
             end_ts = r["started_at"] + timedelta(hours=12)
-            cur.execute("UPDATE time_entries SET ended_at = %s WHERE id = %s", (end_ts, r["id"]))
+            cur.execute("UPDATE time_entries SET ended_at = %s, auto_stopped = TRUE WHERE id = %s", (end_ts, r["id"]))
             if r.get("deliverable_id"):
                 cur.execute("UPDATE deliverables SET logged_hours = logged_hours + 12.00 WHERE id = %s", (r["deliverable_id"],))
             stopped_cnt += 1
@@ -909,3 +1161,52 @@ def run_time_entry_guard() -> dict[str, Any]:
                     (r["user_id"], "Your Timer Was Auto-Stopped", "Running timer exceeded 12 hours and was automatically stopped."),
                 )
     return {"stopped": stopped_cnt}
+
+
+def run_running_timer_nudges(now_utc: datetime | None = None) -> int:
+    """Worker job: at 19:00 and 21:00 Asia/Dhaka, nudge employees with a still-running timer (idempotent per slot)."""
+    now = now_utc or utc_now()
+    local_dt = now.astimezone(DHAKA)
+    if local_dt.hour >= 21:
+        slot = "21:00"
+    elif local_dt.hour >= 19:
+        slot = "19:00"
+    else:
+        return 0
+
+    day_iso = local_dt.date().isoformat()
+    sent = 0
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            SELECT te.id, te.started_at, e.user_id, e.full_name
+            FROM time_entries te
+            JOIN employees e ON e.id = te.employee_id
+            WHERE te.ended_at IS NULL AND te.status = 'active'
+              AND e.user_id IS NOT NULL AND te.started_at <= %s
+            """,
+            (now,),
+        )
+        rows = cur.fetchall()
+        for r in rows:
+            nudge_link = f"/time?timer={r['id']}&nudge={day_iso}-{slot}"
+            cur.execute(
+                "SELECT 1 FROM notifications WHERE user_id = %s AND link = %s LIMIT 1",
+                (r["user_id"], nudge_link),
+            )
+            if cur.fetchone():
+                continue
+            cur.execute(
+                """
+                INSERT INTO notifications (user_id, title, body, link, severity)
+                VALUES (%s, %s, %s, %s, 'warn')
+                """,
+                (
+                    r["user_id"],
+                    f"Timer still running ({slot})",
+                    "Still working? This counts toward overtime.",
+                    nudge_link,
+                ),
+            )
+            sent += 1
+    return sent

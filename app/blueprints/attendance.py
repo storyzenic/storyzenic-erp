@@ -187,6 +187,38 @@ def _setting_int(module: str, key: str, fallback: int) -> int:
         return fallback
 
 
+def _stop_timer_on_checkout_event(cur, employee_id: int, work_date: date, fallback_out_utc: datetime | None = None, actor_id: int | None = None) -> None:
+    """Stop any running timer when an attendance check_out occurs after timer start (spec 03 §3.7)."""
+    cur.execute(
+        "SELECT id, started_at FROM time_entries WHERE employee_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+        (employee_id,),
+    )
+    active = cur.fetchone()
+    if not active:
+        return
+    cur.execute(
+        """
+        SELECT are.occurred_at_utc
+        FROM attendance_raw_events are
+        JOIN attendance_channel_identities aci
+          ON aci.channel_id = are.channel_id AND aci.external_subject = are.external_subject AND aci.is_active = TRUE
+        WHERE aci.employee_id = %s
+          AND are.event_kind = 'check_out'
+          AND are.occurred_at_utc > %s
+          AND (are.occurred_at_utc AT TIME ZONE 'Asia/Dhaka')::date = %s
+        ORDER BY are.occurred_at_utc ASC
+        LIMIT 1
+        """,
+        (employee_id, active["started_at"], work_date),
+    )
+    ev = cur.fetchone()
+    out_ts = ev["occurred_at_utc"] if ev else fallback_out_utc
+    if out_ts and out_ts > active["started_at"]:
+        from app.work_service import auto_stop_employee_timer
+
+        auto_stop_employee_timer(cur, employee_id, actor_id, end_at=out_ts, auto_stopped=True, reason="attendance_check_out")
+
+
 def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: ZoneInfo | None = None) -> dict:
     """Compute daily attendance from raw_punches/channels and approved corrections using shift rules.
 
@@ -196,7 +228,9 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
 
     mode = attendance_engine_mode()
     if mode == "v2":
-        return reconcile_day(cur, employee_id, work_date, shift_tz=shift_tz, write_db=True)
+        res = reconcile_day(cur, employee_id, work_date, shift_tz=shift_tz, write_db=True)
+        _stop_timer_on_checkout_event(cur, employee_id, work_date, fallback_out_utc=res.get("last_out_utc") if res else None)
+        return res
 
     biz_tz = _business_tz()
     cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (employee_id, work_date.toordinal()))
@@ -362,6 +396,7 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
         (employee_id, work_date, shift["id"] if shift else None, first_in, last_out, worked_min, ot_min, late_min, status, src),
     )
     row = cur.fetchone()
+    _stop_timer_on_checkout_event(cur, employee_id, work_date)
     if mode == "shadow" and row:
         try:
             shadow_compare_day(cur, employee_id, work_date, row)
@@ -1916,6 +1951,10 @@ def api_v2_web_check():
         ev = cur.fetchone()
         cur.execute("UPDATE attendance_channels SET last_event_at = NOW(), health_status = 'healthy', last_health_at = NOW() WHERE id = %s", (chan["id"],))
         day_row = recompute_attendance_day(cur, emp["id"], work_date)
+        if kind == "check_out":
+            from app.work_service import auto_stop_employee_timer
+
+            auto_stop_employee_timer(cur, emp["id"], g.current_user["id"], end_at=now_utc, auto_stopped=True, reason="web_check_out")
         log_audit("web_attendance_check", "attendance_raw_event", ev["id"], new_data={"kind": kind, "work_date": work_date.isoformat()}, cur=cur)
 
     lang = emp.get("preferred_language") or "en"

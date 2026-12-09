@@ -290,6 +290,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.context_processor
     def inject_globals():
+        from app.board_v3 import board_status_model, is_board_v3
         from app.quick_wins import quick_wins_enabled
         from app.rbac import get_user_nav_items, has_permission, is_superadmin_user
 
@@ -306,6 +307,9 @@ def create_app(test_config: dict | None = None) -> Flask:
             "nav_modules": (lambda: get_user_nav_items(user) if user else []),
             # ERP v3 Phase 0 UI (grouped nav, palette, edit controls); False renders every page exactly as v2.
             "quick_wins_v3": quick_wins_enabled(),
+            # ERP v3 Phase 1 Board v3 flag (legacy|v3, default legacy).
+            "board_status_model": board_status_model(),
+            "is_board_v3": is_board_v3(),
         }
 
     def _wants_json() -> bool:

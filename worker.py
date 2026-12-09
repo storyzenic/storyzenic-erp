@@ -34,7 +34,7 @@ from app.logging_config import configure_logging
 from app.outreach_engine import run_mailbox_sync, run_outreach_dns_checks, run_outreach_sender
 from app.settings_engine import get_setting
 from app.utils import UTC_TZ, d2, today_dhaka, utc_now
-from app.work_service import run_time_entry_guard
+from app.work_service import run_running_timer_nudges, run_time_entry_guard
 from app.ai_center import run_ai_jobs
 
 load_dotenv()
@@ -52,20 +52,22 @@ def run_sla_check() -> dict[str, int]:
 
     rows = query_all(
         """
-        SELECT d.id, d.title, d.stage, d.sla_status, d.footage_received_at, d.due_at, d.sla_hours,
+        SELECT d.id, d.title, d.stage, d.status, d.sla_status, d.footage_received_at, d.due_at, d.sla_hours,
                d.sla_paused_at, COALESCE(d.sla_paused_seconds, 0) AS sla_paused_seconds, p.pm_id
         FROM deliverables d
         JOIN projects p ON p.id = d.project_id
         WHERE d.stage <> 'final_delivery'
+          AND d.status NOT IN ('completed', 'rejected', 'awaiting_assets')
         """
     )
 
     with db_cursor(commit=True) as cur:
         for r in rows:
-            # RecReview Dual-Deadline SLA Pause: never penalize studio SLA while blocked on client_review
+            # RecReview Dual-Deadline SLA Pause: never penalize studio SLA while blocked on client/hold
             paused_sec = float(r["sla_paused_seconds"] or 0)
             active_wait_sec = 0.0
-            if r["stage"] == "client_review" and r["sla_paused_at"]:
+            is_paused = bool(r["sla_paused_at"] and (r["stage"] == "client_review" or r.get("status") in ("delivered", "on_hold")))
+            if is_paused:
                 active_wait_sec = max(0.0, (now - r["sla_paused_at"]).total_seconds())
             effective_due = r["due_at"] + timedelta(seconds=active_wait_sec)
             total_sec = max(1.0, (effective_due - r["footage_received_at"]).total_seconds() - paused_sec - active_wait_sec)
@@ -73,7 +75,7 @@ def run_sla_check() -> dict[str, int]:
             ratio = elapsed_sec / total_sec
             new_status = r["sla_status"]
 
-            if r["stage"] == "client_review" and r["sla_paused_at"]:
+            if is_paused:
                 new_status = "on_track" if ratio < warn_ratio else r["sla_status"]
             elif ratio >= over_ratio:
                 new_status = "overdue"
@@ -892,6 +894,7 @@ def run_once() -> "TickResult | bool":
         pay_auto = step("payroll_autodraft", run_payroll_autodraft)
         pay_hold = step("payout_hold_escalation", run_payout_hold_escalation)
         t_guard = step("time_entry_guard", run_time_entry_guard)
+        t_nudges = step("running_timer_nudges", run_running_timer_nudges)
         auto_time = step("automation_time_triggers", run_automation_time_triggers)
         subs = step("subscription_alerts", run_subscription_alerts)
         rets = step("monthly_retainer_drafts", run_monthly_retainer_drafts)
@@ -918,8 +921,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

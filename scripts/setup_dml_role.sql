@@ -45,7 +45,10 @@ SELECT format('REVOKE CREATE ON SCHEMA public FROM PUBLIC') \gexec
 SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_role') \gexec
 -- Generic DML grants also cover tables added later without their own GRANT line (for example 051 `assignment_rules`,
--- whose `last_assigned_user_id` the worker and the website intake update); tests/test_v3_phase0_migration.py checks it.
+-- whose `last_assigned_user_id` the worker and the website intake update, and Phase 1 052-054 tables `work_statuses`,
+-- `status_transition_rules`, `tags`, `deliverable_tags`, `internal_task_tags`, `work_types`, `subtask_types`,
+-- `timesheet_weeks`, `employee_capacity`, `capacity_overrides`). Tables guarded by `trg_%_no_delete` (including
+-- `time_entries` from 048 and `timesheet_weeks` from 054) have DELETE/TRUNCATE revoked below.
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'app_role') \gexec

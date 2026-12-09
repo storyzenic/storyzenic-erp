@@ -1,14 +1,19 @@
 """Dynamic Module Settings & Custom Fields API blueprint."""
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import re
 
 from flask import Blueprint, g, jsonify, request
 
 from app.approvals import create_approval_request
-from app.db import query_one
+from app.audit import log_audit
+from app.board_v3 import load_board_reference_data
+from app.db import db_cursor, query_all, query_one
+from app.edit_framework import jsonable
 from app.entity_access import can_access_entity
-from app.rbac import has_permission, is_superadmin_user, require_login
+from app.rbac import has_permission, is_superadmin_user, require_login, require_module
+from app.safe_input import bounded_int, clean_text
 from app.settings_engine import (
     MODULE_DEFAULTS,
     can_read_module_settings,
@@ -190,3 +195,155 @@ def api_entity_custom_values(entity_type: str, entity_id: int):
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "values": vals})
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 1: Work statuses, work types & subtask types settings endpoints
+# ---------------------------------------------------------------------------
+
+_WORK_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+@settings_bp.route("/settings/api/work-config", methods=["GET"])
+@require_module("production", "view")
+def api_get_work_config():
+    refs = load_board_reference_data(active_only=False)
+    rules = query_all("SELECT role_code, from_status, to_status FROM status_transition_rules ORDER BY role_code, from_status, to_status")
+    return jsonify({"ok": True, **refs, "transition_rules": rules})
+
+
+@settings_bp.route("/settings/api/work-statuses/<key>", methods=["PATCH"])
+@require_module("production", "manage_settings")
+def api_update_work_status(key: str):
+    row = query_one("SELECT * FROM work_statuses WHERE key = %s", (key,))
+    if not row:
+        return jsonify({"error": "Work status not found"}), 404
+    data = get_json_object()
+    label = clean_text(data["label"], 60, keep_newlines=False) if "label" in data else row["label"]
+    if not label:
+        return jsonify({"error": "label must not be empty"}), 400
+    c_dark = str(data.get("color_dark") or row["color_dark"]).strip()
+    c_light = str(data.get("color_light") or row["color_light"]).strip()
+    if not (_WORK_HEX_RE.fullmatch(c_dark) and _WORK_HEX_RE.fullmatch(c_light)):
+        return jsonify({"error": "color_dark and color_light must be 6-digit hex colors"}), 400
+    sort_order = bounded_int(data["sort_order"], 0, 10000) if "sort_order" in data and data["sort_order"] is not None else row["sort_order"]
+    is_active = bool(data["is_active"]) if "is_active" in data else bool(row["is_active"])
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE work_statuses
+            SET label = %s, color_dark = %s, color_light = %s, sort_order = %s, is_active = %s, updated_at = NOW()
+            WHERE key = %s
+            RETURNING *
+            """,
+            (label, c_dark, c_light, sort_order, is_active, key),
+        )
+        updated = cur.fetchone()
+        log_audit("work_status_updated", "work_status", key, old_data=jsonable(row), new_data=jsonable(updated), cur=cur)
+    return jsonify({"ok": True, "work_status": updated})
+
+
+@settings_bp.route("/settings/api/work-types/<key>", methods=["PATCH"])
+@require_module("production", "manage_settings")
+def api_update_work_type(key: str):
+    row = query_one("SELECT * FROM work_types WHERE key = %s", (key,))
+    if not row:
+        return jsonify({"error": "Work type not found"}), 404
+    data = get_json_object()
+    label = clean_text(data["label"], 80, keep_newlines=False) if "label" in data else row["label"]
+    if not label:
+        return jsonify({"error": "label must not be empty"}), 400
+    est_min = bounded_int(data["default_estimate_minutes"], 0, 100_000) if ("default_estimate_minutes" in data and data["default_estimate_minutes"] is not None) else (None if "default_estimate_minutes" in data else row.get("default_estimate_minutes"))
+    sla_hrs = bounded_int(data["default_sla_hours"], 1, 24 * 365) if ("default_sla_hours" in data and data["default_sla_hours"] is not None) else (None if "default_sla_hours" in data else row.get("default_sla_hours"))
+    tpl_id = bounded_int(data["checklist_template_id"], 1, 2**31 - 1) if ("checklist_template_id" in data and data["checklist_template_id"] is not None) else (None if "checklist_template_id" in data else row.get("checklist_template_id"))
+    is_active = bool(data["is_active"]) if "is_active" in data else bool(row["is_active"])
+
+    pending_id = None
+    if "points" in data and data["points"] is not None:
+        try:
+            new_pts = Decimal(str(data["points"]).strip()).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            return jsonify({"error": "points must be numeric"}), 400
+        if new_pts < Decimal("0") or new_pts > Decimal("1000"):
+            return jsonify({"error": "points must be between 0 and 1000"}), 400
+        if new_pts != Decimal(str(row["points"])).quantize(Decimal("0.01")):
+            pending_id = create_approval_request(
+                entity_type="work_type_points",
+                entity_id=None,
+                action_type="setting_change",
+                payload={"key": key, "points": str(new_pts)},
+                reason=clean_text(data.get("reason") or f"Change points for work type '{key}' to {new_pts}", 500),
+                creator_id=g.current_user["id"],
+            )
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE work_types
+            SET label = %s, default_estimate_minutes = %s, default_sla_hours = %s,
+                checklist_template_id = %s, is_active = %s, updated_at = NOW()
+            WHERE key = %s
+            RETURNING *
+            """,
+            (label, est_min, sla_hrs, tpl_id, is_active, key),
+        )
+        updated = cur.fetchone()
+        log_audit("work_type_updated", "work_type", key, old_data=jsonable(row), new_data=jsonable(updated), cur=cur)
+
+    body = {"ok": True, "work_type": updated}
+    if pending_id is not None:
+        body["pending_approval_id"] = pending_id
+        return jsonify(body), 202
+    return jsonify(body)
+
+
+@settings_bp.route("/settings/api/subtask-types/<key>", methods=["PATCH"])
+@require_module("production", "manage_settings")
+def api_update_subtask_type(key: str):
+    row = query_one("SELECT * FROM subtask_types WHERE key = %s", (key,))
+    if not row:
+        return jsonify({"error": "Subtask type not found"}), 404
+    data = get_json_object()
+    label = clean_text(data["label"], 80, keep_newlines=False) if "label" in data else row["label"]
+    if not label:
+        return jsonify({"error": "label must not be empty"}), 400
+    sort_order = bounded_int(data["sort_order"], 0, 10000) if "sort_order" in data and data["sort_order"] is not None else row["sort_order"]
+    is_active = bool(data["is_active"]) if "is_active" in data else bool(row["is_active"])
+
+    pending_id = None
+    if "points" in data and data["points"] is not None:
+        try:
+            new_pts = Decimal(str(data["points"]).strip()).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            return jsonify({"error": "points must be numeric"}), 400
+        if new_pts < Decimal("0") or new_pts > Decimal("1000"):
+            return jsonify({"error": "points must be between 0 and 1000"}), 400
+        if new_pts != Decimal(str(row["points"])).quantize(Decimal("0.01")):
+            pending_id = create_approval_request(
+                entity_type="subtask_type_points",
+                entity_id=None,
+                action_type="setting_change",
+                payload={"key": key, "points": str(new_pts)},
+                reason=clean_text(data.get("reason") or f"Change points for subtask type '{key}' to {new_pts}", 500),
+                creator_id=g.current_user["id"],
+            )
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE subtask_types
+            SET label = %s, sort_order = %s, is_active = %s, updated_at = NOW()
+            WHERE key = %s
+            RETURNING *
+            """,
+            (label, sort_order, is_active, key),
+        )
+        updated = cur.fetchone()
+        log_audit("subtask_type_updated", "subtask_type", key, old_data=jsonable(row), new_data=jsonable(updated), cur=cur)
+
+    body = {"ok": True, "subtask_type": updated}
+    if pending_id is not None:
+        body["pending_approval_id"] = pending_id
+        return jsonify(body), 202
+    return jsonify(body)

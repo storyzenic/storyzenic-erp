@@ -80,6 +80,9 @@ APPROVAL_ENTITY_MODULE = {
     "subscription_change": "subscriptions",
     "hr_policy_version": "payroll",
     "attendance_channel": "attendance",
+    "time_entry_edit": "time",
+    "work_type_points": "production",
+    "subtask_type_points": "people",
 }
 
 
@@ -865,6 +868,44 @@ def _apply_approved_payload(cur: Any, approval: dict[str, Any], approver_id: int
         from app.attendance_engine import apply_approved_channel_change
 
         apply_approved_channel_change(cur, eid, payload, approver_id, approval["id"])
+    elif etype == "time_entry_edit" and eid:
+        from datetime import datetime
+        from app.work_service import execute_time_entry_replace
+
+        cur.execute("SELECT * FROM time_entries WHERE id = %s FOR UPDATE", (eid,))
+        old_entry = cur.fetchone()
+        if not old_entry or old_entry["status"] != "active" or old_entry["ended_at"] is None:
+            raise ValueError("Target time entry is no longer active or editable")
+        forbid_beneficiary_approval(cur, old_entry["employee_id"], approver_id, "a time entry edit")
+        st = datetime.fromisoformat(str(payload["started_at"]))
+        en = datetime.fromisoformat(str(payload["ended_at"]))
+        execute_time_entry_replace(
+            cur,
+            old_entry,
+            started_at=st,
+            ended_at=en,
+            deliverable_id=payload.get("deliverable_id"),
+            internal_task_id=payload.get("internal_task_id"),
+            subtask_id=payload.get("subtask_id"),
+            is_billable=bool(payload.get("is_billable", True)),
+            note=str(payload.get("note") or ""),
+            reason=str(approval.get("reason") or payload.get("reason") or "Approved time entry edit"),
+            actor_id=approver_id,
+        )
+    elif etype == "work_type_points":
+        from decimal import Decimal
+
+        _require_owner_in_pair(cur, approval, approver_id, "Work type points changes")
+        wt_key = str(payload.get("key") or "")
+        pts = Decimal(str(payload.get("points")))
+        cur.execute("UPDATE work_types SET points = %s, updated_at = NOW() WHERE key = %s", (pts, wt_key))
+    elif etype == "subtask_type_points":
+        from decimal import Decimal
+
+        _require_owner_in_pair(cur, approval, approver_id, "Subtask type points changes")
+        st_key = str(payload.get("key") or "")
+        pts = Decimal(str(payload.get("points")))
+        cur.execute("UPDATE subtask_types SET points = %s, updated_at = NOW() WHERE key = %s", (pts, st_key))
     else:
         raise ValueError(f"No apply handler for approval entity_type '{etype}'")
 

@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from app.audit import log_audit
 from app.auth import require_recent_auth
+from app.board_v3 import load_board_reference_data
 from app.db import db_cursor, query_all, query_one
 from app.permissions import (
     archive_role,
@@ -103,6 +104,7 @@ def settings_home():
         v3_roles = []
         v3_staff_users = []
 
+    v3_refs = load_board_reference_data(active_only=False)
     return render_template(
         "settings.html",
         active_tab=tab,
@@ -123,6 +125,7 @@ def settings_home():
         hr_pending_approvals=hr_pending_approvals,
         v3_roles=v3_roles,
         v3_staff_users=v3_staff_users,
+        **v3_refs,
     )
 
 
