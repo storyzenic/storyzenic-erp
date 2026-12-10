@@ -1,0 +1,285 @@
+{% extends "base.html" %}
+{% set p = detail.person %}
+{% block title %}{{ p.full_name }} — CRM Person{% endblock %}
+{% block page_title %}{{ p.full_name|upper }}{% endblock %}
+{% block page_sub %}CRM CONTACT · {{ (p.role_title or 'CONTACT')|upper }}{% endblock %}
+{% block back_url %}/crm/people{% endblock %}
+
+{% block content %}
+{% if is_crm_v3 and record_v3 %}
+<div id="sz-c3-record-root" data-kind="person" data-record-id="{{ p.id }}">
+  <div class="sz-c3-record-head">
+    <div>
+      <strong style="font-size:15px;">{{ p.full_name }}</strong>
+      {% if p.role_title %}<span class="br-badge">{{ p.role_title }}</span>{% endif %}
+      <span class="br-badge">{{ p.consent_basis }}</span>
+    </div>
+    <div class="sz-c3-quick-actions">
+      {% if can('crm', 'edit') %}
+      <button type="button" class="br-btn" id="c3-qa-log-call">Log call</button>
+      {% endif %}
+      <button type="button" class="br-btn" id="c3-qa-copy-booking">Copy booking link</button>
+      {% if can('outreach', 'create') or can('ai', 'create') %}
+      <button type="button" class="br-btn" id="c3-qa-draft-email">Draft email</button>
+      {% endif %}
+      {% if can('crm', 'create') %}
+      <button type="button" class="br-btn" id="c3-qa-create-proposal">Create proposal</button>
+      {% endif %}
+      {% if can('production', 'create') %}
+      <button type="button" class="br-btn br-btn-primary" id="c3-qa-add-task">Add task</button>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="sz-c3-record-grid">
+    <!-- Left Column: Inline Editable Attributes & Email Intelligence -->
+    <div class="br-card sz-c3-col-panel">
+      <h2 style="margin:0;font-size:14px;">Attributes</h2>
+      <form id="c3-record-patch-form" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="sz-c3-inline-field">
+          <label for="c3-p-name">Full Name</label>
+          <input id="c3-p-name" name="full_name" value="{{ p.full_name }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-p-email">Email</label>
+          <input id="c3-p-email" name="email" value="{{ p.email or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-p-role">Role Title</label>
+          <input id="c3-p-role" name="role_title" value="{{ p.role_title or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-p-phone">Phone</label>
+          <input id="c3-p-phone" name="phone" value="{{ p.phone or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-p-consent">Consent Basis</label>
+          <select id="c3-p-consent" name="consent_basis" class="br-input">
+            {% for cb in ('legitimate_interest', 'consent', 'contract', 'none') %}
+            <option value="{{ cb }}" {{ 'selected' if cb == p.consent_basis }}>{{ cb|replace('_', ' ') }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if can('crm', 'edit') %}
+        <button type="submit" class="br-btn br-btn-primary">Save Fields</button>
+        {% endif %}
+        <div id="c3-record-patch-status" style="font-size:12px;color:var(--text-secondary);" aria-live="polite"></div>
+      </form>
+
+      {% if record_v3.email_intelligence %}
+      <hr style="border:none;border-top:1px solid var(--border-subtle);margin:4px 0;">
+      <h3 style="margin:0;font-size:13px;">Email Intelligence</h3>
+      <div style="font-size:12px;display:flex;flex-direction:column;gap:4px;">
+        <div><span style="color:var(--text-secondary);">Last contact:</span> <strong>{{ record_v3.email_intelligence.last_contact_at[:10] if record_v3.email_intelligence.last_contact_at else 'Never' }}</strong></div>
+        <div><span style="color:var(--text-secondary);">Messages:</span> <strong class="sz-c3-num">{{ record_v3.email_intelligence.email_count }}</strong>
+          {% if record_v3.email_intelligence.latest_reply_category %}<span class="br-badge">{{ record_v3.email_intelligence.latest_reply_category }}</span>{% endif %}
+        </div>
+        <div><span style="color:var(--text-secondary);">Suggested next:</span> {{ record_v3.email_intelligence.suggested_next_action }}</div>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Center Column: Unified Activity Stream + Email Threads -->
+    <div class="br-card sz-c3-col-panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;font-size:14px;">Activity Stream</h2>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;" role="tablist" aria-label="Activity stream filter">
+          <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary c3-stream-tab" data-kind="all" style="padding:3px 9px;font-size:11.5px;">All</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="call" style="padding:3px 9px;font-size:11.5px;">Calls</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="email" style="padding:3px 9px;font-size:11.5px;">Emails</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="meeting" style="padding:3px 9px;font-size:11.5px;">Meetings</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="note" style="padding:3px 9px;font-size:11.5px;">Notes</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="stage" style="padding:3px 9px;font-size:11.5px;">Stage</button>
+        </div>
+      </div>
+
+      <div id="c3-record-stream" class="sz-c3-stream-list">
+        {% for ev in record_v3.activity_stream %}
+        <div class="sz-c3-stream-item" data-kind="{{ ev.kind }}">
+          <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+            <strong>{{ ev.title }}</strong>
+            <span class="sz-c3-num" style="color:var(--text-secondary);">{{ ev.ts.strftime('%Y-%m-%d %H:%M') if ev.ts and ev.ts is not string else (ev.ts or '')[:16] }}</span>
+          </div>
+          {% if ev.detail %}<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">{{ ev.detail }}</div>{% endif %}
+        </div>
+        {% else %}
+        <div style="font-size:13px;color:var(--text-secondary);">No activity recorded yet.</div>
+        {% endfor %}
+      </div>
+
+      {% if detail.threads %}
+      <div>
+        <h3 style="margin:6px 0;font-size:13px;">Email Threads ({{ detail.threads|length }})</h3>
+        {% for th in detail.threads %}
+        <div class="sz-c3-related-row" style="margin-bottom:4px;">
+          <a href="/outreach/inbox?thread_id={{ th.id }}" style="font-weight:600;">{{ th.subject or '(no subject)' }}</a>
+          {% if th.category %}<span class="br-badge">{{ th.category }}</span>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if can('crm', 'edit') %}
+      <form id="c3-record-note-form" style="display:flex;gap:8px;">
+        <input id="c3-record-note-in" name="body" class="br-input" aria-label="Write a note" placeholder="Write a note on {{ p.full_name }}..." required>
+        <button type="submit" class="br-btn">Post Note</button>
+      </form>
+      {% endif %}
+    </div>
+
+    <!-- Right Column: Related Records -->
+    <div class="br-card sz-c3-col-panel">
+      <div>
+        <h3 style="margin:0 0 6px;font-size:13px;">Organizations ({{ record_v3.related.organizations|length }})</h3>
+        <div class="sz-c3-related-list">
+          {% for o in record_v3.related.organizations %}
+          <div class="sz-c3-related-row">
+            <a href="/crm/organizations/{{ o.id }}" style="font-weight:600;">{{ o.name }}</a>
+            <span class="br-badge">{{ o.lifecycle|replace('_', ' ') }}</span>
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No organizations linked.</div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div>
+        <h3 style="margin:0 0 6px;font-size:13px;">Deals ({{ record_v3.related.deals|length }})</h3>
+        <div class="sz-c3-related-list">
+          {% for l in record_v3.related.deals %}
+          <div class="sz-c3-related-row">
+            <a href="/crm/pipeline">{{ l.lead_name }}</a>
+            <span class="br-badge">{{ l.stage }}</span>
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No linked deals.</div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div>
+        <h3 style="margin:0 0 6px;font-size:13px;">Proposals ({{ record_v3.related.proposals|length }})</h3>
+        <div class="sz-c3-related-list">
+          {% for pr in record_v3.related.proposals %}
+          <div class="sz-c3-related-row">
+            <span>{{ pr.title }}</span>
+            <span class="br-badge">{{ pr.status }}</span>
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No proposals.</div>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shared Quick Action Modal -->
+  <div class="sz-c3-modal-backdrop" id="c3-quick-action-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-qa-modal-title">
+    <div class="sz-c3-modal-card">
+      <h3 id="c3-qa-modal-title" style="margin:0;">Action</h3>
+      <div id="c3-qa-modal-err" style="font-size:12px;color:var(--st-danger);" aria-live="polite"></div>
+      <div id="c3-qa-modal-body"></div>
+    </div>
+  </div>
+
+  <script type="application/json" id="c3-record-bootstrap" nonce="{{ csp_nonce }}">{{ record_v3|tojson }}</script>
+</div>
+{% else %}
+<style nonce="{{ csp_nonce }}">
+.sz-attio-grid { display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
+@media (max-width: 980px) { .sz-attio-grid { grid-template-columns: 1fr; } }
+</style>
+
+<div class="sz-attio-grid">
+  <div class="br-card">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Attributes</h2>
+    <form id="person-attr-form" style="display:flex;flex-direction:column;gap:8px;">
+      <div>
+        <label for="p-attr-name" style="font-size:11px;color:var(--text-secondary);">Full Name</label>
+        <input id="p-attr-name" name="full_name" value="{{ p.full_name }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-email" style="font-size:11px;color:var(--text-secondary);">Email</label>
+        <input id="p-attr-email" name="email" value="{{ p.email }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-role" style="font-size:11px;color:var(--text-secondary);">Role Title</label>
+        <input id="p-attr-role" name="role_title" value="{{ p.role_title }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-phone" style="font-size:11px;color:var(--text-secondary);">Phone</label>
+        <input id="p-attr-phone" name="phone" value="{{ p.phone }}" class="br-input">
+      </div>
+      <div>
+        <label for="p-attr-consent" style="font-size:11px;color:var(--text-secondary);">Consent Basis</label>
+        <select id="p-attr-consent" name="consent_basis" class="br-input">
+          {% for cb in ('legitimate_interest', 'consent', 'contract', 'none') %}
+          <option value="{{ cb }}" {{ 'selected' if cb == p.consent_basis }}>{{ cb|replace('_', ' ') }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% if can('crm', 'edit') %}
+      <button type="submit" class="br-btn br-btn-primary">Save</button>
+      {% endif %}
+      <div id="p-attr-status" style="font-size:11px;color:var(--text-secondary);" aria-live="polite"></div>
+    </form>
+  </div>
+
+  <div class="br-card">
+    <h2 style="margin:0 0 10px 0;font-size:14px;">Email Threads ({{ detail.threads|length }})</h2>
+    {% for th in detail.threads %}
+    <div style="padding:8px 10px;background:var(--surface-2);border-radius:6px;margin-bottom:8px;">
+      <a href="/outreach/inbox?thread_id={{ th.id }}" style="font-weight:600;color:var(--text-primary);">{{ th.subject or '(no subject)' }}</a>
+      <div style="font-size:12px;color:var(--text-secondary);">
+        {% if th.category %}<span class="br-badge">{{ th.category }}</span>{% endif %}
+        {{ th.last_message_at.strftime('%Y-%m-%d %H:%M') if th.last_message_at else '' }}
+      </div>
+    </div>
+    {% else %}
+    <div style="font-size:13px;color:var(--text-secondary);">No email threads with this contact yet.</div>
+    {% endfor %}
+  </div>
+
+  <div class="br-card">
+    <h2 style="margin:0 0 8px 0;font-size:13px;">Organizations ({{ detail.organizations|length }})</h2>
+    {% for o in detail.organizations %}
+    <div style="font-size:12px;margin-bottom:6px;">
+      <a href="/crm/organizations/{{ o.id }}" style="color:var(--text-primary);font-weight:600;">{{ o.name }}</a>
+      <span class="br-badge">{{ o.relationship }}</span>
+    </div>
+    {% else %}
+    <div style="font-size:12px;color:var(--text-secondary);">No organizations linked.</div>
+    {% endfor %}
+
+    <h2 style="margin:12px 0 8px 0;font-size:13px;">Leads ({{ detail.leads|length }})</h2>
+    {% for l in detail.leads %}
+    <div style="font-size:12px;margin-bottom:4px;">{{ l.lead_name }} <span class="br-badge">{{ l.stage }}</span></div>
+    {% else %}
+    <div style="font-size:12px;color:var(--text-secondary);">No linked leads.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+var f = document.getElementById('person-attr-form');
+if (f) {
+  f.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fd = new FormData(f);
+    var payload = {};
+    fd.forEach(function (v, k) { payload[k] = v; });
+    fetch('/crm/api/people/{{ p.id }}', {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); })
+      .then(function (res) {
+        document.getElementById('p-attr-status').textContent = res.ok ? 'Saved.' : (res.error || 'Error saving.');
+      });
+  });
+}
+</script>
+{% endif %}
+{% endblock %}

@@ -1125,6 +1125,51 @@ def execute_invoice_settlement(
             "UPDATE commissions SET status = 'earned', earned_at = (NOW() AT TIME ZONE 'UTC') WHERE invoice_id = %s AND status = 'pending'",
             (invoice_id,),
         )
+    from app.crm_service import is_crm_v3
+
+    if is_crm_v3():
+        try:
+            from app.automation_engine import trigger_automations
+
+            trigger_automations(
+                "payment.received",
+                {
+                    "entity_type": "payment",
+                    "entity_id": payment["id"],
+                    "payment_id": payment["id"],
+                    "invoice_id": invoice_id,
+                    "invoice_number": inv["invoice_number"],
+                    "client_id": inv["client_id"],
+                    "currency": inv["currency"],
+                    "invoice_status": new_inv_status,
+                    "milestone_type": inv.get("milestone_type") or "one_off",
+                },
+                idempotency_key_base=f"payment.received:{payment['id']}",
+                cur=cur,
+            )
+            if new_inv_status == "paid" and inv.get("milestone_type") == "deposit":
+                cur.execute(
+                    "SELECT id, lead_name, organization_id, owner_id FROM leads WHERE converted_client_id = %s OR organization_id = (SELECT organization_id FROM clients WHERE id = %s) ORDER BY id DESC LIMIT 1",
+                    (inv["client_id"], inv["client_id"]),
+                )
+                ld = cur.fetchone()
+                if ld:
+                    trigger_automations(
+                        "deal.won",
+                        {
+                            "entity_type": "lead",
+                            "entity_id": ld["id"],
+                            "lead_id": ld["id"],
+                            "lead_name": ld["lead_name"],
+                            "organization_id": ld.get("organization_id"),
+                            "owner_id": ld.get("owner_id"),
+                            "trigger_mode": "deposit_paid",
+                        },
+                        idempotency_key_base=f"deal.won:deposit:{ld['id']}:{invoice_id}",
+                        cur=cur,
+                    )
+        except Exception:
+            logging.getLogger("storyzenic.accounting").warning("payment.received trigger failed", exc_info=True)
     return {"ok": True, "payment": payment, "invoice_status": new_inv_status, "fx_gain_loss_bdt": str(fx_diff)}, 201
 
 
@@ -2095,7 +2140,9 @@ def api_accounting_periods():
         if clash:
             return jsonify({"error": f"Period overlaps existing fiscal period '{clash['period_key']}'"}), 409
         if existing and existing["status"] == "closed" and status == "open":
-            if g.current_user.get("designation_code") != "owner":
+            from app.rbac import is_superadmin_user
+
+            if not is_superadmin_user(g.current_user):
                 return jsonify({"error": "Only Owner can reopen a closed fiscal period"}), 403
             if existing.get("closed_by") == g.current_user["id"]:
                 return jsonify({"error": "Dual-control violation: the user who closed a fiscal period cannot reopen it"}), 403

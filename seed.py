@@ -43,12 +43,11 @@ MODULES = [
     ("integrations", "Integrations & MCP", "System", "/integrations", "grid", 114),
     ("admin", "Admin & Approvals", "System", "/admin", "shield", 115),
     ("audit", "Audit Log", "System", "/audit", "file", 120),
-    ("portal", "Client Portal", "Portal", "/portal", "home", 130),
 ]
 
 # Matrix: role -> {module_key: (view, create, edit, approve)}
 ROLE_MATRIX = {
-    "owner": {m[0]: (True, True, True, True) for m in MODULES if m[0] != "portal"},
+    "owner": {m[0]: (True, True, True, True) for m in MODULES},
     "accounts": {
         "calendar": (True, True, True, True),
         "accounting": (True, True, True, True),
@@ -89,9 +88,6 @@ ROLE_MATRIX = {
         "clients": (True, True, False, False),
         "website": (True, True, True, False),
         "wiki": (True, False, False, False),
-    },
-    "client": {
-        "portal": (True, True, True, True),
     },
 }
 
@@ -141,7 +137,6 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                 ("pm", "Project Manager", "Clients, briefs, production QC, capacity, attendance"),
                 ("editor", "Editor", "Assigned deliverables, links, own attendance & payslips"),
                 ("bd", "Business Development", "Leads, proposals, pipeline, own commission view"),
-                ("client", "Client", "Restricted white-labeled client portal"),
             ]
             desig_ids = {}
             for code, name, desc in desig_defs:
@@ -175,6 +170,38 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                         """,
                         (m_key, m_title, m_group, m_route, m_icon, m_sort, desig_ids[role_code], v, c, e, a),
                     )
+
+            # Sync v2 role_permissions on fresh seeded databases (041 ran when access_rules was empty)
+            cur.execute("SELECT to_regclass('public.role_permissions') AS t")
+            if bool((cur.fetchone() or {}).get("t")):
+                cur.execute(
+                    """
+                    INSERT INTO role_permissions (role_id, module_key, action, data_scope)
+                    SELECT r.id, ar.module_key, a.action,
+                           CASE WHEN r.code = 'editor' AND ar.module_key IN ('production', 'attendance', 'payroll', 'calendar')
+                                THEN 'own'
+                                WHEN r.code = 'business_development' AND ar.module_key = 'crm'
+                                THEN 'own'
+                                ELSE 'all' END
+                    FROM access_rules ar
+                    JOIN roles r ON r.legacy_designation_id = ar.designation_id
+                    CROSS JOIN LATERAL (VALUES
+                        ('view', ar.can_view), ('create', ar.can_create), ('edit', ar.can_edit), ('approve', ar.can_approve)
+                    ) AS a(action, granted)
+                    WHERE ar.designation_id IS NOT NULL
+                      AND a.granted
+                      AND ar.module_key <> 'portal'
+                      AND EXISTS (SELECT 1 FROM app_modules m WHERE m.module_key = ar.module_key)
+                    ON CONFLICT DO NOTHING
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO role_permissions (role_id, module_key, action, data_scope)
+                    SELECT id, 'calendar', 'manage_settings', 'all' FROM roles WHERE code = 'project_manager'
+                    ON CONFLICT DO NOTHING
+                    """
+                )
 
             # 3. System Settings (configurable, never hardcoded)
             settings_seed = [
@@ -234,7 +261,14 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
             else:
                 c2_id = c2["id"]
 
-            # 5. Users (all 6 roles)
+            # 5. Users (staff roles; Client Portal retired in v2.0)
+            cur.execute("SELECT to_regclass('public.roles') AS t")
+            has_roles_tbl = bool((cur.fetchone() or {}).get("t"))
+            role_by_desig: dict[int, int] = {}
+            if has_roles_tbl:
+                cur.execute("SELECT id, legacy_designation_id FROM roles WHERE legacy_designation_id IS NOT NULL")
+                for rr in cur.fetchall():
+                    role_by_desig[rr["legacy_designation_id"]] = rr["id"]
             users_seed = [
                 ("owner@storyzenic.com", "StoryZenic!2026", "Hasan Rizvee", "owner", None),
                 ("accounts@storyzenic.com", "Accounts!2026", "Nadia Rahman", "accounts", None),
@@ -242,25 +276,27 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                 ("editor@storyzenic.com", "Editor!2026", "Rafiqul Islam", "editor", None),
                 ("editor2@storyzenic.com", "Editor!2026", "Sadia Karim", "editor", None),
                 ("bd@storyzenic.com", "BD!2026", "Farhan Chowdhury", "bd", None),
-                ("client@creatorhub.example", "Client!2026", "Alex Mercer", "client", c1_id),
             ]
             user_ids = {}
             for email, raw_pw, fname, role_code, cid in users_seed:
-                cur.execute("SELECT id FROM users WHERE email = %s", (email,))
+                cur.execute("SELECT id, role_id FROM users WHERE email = %s", (email,))
                 existing = cur.fetchone()
+                rid = role_by_desig.get(desig_ids[role_code])
                 if existing:
                     user_ids[email] = existing["id"]
+                    if rid and not existing.get("role_id"):
+                        cur.execute("UPDATE users SET role_id = %s WHERE id = %s", (rid, existing["id"]))
                 else:
                     if not fixed_passwords:
                         raw_pw = secrets.token_urlsafe(12)
                         issued_credentials.append((email, raw_pw))
                     cur.execute(
                         """
-                        INSERT INTO users (email, password_hash, full_name, designation_id, client_id)
-                        VALUES (%s, %s, %s, %s, %s)
+                        INSERT INTO users (email, password_hash, full_name, designation_id, role_id, client_id)
+                        VALUES (%s, %s, %s, %s, %s, %s)
                         RETURNING id
                         """,
-                        (email, generate_password_hash(raw_pw, method="scrypt"), fname, desig_ids[role_code], cid),
+                        (email, generate_password_hash(raw_pw, method="scrypt"), fname, desig_ids[role_code], rid, cid),
                     )
                     user_ids[email] = cur.fetchone()["id"]
 
@@ -746,7 +782,7 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                 for sk, stitle, sorder, isd in [
                     ("drive_folder", "Google Drive Raw Footage & Export Folders Provisioned", 10, True),
                     ("brand_style_memory", "Brand Guidelines, LUTs & Editing Style Memory Captured", 20, True),
-                    ("portal_access", "White-Labeled Client Portal Access Sent", 30, False),
+                    ("review_channel", "Client Review Channel & Drive Access Shared", 30, False),
                     ("kickoff_call", "Creative Kickoff Call Scheduled on Master Calendar", 40, False),
                     ("deposit_settled", "Deposit Invoice Settled & Producer Assigned", 50, True),
                 ]:
@@ -758,6 +794,68 @@ def run_seed(database_url: str | None = None, allow_demo: bool = False, fixed_pa
                         """,
                         (c1_id, sk, stitle, sorder, isd),
                     )
+
+            cur.execute("SELECT to_regclass('public.goal_periods') AS gp, to_regclass('public.work_templates') AS wt")
+            tcheck = cur.fetchone() or {}
+            if tcheck.get("gp"):
+                cur.execute("SELECT COUNT(*) AS c FROM goal_periods")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO goal_periods (label, starts_on, ends_on, status)
+                        VALUES ('Q4 2026', '2026-10-01', '2026-12-31', 'active')
+                        """
+                    )
+            if tcheck.get("wt"):
+                cur.execute("SELECT COUNT(*) AS c FROM work_templates")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO work_templates (name, project_type, description, is_active, created_by)
+                        VALUES ('YouTube Long-Form Standard', 'retainer_monthly', 'Standard edit + milestone flow', TRUE, %s)
+                        RETURNING id
+                        """,
+                        (user_ids["pm@storyzenic.com"],),
+                    )
+                    wt_id = cur.fetchone()["id"]
+                    cur.execute(
+                        """
+                        INSERT INTO work_template_items (template_id, item_key, item_kind, title, offset_working_days, duration_working_days, depends_on_item_keys, sort_order)
+                        VALUES
+                            (%s, 'cut1', 'deliverable', 'Main Edit Cut', 0, 2, '{}', 10),
+                            (%s, 'final', 'milestone', 'Final Delivery Milestone', 2, 1, '{cut1}', 20)
+                        """,
+                        (wt_id, wt_id),
+                    )
+
+            cur.execute("SELECT to_regclass('public.lead_scoring_rules') AS lsr, to_regclass('public.organizations') AS org")
+            p5check = cur.fetchone() or {}
+            if p5check.get("lsr"):
+                cur.execute("SELECT COUNT(*) AS c FROM lead_scoring_rules")
+                if cur.fetchone()["c"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO lead_scoring_rules (name, attribute, operator, value_json, points, is_active, sort_order, created_by)
+                        VALUES
+                            ('Mid/Macro/Mega Subscriber Tier', 'organization.subscriber_tier', 'in', '["mid", "macro", "mega"]'::jsonb, 25, TRUE, 10, %s),
+                            ('Budget >= $2,000', 'lead.estimated_budget_usd', 'gte', '2000'::jsonb, 30, TRUE, 20, %s),
+                            ('Verified Contact Email', 'person.email_unverified', 'eq', 'false'::jsonb, 15, TRUE, 30, %s)
+                        """,
+                        (user_ids["owner@storyzenic.com"], user_ids["owner@storyzenic.com"], user_ids["owner@storyzenic.com"]),
+                    )
+            if p5check.get("org"):
+                cur.execute(
+                    """
+                    INSERT INTO organizations (name, kind, primary_domain, channel_url, subscriber_count, niche, owner_user_id, source, lifecycle)
+                    VALUES ('Quant Alpha Media', 'creator', 'quantalpha.example', 'https://youtube.com/@quantalpha', 320000, 'Finance Documentary', %s, 'seed', 'prospect')
+                    ON CONFLICT (primary_domain) WHERE primary_domain IS NOT NULL AND merged_into_id IS NULL DO NOTHING
+                    """,
+                    (user_ids["bd@storyzenic.com"],),
+                )
+                cur.execute("SELECT id FROM organizations WHERE primary_domain = 'quantalpha.example' LIMIT 1")
+                qorg = cur.fetchone()
+                if qorg:
+                    cur.execute("UPDATE leads SET organization_id = %s WHERE brand_name = 'Quant Alpha Media' AND organization_id IS NULL", (qorg["id"],))
 
             conn.commit()
     from app import create_app

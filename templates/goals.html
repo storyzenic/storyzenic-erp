@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+{% block title %}Goals &amp; OKRs — {{ app_name }}{% endblock %}
+{% block page_title %}GOALS &amp; OKRS{% endblock %}
+{% block page_sub %}COMPANY, DEPARTMENT &amp; PEOPLE ROLL-UPS · LIVE TELEMETRY KEY RESULTS{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px;">
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <form method="get" action="/goals" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <label for="goal-period-select" style="font-size:12px;color:var(--text-muted);">Period</label>
+      <select id="goal-period-select" name="period_id" class="br-input">
+        {% for p in periods %}
+        <option value="{{ p.id }}" {{ 'selected' if p.id == active_period_id }}>{{ p.label }} ({{ p.status }})</option>
+        {% endfor %}
+      </select>
+      {% if quick_wins_v3 %}
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;">
+        <input type="checkbox" name="include_archived" value="1" {{ 'checked' if include_archived }} data-change="szSubmitForm(this)">
+        Show archived
+      </label>
+      {% endif %}
+    </form>
+  </div>
+  {% if can('goals', 'create') %}
+  <button type="button" class="br-btn br-btn-primary" data-modal-open="new-goal-modal">+ New Goal</button>
+  {% endif %}
+</div>
+
+{% macro render_goal(node, depth=0) %}
+<div class="br-card"{% if quick_wins_v3 %} id="goal-{{ node.id }}"{% endif %} style="margin-bottom:10px;margin-left:{{ depth * 22 }}px;border-left:3px solid {{ 'var(--accent)' if depth == 0 else 'var(--border)' }};">
+  <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;">
+    <div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span class="br-badge">{{ node.category|upper }}</span>
+        <span class="br-badge">{{ node.visibility }}</span>
+        <span class="br-badge {{ 'ok' if node.status == 'achieved' else 'warn' if node.status == 'missed' else '' }}">{{ node.status }}</span>
+        {% if quick_wins_v3 and node.archived_at %}<span class="br-badge sz-chip-archived">Archived</span>{% endif %}
+        <h3 style="margin:0;font-size:15px;">{{ node.title }}</h3>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;">
+        Owner: {{ node.owner_name or 'Unassigned' }}{% if node.department_name %} · Dept: {{ node.department_name }}{% endif %}
+      </div>
+      {% if quick_wins_v3 and node.description %}
+      <div class="sz-goal-desc">{{ node.description }}</div>
+      {% endif %}
+    </div>
+    <div style="min-width:170px;text-align:right;">
+      <div style="font-family:var(--font-mono);font-size:15px;font-weight:700;">{{ '%.1f'|format(node.progress_pct or 0) }}%</div>
+      <div style="height:6px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:4px;" role="progressbar" aria-label="{{ node.title }} progress" aria-valuenow="{{ node.progress_pct|int }}" aria-valuemin="0" aria-valuemax="100">
+        <div style="height:100%;width:{{ [100, [0, node.progress_pct or 0]|max]|min }}%;background:var(--accent);"></div>
+      </div>
+    </div>
+  </div>
+
+  {% if node.key_results %}
+  <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+    {% for kr in node.key_results %}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;background:var(--surface-2);border-radius:6px;flex-wrap:wrap;">
+      <div>
+        <strong style="font-size:13px;">{{ kr.title }}</strong>
+        {% if quick_wins_v3 and kr.archived_at %} <span class="br-badge sz-chip-archived">Archived</span>{% endif %}
+        <div style="font-size:11px;color:var(--text-secondary);">
+          Metric: <code>{{ kr.metric_key }}</code> · {{ kr.direction }} ({{ kr.baseline_value }} -> {{ kr.target_value }} {{ kr.unit }}) · Current: <strong>{{ kr.current_value if kr.current_value is not none else 'N/A' }}</strong> · Weight: {{ kr.weight }}
+        </div>
+        {% if quick_wins_v3 %}
+        <div class="sz-kr-source">
+          {% if kr.metric_auto %}
+          Auto source: {{ kr.metric_label }}{% if kr.current_computed_at %} · Updated {{ kr.current_computed_at | dhaka }}{% endif %}
+          {% else %}
+          Manual metric
+          {% endif %}
+          {% if kr.owner_name %} · Owner: {{ kr.owner_name }}{% endif %}
+        </div>
+        {% if kr.target_history %}
+        <ul class="sz-kr-history">
+          {% for th in kr.target_history %}
+          <li>Target changed from {{ th.from }} to {{ th.to }} by {{ th.by or 'System' }} on {{ th.at_dhaka or th.at }}{% if th.reason %} — {{ th.reason }}{% endif %}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        {% endif %}
+      </div>
+      <div class="{% if quick_wins_v3 %}sz-kr-actions{% endif %}"{% if not quick_wins_v3 %} style="display:flex;align-items:center;gap:8px;"{% endif %}>
+        <span style="font-family:var(--font-mono);font-size:12px;font-weight:600;">{{ '%.1f'|format(kr.progress_pct or 0) }}%</span>
+        {% if quick_wins_v3 %}
+          {% if kr.can_edit and not kr.archived_at and not node.archived_at and kr.metric_key in ('manual', 'social.followers_delta') %}
+          <button type="button" class="br-btn" data-action="kr-checkin" data-id="{{ kr.id }}" data-title="{{ kr.title }}">Check-in</button>
+          {% endif %}
+          {% if kr.can_edit %}
+            {% if not kr.archived_at and not node.archived_at %}
+            <button type="button" class="br-btn" data-v3-action="edit-kr" data-id="{{ kr.id }}" data-title="{{ kr.title }}">Edit</button>
+            <button type="button" class="br-btn" data-v3-action="archive-kr" data-id="{{ kr.id }}" data-updated-at="{{ kr.updated_at.isoformat() if kr.updated_at else '' }}">Archive</button>
+            {% elif kr.archived_at %}
+            <button type="button" class="br-btn" data-v3-action="restore-kr" data-id="{{ kr.id }}" data-updated-at="{{ kr.updated_at.isoformat() if kr.updated_at else '' }}">Restore</button>
+            {% endif %}
+          {% endif %}
+        {% else %}
+          {% if can('goals', 'edit') and kr.metric_key in ('manual', 'social.followers_delta') %}
+          <button type="button" class="br-btn" style="padding:3px 8px;font-size:11px;" data-action="kr-checkin" data-id="{{ kr.id }}" data-title="{{ kr.title }}">Check-in</button>
+          {% endif %}
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if quick_wins_v3 %}
+    {% set can_copy_goal = can('goals', 'create') and not node.archived_at and (is_superadmin() or node.visibility != 'company' or node.parent_goal_id) %}
+    {% if node.can_edit or can_copy_goal %}
+    <div class="sz-goal-actions">
+      {% if node.can_edit and not node.archived_at %}
+      <button type="button" class="br-btn" data-action="open-add-kr" data-id="{{ node.id }}" data-title="{{ node.title }}">+ Key Result</button>
+      <button type="button" class="br-btn" data-v3-action="edit-goal" data-id="{{ node.id }}" data-title="{{ node.title }}">Edit Goal</button>
+      <button type="button" class="br-btn" data-v3-action="archive-goal" data-id="{{ node.id }}" data-updated-at="{{ node.updated_at.isoformat() if node.updated_at else '' }}">Archive</button>
+      {% elif node.can_edit and node.archived_at %}
+      <button type="button" class="br-btn" data-v3-action="restore-goal" data-id="{{ node.id }}" data-updated-at="{{ node.updated_at.isoformat() if node.updated_at else '' }}">Restore</button>
+      {% endif %}
+      {% if can_copy_goal %}
+      <button type="button" class="br-btn" data-v3-action="copy-goal" data-id="{{ node.id }}" data-title="{{ node.title }}">Copy to next period</button>
+      {% endif %}
+    </div>
+    {% endif %}
+  {% else %}
+    {% if can('goals', 'edit') and (is_superadmin() or node.owner_user_id == current_user.id) %}
+    <div style="margin-top:8px;">
+      <button type="button" class="br-btn" style="padding:3px 9px;font-size:11px;" data-action="open-add-kr" data-id="{{ node.id }}" data-title="{{ node.title }}">+ Key Result</button>
+    </div>
+    {% endif %}
+  {% endif %}
+</div>
+{% for child in node.children %}
+  {{ render_goal(child, depth + 1) }}
+{% endfor %}
+{% endmacro %}
+
+{% for root in goal_tree %}
+  {{ render_goal(root, 0) }}
+{% else %}
+<div class="br-card sz-empty">No goals defined for this period yet. Create a goal to track key results.</div>
+{% endfor %}
+
+{% if can('goals', 'create') %}
+<div class="sz-modal" id="new-goal-modal" hidden>
+  <div class="sz-modal-card">
+    <h3>Create Goal</h3>
+    <form id="new-goal-form" style="display:flex;flex-direction:column;gap:10px;">
+      <input name="title" class="br-input" placeholder="Goal title (e.g., Ship 120 retainer videos)" required minlength="3">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <select name="category" class="br-input">
+          <option value="operations">Operations</option>
+          <option value="sales">Sales</option>
+          <option value="department">Department</option>
+          <option value="people">People</option>
+        </select>
+        <select name="visibility" class="br-input">
+          {% if is_superadmin() %}<option value="company">Company (Top-level)</option>{% endif %}
+          <option value="department">Department</option>
+          <option value="private">Private</option>
+        </select>
+      </div>
+      <select name="period_id" class="br-input">
+        {% for p in periods %}
+        <option value="{{ p.id }}" {{ 'selected' if p.id == active_period_id }}>{{ p.label }}</option>
+        {% endfor %}
+      </select>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="new-goal-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Goal</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<div class="sz-modal" id="add-kr-modal" hidden>
+  <div class="sz-modal-card">
+    <h3 id="add-kr-heading">Add Key Result</h3>
+    <form id="add-kr-form" style="display:flex;flex-direction:column;gap:10px;">
+      <input type="hidden" name="goal_id" id="add-kr-goal-id">
+      <input name="title" class="br-input" placeholder="Key result title" required>
+      <select name="metric_key" class="br-input">
+        {% for mk, meta in metrics.items() %}
+        <option value="{{ mk }}">{{ meta.label }} ({{ mk }})</option>
+        {% endfor %}
+      </select>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <select name="direction" class="br-input">
+          <option value="increase">Increase</option>
+          <option value="decrease">Decrease</option>
+          <option value="maintain">Maintain</option>
+        </select>
+        <input name="baseline_value" type="number" step="any" class="br-input" value="0" placeholder="Baseline">
+        <input name="target_value" type="number" step="any" class="br-input" required placeholder="Target">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="add-kr-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Add KR</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+var gpSel = document.getElementById('goal-period-select');
+if (gpSel && gpSel.form) {
+  gpSel.addEventListener('change', function () { gpSel.form.submit(); });
+}
+document.addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  if (btn.dataset.action === 'open-add-kr') {
+    document.getElementById('add-kr-goal-id').value = btn.dataset.id;
+    document.getElementById('add-kr-heading').textContent = 'Add Key Result: ' + (btn.dataset.title || '');
+    document.getElementById('add-kr-modal').hidden = false;
+  } else if (btn.dataset.action === 'kr-checkin') {
+    var val = prompt('Current value for "' + (btn.dataset.title || 'KR') + '":');
+    if (val === null || val.trim() === '') return;
+    var note = prompt('Optional progress note:', '') || '';
+    window.szFetch('/goals/api/key-results/' + btn.dataset.id + '/checkins', {
+      method: 'POST',
+      body: JSON.stringify({ value: Number(val), note: note })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Check-in failed', 'error');
+        window.szToast('Check-in recorded');
+        location.reload();
+      });
+  }
+});
+var ngf = document.getElementById('new-goal-form');
+if (ngf) {
+  ngf.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(ngf).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    window.szFetch('/goals/api/goals', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Create failed', 'error');
+        location.reload();
+      });
+  });
+}
+var akr = document.getElementById('add-kr-form');
+if (akr) {
+  akr.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = {};
+    new FormData(akr).forEach(function (v, k) { if (v !== '') body[k] = v; });
+    var gid = body.goal_id;
+    delete body.goal_id;
+    window.szFetch('/goals/api/goals/' + gid + '/key-results', { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'KR save failed', 'error');
+        location.reload();
+      });
+  });
+}
+</script>
+{% endblock %}

@@ -20,6 +20,7 @@ from psycopg import errors as pg_errors
 
 from app.approvals import create_approval_request
 from app.audit import log_audit, push_notification
+from app.auth import require_recent_auth
 from app.crypto_vault import decrypt_credentials, encrypt_credentials
 from app.db import db_cursor, query_all, query_one
 from app.rbac import has_permission, require_module
@@ -56,7 +57,7 @@ _PLACEHOLDER_SALTS = {"", "dev-salt", "change-me", "change-me-device-salt", "rep
 _DEVICE_NAME_RE = re.compile(r"^[\w .\-:()#/&]{1,80}$")
 _BADGE_RE = re.compile(r"^[\w.\-]{1,64}$")
 _TRUTHY = ("1", "true", "yes")
-_CORRECTION_TYPES = ("missing_punch", "remote_checkin", "time_fix")
+_CORRECTION_TYPES = ("missing_punch", "remote_checkin", "time_fix", "channel_conflict")
 _PRIVILEGED_ROLES = ("owner", "pm", "accounts")
 
 device_auth_throttle = SharedFailureThrottle("device_auth", max_failures=20, window_seconds=300)
@@ -116,7 +117,9 @@ def business_today() -> date:
 
 
 def _is_attendance_manager(user: dict) -> bool:
-    return user.get("designation_code") in _PRIVILEGED_ROLES or has_permission(user, "attendance", "approve")
+    from app.rbac import is_superadmin_user
+
+    return is_superadmin_user(user) or has_permission(user, "attendance", "approve")
 
 
 def get_device_comm_key(device: dict) -> int:
@@ -184,11 +187,51 @@ def _setting_int(module: str, key: str, fallback: int) -> int:
         return fallback
 
 
-def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: ZoneInfo | None = None) -> dict:
-    """Compute daily attendance from raw_punches and approved corrections using shift rules (including midnight-crossing shifts).
+def _stop_timer_on_checkout_event(cur, employee_id: int, work_date: date, fallback_out_utc: datetime | None = None, actor_id: int | None = None) -> None:
+    """Stop any running timer when an attendance check_out occurs after timer start (spec 03 §3.7)."""
+    cur.execute(
+        "SELECT id, started_at FROM time_entries WHERE employee_id = %s AND ended_at IS NULL AND status = 'active' FOR UPDATE",
+        (employee_id,),
+    )
+    active = cur.fetchone()
+    if not active:
+        return
+    cur.execute(
+        """
+        SELECT are.occurred_at_utc
+        FROM attendance_raw_events are
+        JOIN attendance_channel_identities aci
+          ON aci.channel_id = are.channel_id AND aci.external_subject = are.external_subject AND aci.is_active = TRUE
+        WHERE aci.employee_id = %s
+          AND are.event_kind = 'check_out'
+          AND are.occurred_at_utc > %s
+          AND (are.occurred_at_utc AT TIME ZONE 'Asia/Dhaka')::date = %s
+        ORDER BY are.occurred_at_utc ASC
+        LIMIT 1
+        """,
+        (employee_id, active["started_at"], work_date),
+    )
+    ev = cur.fetchone()
+    out_ts = ev["occurred_at_utc"] if ev else fallback_out_utc
+    if out_ts and out_ts > active["started_at"]:
+        from app.work_service import auto_stop_employee_timer
 
-    Shift boundaries are always interpreted in the business timezone; `shift_tz` is accepted for backward compatibility only.
+        auto_stop_employee_timer(cur, employee_id, actor_id, end_at=out_ts, auto_stopped=True, reason="attendance_check_out")
+
+
+def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: ZoneInfo | None = None) -> dict:
+    """Compute daily attendance from raw_punches/channels and approved corrections using shift rules.
+
+    Routes according to `ATTENDANCE_ENGINE` ('legacy', 'shadow', or 'v2').
     """
+    from app.attendance_engine import attendance_engine_mode, reconcile_day, shadow_compare_day
+
+    mode = attendance_engine_mode()
+    if mode == "v2":
+        res = reconcile_day(cur, employee_id, work_date, shift_tz=shift_tz, write_db=True)
+        _stop_timer_on_checkout_event(cur, employee_id, work_date, fallback_out_utc=res.get("last_out_utc") if res else None)
+        return res
+
     biz_tz = _business_tz()
     cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (employee_id, work_date.toordinal()))
     cur.execute("SELECT * FROM employees WHERE id = %s", (employee_id,))
@@ -352,7 +395,14 @@ def recompute_attendance_day(cur, employee_id: int, work_date: date, shift_tz: Z
         """,
         (employee_id, work_date, shift["id"] if shift else None, first_in, last_out, worked_min, ot_min, late_min, status, src),
     )
-    return cur.fetchone()
+    row = cur.fetchone()
+    _stop_timer_on_checkout_event(cur, employee_id, work_date)
+    if mode == "shadow" and row:
+        try:
+            shadow_compare_day(cur, employee_id, work_date, row)
+        except Exception:
+            logger.warning("attendance shadow compare failed for emp=%s date=%s", employee_id, work_date, exc_info=True)
+    return row
 
 
 def _sanitize_drift(value) -> tuple[int, int]:
@@ -938,6 +988,92 @@ def attendance_home():
         )
         employees = query_all("SELECT id, full_name, device_user_id FROM employees WHERE status = 'active' ORDER BY full_name")
     holidays = query_all("SELECT * FROM holidays ORDER BY holiday_date DESC LIMIT 20")
+    from app.i18n import BN, EN, t
+    from app.permissions import scope_sql as perm_scope_sql
+
+    can_manage_channels = has_permission(user, "attendance", "manage_settings")
+    ui_lang = (emp.get("preferred_language") if emp else "en") or "en"
+    if (request.args.get("lang") or "").strip().lower() in ("en", "bn"):
+        ui_lang = request.args.get("lang").strip().lower()
+    channels = (
+        query_all(
+            "SELECT id, channel_key, adapter_key, display_name, role, priority, trust_level, health_status, is_enabled, last_event_at, last_health_at, config_json FROM attendance_channels ORDER BY priority"
+        )
+        if can_manage_channels
+        else []
+    )
+    active_outages = (
+        query_all(
+            """
+            SELECT o.*, c.channel_key, c.display_name
+            FROM attendance_channel_outages o
+            JOIN attendance_channels c ON c.id = o.channel_id
+            ORDER BY (o.ended_at IS NULL) DESC, o.started_at DESC LIMIT 20
+            """
+        )
+        if can_manage_channels
+        else []
+    )
+    web_channel = query_one("SELECT is_enabled FROM attendance_channels WHERE channel_key = 'web'")
+    sc_ad_sql, sc_ad_params = perm_scope_sql(user, "attendance", "view", alias="le")
+    late_explanations = query_all(
+        f"""
+        SELECT le.*, e.full_name
+        FROM late_explanations le
+        JOIN employees e ON e.id = le.employee_id
+        WHERE {sc_ad_sql}
+        ORDER BY (le.status = 'pending') DESC, le.work_date DESC, le.id DESC
+        LIMIT 80
+        """,  # nosec B608  # sc_ad_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        tuple(sc_ad_params),
+    )
+    sc_oc_sql, sc_oc_params = perm_scope_sql(user, "attendance", "view", alias="oc")
+    overtime_queue = query_all(
+        f"""
+        SELECT oc.*, e.full_name
+        FROM overtime_candidates oc
+        JOIN employees e ON e.id = oc.employee_id
+        WHERE {sc_oc_sql} AND oc.status <> 'superseded'
+        ORDER BY (oc.status = 'pending') DESC, oc.work_date DESC, oc.id DESC
+        LIMIT 80
+        """,  # nosec B608  # sc_oc_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        tuple(sc_oc_params),
+    )
+    sc_oa_sql, sc_oa_params = perm_scope_sql(user, "attendance", "view", alias="oa")
+    off_day_awards = query_all(
+        f"""
+        SELECT oa.*, e.full_name
+        FROM off_day_work_awards oa
+        JOIN employees e ON e.id = oa.employee_id
+        WHERE {sc_oa_sql} AND oa.status <> 'voided'
+        ORDER BY oa.work_date DESC, oa.id DESC
+        LIMIT 60
+        """,  # nosec B608  # sc_oa_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        tuple(sc_oa_params),
+    )
+    streak_info = None
+    if emp:
+        with db_cursor(commit=False) as s_cur:
+            from app.attendance_engine import desired_late_penalties
+
+            streak_info = desired_late_penalties(s_cur, emp["id"], today - timedelta(days=90), today)
+        streak_info["live_penalties"] = query_all(
+            "SELECT * FROM late_streak_penalties WHERE employee_id = %s AND status IN ('accrued', 'locked', 'reversal_pending') ORDER BY trigger_date DESC LIMIT 20",
+            (emp["id"],),
+        )
+    channel_identities = (
+        query_all(
+            """
+            SELECT i.*, c.channel_key, e.full_name
+            FROM attendance_channel_identities i
+            JOIN attendance_channels c ON c.id = i.channel_id
+            JOIN employees e ON e.id = i.employee_id
+            ORDER BY i.id DESC LIMIT 100
+            """
+        )
+        if can_manage_channels
+        else []
+    )
     return render_template(
         "attendance.html",
         devices=devices,
@@ -949,6 +1085,18 @@ def attendance_home():
         holidays=holidays,
         can_edit_devices=can_edit,
         is_attendance_manager=manager,
+        can_manage_channels=can_manage_channels,
+        web_checkin_enabled=bool(web_channel and web_channel.get("is_enabled")),
+        ui_lang=ui_lang,
+        i18n_tbl=BN if ui_lang == "bn" else EN,
+        t_fn=lambda k, **kw: t(k, ui_lang, **kw),
+        channels=channels,
+        active_outages=active_outages,
+        late_explanations=late_explanations,
+        overtime_queue=overtime_queue,
+        off_day_awards=off_day_awards,
+        streak_info=streak_info,
+        channel_identities=channel_identities,
         mock_enabled=mock_attendance_allowed(),
         ot_summary=ot_summary,
         range_from=range_from.isoformat(),
@@ -1705,3 +1853,621 @@ def api_map_device_user():
         new_data={"device_user_id": duid, "device_id": device_id, "recomputed_dates": info["recomputed_dates"]},
     )
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# ERP v2.0 Attendance Channels, Late Explanations, Overtime, Off-Day & Streaks (Section 4.2.3)
+# ---------------------------------------------------------------------------
+def _attendance_employee_scope(user: dict, employee_id: int, action: str = "view") -> dict | None:
+    from app.permissions import decide
+
+    emp = query_one("SELECT * FROM employees WHERE id = %s", (employee_id,))
+    if not emp:
+        return None
+    if not decide(user, "attendance", action, record=emp).allowed:
+        return None
+    return emp
+
+
+@attendance_bp.route("/attendance/api/days", methods=["GET"])
+@require_module("attendance", "view")
+def api_v2_attendance_days():
+    from app.permissions import scope_sql as perm_scope_sql
+    from app.safe_input import bounded_int
+
+    user = g.current_user
+    today = business_today()
+    range_to = _query_date("to", today)
+    range_from = _query_date("from", range_to - timedelta(days=REGISTER_DEFAULT_DAYS))
+    limit = bounded_int(request.args.get("limit"), 1, 200, default=100)
+    sc_sql, sc_params = perm_scope_sql(user, "attendance", "view", alias="ad")
+    rows = query_all(
+        f"""
+        SELECT ad.*, e.full_name, e.employee_code
+        FROM attendance_days ad
+        JOIN employees e ON e.id = ad.employee_id
+        WHERE ad.work_date BETWEEN %s AND %s AND {sc_sql}
+        ORDER BY ad.work_date DESC, ad.id DESC
+        LIMIT %s
+        """,  # nosec B608  # sc_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        (range_from, range_to, *sc_params, limit),
+    )
+    return jsonify({"ok": True, "days": rows})
+
+
+@attendance_bp.route("/attendance/api/check", methods=["POST"])
+@require_module("attendance", "create")
+def api_v2_web_check():
+    """Browser check-in / check-out (404 when web channel is disabled)."""
+    import hashlib as _hashlib
+    import uuid as _uuid
+    from app.attendance_engine import get_adapter
+    from app.i18n import t
+
+    chan = query_one("SELECT * FROM attendance_channels WHERE channel_key = 'web'")
+    if not chan or not chan["is_enabled"] or chan["role"] == "disabled":
+        return jsonify({"error": "Web check-in channel is disabled", "code": "not_found"}), 404
+    ok, err = get_adapter("web").verify(request, chan)
+    if not ok:
+        return jsonify({"error": err, "code": "forbidden"}), 403
+
+    data = get_json_object()
+    kind = str(data.get("kind") or "check_in").strip().lower()
+    if kind not in ("check_in", "check_out"):
+        return jsonify({"error": "kind must be check_in or check_out", "code": "validation_error"}), 400
+    emp = query_one("SELECT id, user_id, full_name, preferred_language FROM employees WHERE user_id = %s AND status = 'active'", (g.current_user["id"],))
+    if not emp:
+        return jsonify({"error": "No active employee profile found", "code": "not_found"}), 404
+
+    now_utc = utc_now()
+    work_date = now_utc.astimezone(_business_tz()).date()
+    ext_id = f"web:{g.current_user['id']}:{_uuid.uuid4().hex}"
+    psha = _hashlib.sha256(f"{ext_id}:{kind}:{now_utc.isoformat()}".encode()).hexdigest()
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO attendance_channel_identities (
+                channel_id, employee_id, external_subject, external_tenant,
+                valid_from, verification_method, verified_by, is_active
+            )
+            VALUES (%s, %s, %s, '', %s, 'admin_link', %s, TRUE)
+            ON CONFLICT DO NOTHING
+            """,
+            (chan["id"], emp["id"], str(g.current_user["id"]), date(2000, 1, 1), g.current_user["id"]),
+        )
+        cur.execute(
+            """
+            INSERT INTO attendance_raw_events (
+                channel_id, external_event_id, external_subject, external_tenant,
+                event_kind, occurred_at_utc, clock_source, raw_text,
+                payload_sha256, source_ip, entered_by
+            )
+            VALUES (%s, %s, %s, '', %s, %s, 'server', %s, %s, %s, %s)
+            RETURNING id, channel_id, external_event_id, external_subject, event_kind, occurred_at_utc, clock_source, raw_text, payload_sha256, source_ip::TEXT AS source_ip
+            """,
+            (chan["id"], ext_id, str(g.current_user["id"]), kind, now_utc, kind, psha, request.remote_addr or None, g.current_user["id"]),
+        )
+        ev = cur.fetchone()
+        cur.execute("UPDATE attendance_channels SET last_event_at = NOW(), health_status = 'healthy', last_health_at = NOW() WHERE id = %s", (chan["id"],))
+        day_row = recompute_attendance_day(cur, emp["id"], work_date)
+        if kind == "check_out":
+            from app.work_service import auto_stop_employee_timer
+
+            auto_stop_employee_timer(cur, emp["id"], g.current_user["id"], end_at=now_utc, auto_stopped=True, reason="web_check_out")
+        log_audit("web_attendance_check", "attendance_raw_event", ev["id"], new_data={"kind": kind, "work_date": work_date.isoformat()}, cur=cur)
+
+    lang = emp.get("preferred_language") or "en"
+    local_time = now_utc.astimezone(DHAKA_TZ).strftime("%H:%M")
+    msg = t("att.checked_out" if kind == "check_out" else "att.checked_in", lang, time=local_time, channel="Web")
+    return jsonify({"ok": True, "event": ev, "day": day_row, "message": msg}), 201
+
+
+@attendance_bp.route("/attendance/api/channels", methods=["GET"])
+@require_module("attendance", "manage_settings")
+def api_v2_list_channels():
+    rows = query_all(
+        "SELECT id, channel_key, adapter_key, display_name, role, priority, trust_level, can_check_in, can_check_out, counts_as_presence, config_json, health_status, last_event_at, last_health_at, is_enabled FROM attendance_channels ORDER BY priority"
+    )
+    outages = query_all(
+        "SELECT o.*, c.channel_key FROM attendance_channel_outages o JOIN attendance_channels c ON c.id = o.channel_id ORDER BY o.started_at DESC LIMIT 30"
+    )
+    return jsonify({"ok": True, "channels": rows, "outages": outages})
+
+
+@attendance_bp.route("/attendance/api/channels/<int:channel_id>", methods=["PATCH"])
+@require_module("attendance", "manage_settings")
+@require_recent_auth
+def api_v2_update_channel(channel_id: int):
+    from psycopg.types.json import Jsonb
+    from app.attendance_engine import store_channel_secret
+
+    chan = query_one("SELECT * FROM attendance_channels WHERE id = %s", (channel_id,))
+    if not chan:
+        return jsonify({"error": "Channel not found", "code": "not_found"}), 404
+    data = get_json_object()
+    allowed = {"role", "priority", "is_enabled", "config_json", "secret"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+
+    new_role = str(data.get("role") or chan["role"]).strip()
+    if new_role not in ("primary", "corroborating", "fallback", "disabled"):
+        return jsonify({"error": "Invalid channel role", "code": "validation_error"}), 400
+    new_enabled = bool(data.get("is_enabled", chan["is_enabled"]))
+    if new_role == "disabled":
+        new_enabled = False
+
+    # Changing the primary channel is FINANCIAL dual-control (Section 4.2.3)
+    if new_role != chan["role"] and (new_role == "primary" or chan["role"] == "primary"):
+        reason = f"Change attendance channel {chan['channel_key']} role {chan['role']} -> {new_role}"
+        aid = create_approval_request(
+            entity_type="attendance_channel",
+            entity_id=channel_id,
+            action_type="change_primary_channel",
+            payload={"role": new_role, "is_enabled": new_enabled},
+            reason=reason,
+            creator_id=g.current_user["id"],
+        )
+        return jsonify({"ok": True, "pending_approval": True, "approval_id": aid}), 202
+
+    priority = int(data.get("priority", chan["priority"]))
+    if not (1 <= priority <= 99):
+        return jsonify({"error": "priority must be between 1 and 99", "code": "validation_error"}), 400
+    cfg = data.get("config_json") if isinstance(data.get("config_json"), dict) else chan["config_json"]
+    sec_enc = store_channel_secret(channel_id, data["secret"]) if isinstance(data.get("secret"), dict) else chan["secret_encrypted"]
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE attendance_channels
+            SET role = %s, priority = %s, is_enabled = %s, config_json = %s, secret_encrypted = %s, updated_by = %s, updated_at = NOW()
+            WHERE id = %s
+            RETURNING id, channel_key, adapter_key, display_name, role, priority, trust_level, config_json, health_status, is_enabled
+            """,
+            (new_role, priority, new_enabled, Jsonb(cfg or {}), sec_enc, g.current_user["id"], channel_id),
+        )
+        updated = cur.fetchone()
+        log_audit("attendance_channel_updated", "attendance_channel", channel_id, new_data={"role": new_role, "is_enabled": new_enabled, "priority": priority}, cur=cur)
+    return jsonify({"ok": True, "channel": updated})
+
+
+@attendance_bp.route("/attendance/api/identities", methods=["GET"])
+@require_module("attendance", "manage_settings")
+def api_v2_list_identities():
+    rows = query_all(
+        """
+        SELECT i.*, c.channel_key, e.full_name, e.employee_code
+        FROM attendance_channel_identities i
+        JOIN attendance_channels c ON c.id = i.channel_id
+        JOIN employees e ON e.id = i.employee_id
+        ORDER BY i.id DESC LIMIT 200
+        """
+    )
+    return jsonify({"ok": True, "identities": rows})
+
+
+@attendance_bp.route("/attendance/api/identities", methods=["POST"])
+@require_module("attendance", "manage_settings")
+@require_recent_auth
+def api_v2_create_identity():
+    data = get_json_object()
+    allowed = {"channel_id", "channel_key", "employee_id", "external_subject", "external_tenant", "valid_from", "verification_method"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    if data.get("channel_key"):
+        chan = query_one("SELECT * FROM attendance_channels WHERE channel_key = %s", (str(data["channel_key"]).strip(),))
+    else:
+        chan = query_one("SELECT * FROM attendance_channels WHERE id = %s", (int(data.get("channel_id") or 0),))
+    if not chan:
+        return jsonify({"error": "Attendance channel not found", "code": "not_found"}), 404
+    try:
+        emp_id = int(data.get("employee_id"))
+        valid_from = date.fromisoformat(str(data.get("valid_from") or business_today().isoformat()))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Valid employee_id and valid_from are required", "code": "validation_error"}), 400
+    if not query_one("SELECT id FROM employees WHERE id = %s", (emp_id,)):
+        return jsonify({"error": "Employee not found", "code": "not_found"}), 404
+    subj = str(data.get("external_subject") or "").strip()
+    tenant = str(data.get("external_tenant") or "").strip()
+    vmethod = str(data.get("verification_method") or "admin_link").strip()
+    if not subj or len(subj) > 128 or vmethod not in ("admin_link", "oauth_self_link", "otp_dm"):
+        return jsonify({"error": "Valid external_subject and verification_method required", "code": "validation_error"}), 400
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "UPDATE attendance_channel_identities SET is_active = FALSE, deactivated_at = NOW() WHERE channel_id = %s AND employee_id = %s AND is_active = TRUE",
+            (chan["id"], emp_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO attendance_channel_identities (
+                channel_id, employee_id, external_subject, external_tenant,
+                valid_from, verification_method, verified_by, is_active
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+            RETURNING *
+            """,
+            (chan["id"], emp_id, subj, tenant, valid_from, vmethod, g.current_user["id"]),
+        )
+        ident = cur.fetchone()
+        cur.execute(
+            """
+            SELECT DISTINCT (occurred_at_utc AT TIME ZONE 'Asia/Dhaka')::DATE AS d
+            FROM attendance_raw_events
+            WHERE channel_id = %s AND external_subject = %s
+              AND (occurred_at_utc AT TIME ZONE 'Asia/Dhaka')::DATE >= %s
+            ORDER BY d DESC LIMIT 60
+            """,
+            (chan["id"], subj, valid_from),
+        )
+        for dr in cur.fetchall():
+            cur.execute(
+                "INSERT INTO attendance_recompute_queue (employee_id, work_date) VALUES (%s, %s) ON CONFLICT (employee_id, work_date) DO UPDATE SET queued_at = NOW(), attempts = 0",
+                (emp_id, dr["d"]),
+            )
+        log_audit("attendance_identity_linked", "attendance_identity", ident["id"], new_data={"channel_id": chan["id"], "employee_id": emp_id, "valid_from": valid_from.isoformat()}, cur=cur)
+    return jsonify({"ok": True, "identity": ident}), 201
+
+
+@attendance_bp.route("/attendance/api/outages", methods=["POST"])
+@require_module("attendance", "manage_settings")
+@require_recent_auth
+def api_v2_declare_outage():
+    data = get_json_object()
+    action = str(data.get("action") or "open").strip().lower()
+    if action == "close":
+        oid = int(data.get("outage_id") or 0)
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                "UPDATE attendance_channel_outages SET ended_at = NOW() WHERE id = %s AND ended_at IS NULL RETURNING *",
+                (oid,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Open outage not found", "code": "not_found"}), 404
+            log_audit("attendance_outage_closed", "attendance_outage", oid, cur=cur)
+        return jsonify({"ok": True, "outage": row})
+
+    chan = query_one("SELECT * FROM attendance_channels WHERE channel_key = %s", (str(data.get("channel_key") or "slack").strip(),))
+    if not chan:
+        return jsonify({"error": "Channel not found", "code": "not_found"}), 404
+    try:
+        started_at = datetime.fromisoformat(str(data.get("started_at") or utc_now().isoformat()))
+        ended_at = datetime.fromisoformat(str(data["ended_at"])) if data.get("ended_at") else None
+    except ValueError:
+        return jsonify({"error": "Invalid outage timestamps", "code": "validation_error"}), 400
+    note = str(data.get("note") or "").strip()[:500]
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO attendance_channel_outages (channel_id, started_at, ended_at, detected_by, note, declared_by)
+            VALUES (%s, %s, %s, 'hr_declared', %s, %s)
+            RETURNING *
+            """,
+            (chan["id"], started_at, ended_at, note, g.current_user["id"]),
+        )
+        outage = cur.fetchone()
+        log_audit("attendance_outage_declared", "attendance_outage", outage["id"], new_data={"channel_key": chan["channel_key"], "note": note}, cur=cur)
+    return jsonify({"ok": True, "outage": outage}), 201
+
+
+@attendance_bp.route("/attendance/api/holidays/emergency", methods=["POST"])
+@require_module("attendance", "manage_settings")
+@require_recent_auth
+def api_v2_emergency_holiday():
+    """Declare an after-the-fact emergency closure holiday and void unnotified_absence flags on that date."""
+    data = get_json_object()
+    try:
+        hol_date = date.fromisoformat(str(data.get("holiday_date") or business_today().isoformat()))
+    except ValueError:
+        return jsonify({"error": "Valid holiday_date required", "code": "validation_error"}), 400
+    name = str(data.get("holiday_name") or "Emergency Closure").strip()[:120]
+    reason = str(data.get("declared_reason") or "").strip()
+    if len(reason) < 10:
+        return jsonify({"error": "declared_reason must be at least 10 characters", "code": "validation_error"}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO holidays (holiday_date, name, declared_by, declared_reason, declared_after_fact)
+            VALUES (%s, %s, %s, %s, TRUE)
+            ON CONFLICT (holiday_date) DO UPDATE SET
+                name = EXCLUDED.name,
+                declared_by = EXCLUDED.declared_by,
+                declared_reason = EXCLUDED.declared_reason,
+                declared_after_fact = TRUE
+            RETURNING *
+            """,
+            (hol_date, name, g.current_user["id"], reason),
+        )
+        hol = cur.fetchone()
+        cur.execute(
+            """
+            UPDATE employee_red_flags
+            SET status = 'voided', voided_by = %s, voided_reason = %s
+            WHERE flag_type = 'unnotified_absence' AND work_date = %s AND status IN ('open', 'held_outage')
+            """,
+            (g.current_user["id"], f"Emergency holiday declared: {reason[:200]}", hol_date),
+        )
+        voided_cnt = cur.rowcount or 0
+        cur.execute("SELECT id FROM employees WHERE status = 'active'")
+        for emp_row in cur.fetchall():
+            cur.execute(
+                "INSERT INTO attendance_recompute_queue (employee_id, work_date) VALUES (%s, %s) ON CONFLICT (employee_id, work_date) DO UPDATE SET queued_at = NOW(), attempts = 0",
+                (emp_row["id"], hol_date),
+            )
+        log_audit("emergency_holiday_declared", "holiday", hol["id"], new_data={"holiday_date": hol_date.isoformat(), "voided_flags": voided_cnt}, cur=cur)
+    return jsonify({"ok": True, "holiday": hol, "voided_flags": voided_cnt}), 201
+
+
+@attendance_bp.route("/attendance/api/late-explanations", methods=["GET", "POST"])
+@require_module("attendance", "view")
+def api_v2_late_explanations():
+    from app.attendance_engine import submit_late_explanation
+    from app.permissions import scope_sql as perm_scope_sql
+
+    user = g.current_user
+    if request.method == "GET":
+        sc_sql, sc_params = perm_scope_sql(user, "attendance", "view", alias="le")
+        rows = query_all(
+            f"""
+            SELECT le.*, e.full_name, e.employee_code
+            FROM late_explanations le
+            JOIN employees e ON e.id = le.employee_id
+            WHERE {sc_sql}
+            ORDER BY (le.status = 'pending') DESC, le.work_date DESC, le.id DESC
+            LIMIT 200
+            """,  # nosec B608  # sc_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+            tuple(sc_params),
+        )
+        return jsonify({"ok": True, "explanations": rows})
+
+    if not has_permission(user, "attendance", "create"):
+        return jsonify({"error": "Forbidden", "code": "forbidden"}), 403
+    emp = query_one("SELECT id FROM employees WHERE user_id = %s", (user["id"],))
+    if not emp:
+        return jsonify({"error": "Employee profile required", "code": "not_found"}), 404
+    data = get_json_object()
+    allowed = {"work_date", "reason_code", "reason_text", "evidence_url"}
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        return jsonify({"error": f"Unknown fields: {', '.join(unknown)}", "code": "unknown_fields"}), 400
+    try:
+        wd = date.fromisoformat(str(data.get("work_date") or ""))
+    except ValueError:
+        return jsonify({"error": "Valid work_date (YYYY-MM-DD) is required", "code": "validation_error"}), 400
+    try:
+        row = submit_late_explanation(
+            emp["id"],
+            wd,
+            str(data.get("reason_code") or "").strip(),
+            str(data.get("reason_text") or ""),
+            str(data.get("evidence_url") or "").strip(),
+            user["id"],
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_late_day"}), 422
+    except ValueError as exc:
+        code = "conflict" if "already exists" in str(exc) else "validation_error"
+        return jsonify({"error": str(exc), "code": code}), 409 if code == "conflict" else 400
+    return jsonify({"ok": True, "explanation": row}), 201
+
+
+@attendance_bp.route("/attendance/api/late-explanations/<int:exp_id>/decide", methods=["POST"])
+@require_module("attendance", "approve")
+@require_recent_auth
+def api_v2_decide_late_explanation(exp_id: int):
+    from app.attendance_engine import decide_late_explanation
+
+    user = g.current_user
+    exp = query_one("SELECT * FROM late_explanations WHERE id = %s", (exp_id,))
+    if not exp or not _attendance_employee_scope(user, exp["employee_id"], "approve"):
+        return jsonify({"error": "Late explanation not found", "code": "not_found"}), 404
+    data = get_json_object()
+    try:
+        res = decide_late_explanation(
+            exp_id,
+            str(data.get("decision") or "").strip(),
+            str(data.get("review_note") or data.get("note") or ""),
+            user["id"],
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, **res})
+
+
+@attendance_bp.route("/attendance/api/late-explanations/<int:exp_id>/withdraw", methods=["POST"])
+@require_module("attendance", "view")
+def api_v2_withdraw_late_explanation(exp_id: int):
+    from app.attendance_engine import withdraw_late_explanation
+
+    try:
+        updated = withdraw_late_explanation(exp_id, g.current_user["id"])
+    except LookupError as exc:
+        return jsonify({"error": str(exc), "code": "not_found"}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "conflict"}), 409
+    return jsonify({"ok": True, "explanation": updated})
+
+
+@attendance_bp.route("/attendance/api/overtime", methods=["GET"])
+@require_module("attendance", "view")
+def api_v2_list_overtime():
+    from app.permissions import scope_sql as perm_scope_sql
+
+    sc_sql, sc_params = perm_scope_sql(g.current_user, "attendance", "view", alias="oc")
+    rows = query_all(
+        f"""
+        SELECT oc.*, e.full_name, e.employee_code
+        FROM overtime_candidates oc
+        JOIN employees e ON e.id = oc.employee_id
+        WHERE {sc_sql} AND oc.status <> 'superseded'
+        ORDER BY (oc.status = 'pending') DESC, oc.work_date DESC, oc.id DESC
+        LIMIT 200
+        """,  # nosec B608  # sc_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        tuple(sc_params),
+    )
+    return jsonify({"ok": True, "overtime": rows})
+
+
+@attendance_bp.route("/attendance/api/overtime/<int:cand_id>/decide", methods=["POST"])
+@require_module("attendance", "approve")
+@require_recent_auth
+def api_v2_decide_overtime(cand_id: int):
+    from app.attendance_engine import decide_overtime_candidate
+
+    user = g.current_user
+    cand = query_one("SELECT * FROM overtime_candidates WHERE id = %s", (cand_id,))
+    if not cand or not _attendance_employee_scope(user, cand["employee_id"], "approve"):
+        return jsonify({"error": "Overtime candidate not found", "code": "not_found"}), 404
+    data = get_json_object()
+    try:
+        approved_min = int(data["approved_minutes"]) if data.get("approved_minutes") not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "approved_minutes must be an integer", "code": "validation_error"}), 400
+    try:
+        with db_cursor(commit=True) as cur:
+            updated = decide_overtime_candidate(
+                cur,
+                cand_id,
+                str(data.get("action") or "").strip().lower(),
+                user["id"],
+                approved_minutes=approved_min,
+                note=str(data.get("note") or ""),
+            )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "forbidden"}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "candidate": updated})
+
+
+@attendance_bp.route("/attendance/api/overtime/bulk-decide", methods=["POST"])
+@require_module("attendance", "approve")
+@require_recent_auth
+def api_v2_bulk_decide_overtime():
+    from app.attendance_engine import decide_overtime_candidate
+
+    user = g.current_user
+    data = get_json_object()
+    ids = data.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 50:
+        return jsonify({"error": "ids must be a list of 1 to 50 overtime candidate IDs", "code": "validation_error"}), 400
+    action = str(data.get("action") or "approve").strip().lower()
+    note = str(data.get("note") or "")
+    try:
+        int_ids = [int(x) for x in ids]
+    except (TypeError, ValueError):
+        return jsonify({"error": "ids must contain integers", "code": "validation_error"}), 400
+
+    updated_rows = []
+    with db_cursor(commit=True) as cur:
+        for cid in int_ids:
+            cur.execute("SELECT employee_id FROM overtime_candidates WHERE id = %s", (cid,))
+            c = cur.fetchone()
+            if not c or not _attendance_employee_scope(user, c["employee_id"], "approve"):
+                return jsonify({"error": f"Overtime candidate {cid} not found", "code": "not_found"}), 404
+            try:
+                updated_rows.append(decide_overtime_candidate(cur, cid, action, user["id"], note=note))
+            except PermissionError as exc:
+                return jsonify({"error": str(exc), "code": "forbidden"}), 403
+            except ValueError as exc:
+                return jsonify({"error": str(exc), "code": "validation_error"}), 400
+    return jsonify({"ok": True, "updated": updated_rows})
+
+
+@attendance_bp.route("/attendance/api/off-day-awards", methods=["GET"])
+@require_module("attendance", "view")
+def api_v2_list_off_day_awards():
+    from app.permissions import scope_sql as perm_scope_sql
+
+    sc_sql, sc_params = perm_scope_sql(g.current_user, "attendance", "view", alias="oa")
+    rows = query_all(
+        f"""
+        SELECT oa.*, e.full_name, e.employee_code
+        FROM off_day_work_awards oa
+        JOIN employees e ON e.id = oa.employee_id
+        WHERE {sc_sql} AND oa.status <> 'voided'
+        ORDER BY oa.work_date DESC, oa.id DESC
+        LIMIT 200
+        """,  # nosec B608  # sc_sql built from static scope_sql allow-list; values bound, see docs/security/SQL_REVIEW.md
+        tuple(sc_params),
+    )
+    return jsonify({"ok": True, "awards": rows})
+
+
+@attendance_bp.route("/attendance/api/off-day-awards/<int:award_id>/verify", methods=["POST"])
+@require_module("attendance", "approve")
+@require_recent_auth
+def api_v2_verify_off_day_award(award_id: int):
+    user = g.current_user
+    award = query_one("SELECT * FROM off_day_work_awards WHERE id = %s", (award_id,))
+    if not award or not _attendance_employee_scope(user, award["employee_id"], "approve"):
+        return jsonify({"error": "Off-day award not found", "code": "not_found"}), 404
+    data = get_json_object()
+    verif = str(data.get("verification") or "").strip().lower()
+    if verif not in ("hr_verified", "rejected"):
+        return jsonify({"error": "verification must be 'hr_verified' or 'rejected'", "code": "validation_error"}), 400
+    emp = query_one("SELECT user_id FROM employees WHERE id = %s", (award["employee_id"],))
+    if emp and emp["user_id"] == user["id"]:
+        return jsonify({"error": "Cannot verify your own off-day work award", "code": "forbidden"}), 403
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "UPDATE off_day_work_awards SET verification = %s, verified_by = %s WHERE id = %s AND status = 'accrued' RETURNING *",
+            (verif, user["id"], award_id),
+        )
+        updated = cur.fetchone()
+        if not updated:
+            return jsonify({"error": "Off-day award is locked or voided", "code": "conflict"}), 409
+        log_audit("off_day_award_verified", "off_day_work_award", award_id, new_data={"verification": verif}, cur=cur)
+    return jsonify({"ok": True, "award": updated})
+
+
+@attendance_bp.route("/attendance/api/streaks/<int:employee_id>", methods=["GET"])
+@require_module("attendance", "view")
+def api_v2_employee_streaks(employee_id: int):
+    from app.attendance_engine import desired_late_penalties
+
+    if not _attendance_employee_scope(g.current_user, employee_id, "view"):
+        return jsonify({"error": "Employee not found", "code": "not_found"}), 404
+    today = business_today()
+    with db_cursor(commit=False) as cur:
+        streak = desired_late_penalties(cur, employee_id, today - timedelta(days=400), today)
+    penalties = query_all(
+        "SELECT * FROM late_streak_penalties WHERE employee_id = %s ORDER BY trigger_date DESC, id DESC LIMIT 100",
+        (employee_id,),
+    )
+    return jsonify({"ok": True, "employee_id": employee_id, "counter": streak["counter"], "current_dates": [d.isoformat() for d in streak["current_dates"]], "penalties": penalties})
+
+
+@attendance_bp.route("/attendance/api/v2/shadow-diff", methods=["GET"])
+@require_module("attendance", "approve")
+def api_v2_shadow_diff():
+    """Compare legacy vs v2 attendance statuses per person per day before engine cutover (§4.9, §8.4)."""
+    from calendar import monthrange
+    from app.attendance_engine import generate_attendance_shadow_diff
+    from app.safe_input import bounded_int
+
+    today = business_today()
+    month_key = (request.args.get("month") or "").strip()
+    if month_key:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month_key):
+            return jsonify({"error": "month must be YYYY-MM", "code": "validation_error"}), 400
+        yy, mm = map(int, month_key.split("-", 1))
+        from_d = date(yy, mm, 1)
+        to_d = date(yy, mm, monthrange(yy, mm)[1])
+    else:
+        to_d = _query_date("to", today)
+        from_d = _query_date("from", to_d.replace(day=1))
+    if to_d < from_d or (to_d - from_d).days > 62:
+        return jsonify({"error": "Date range must be between 0 and 62 days", "code": "validation_error"}), 400
+
+    emp_id = bounded_int(request.args.get("employee_id"), 1, 2**31 - 1) if request.args.get("employee_id") else None
+    with db_cursor(commit=False) as cur:
+        report = generate_attendance_shadow_diff(cur, from_d, to_d, employee_id=emp_id)
+    return jsonify({"ok": True, **report})

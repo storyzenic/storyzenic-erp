@@ -1,0 +1,102 @@
+/* StoryZenic Digital ERP v3 Phase 0 UI (loaded only while QUICK_WINS_V3=on).
+ * Theme tokens only (no fixed colors), so dark and light both work; tap targets 44 px on phones. */
+
+.sz-v3-muted { padding: 8px 10px; font-size: 12px; color: var(--text-secondary); }
+.sz-v3-crumb-home { color: var(--text-secondary); text-decoration: none; }
+.sz-v3-crumb-grp { color: var(--text-secondary); }
+
+/* ---------------------------------------------------------------- palette */
+.sz-pal-backdrop { align-items: flex-start; padding-top: 10vh; z-index: 260; }
+.sz-pal { width: min(620px, 100%); padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.sz-pal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sz-pal-title { margin: 0; font-size: 15px; font-weight: 600; }
+.sz-pal-input { width: 100%; font-size: 15px; min-height: 40px; }
+.sz-pal-list { max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.sz-pal-group { font-size: 12px; font-weight: 600; color: var(--text-secondary); padding: 10px 10px 4px; }
+.sz-pal-opt {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  min-height: 40px; padding: 8px 10px; border-radius: var(--r-md);
+  color: var(--text-primary); text-decoration: none; font-size: 13.5px;
+}
+.sz-pal-opt.active, .sz-pal-opt:hover { background: var(--brand-yellow-soft); color: var(--text-primary); box-shadow: inset 3px 0 0 var(--brand-yellow); }
+.sz-pal-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sz-pal-meta { flex: none; font-size: 12px; color: var(--text-secondary); max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sz-pal-empty { padding: 18px 10px; font-size: 13px; color: var(--text-secondary); text-align: center; }
+.sz-pal-hint { margin: 0; font-size: 12px; color: var(--text-secondary); }
+.sz-pal-hint kbd {
+  font-family: var(--font-mono); font-size: 11px; padding: 1px 5px; border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text-secondary);
+}
+
+/* ---------------------------------------------------------------- edit form (static/js/inline-edit.js) */
+.sz-edit-backdrop { z-index: 240; }
+.sz-edit-dialog { width: min(640px, 100%); display: flex; flex-direction: column; gap: 12px; }
+.sz-edit-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.sz-edit-title { margin: 0; font-size: 17px; font-weight: 600; }
+.sz-edit-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.sz-edit-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sz-edit-field.wide { grid-column: 1 / -1; }
+.sz-edit-field label, .sz-edit-field .sz-edit-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.sz-edit-field .br-input, .sz-edit-field select, .sz-edit-field textarea { width: 100%; min-height: 36px; }
+.sz-edit-field textarea { min-height: 96px; resize: vertical; }
+.sz-edit-value { font-size: 13.5px; color: var(--text-primary); padding: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.sz-edit-value.empty { color: var(--text-secondary); }
+.sz-edit-err { font-size: 12px; color: var(--st-danger); min-height: 0; }
+.sz-edit-field [aria-invalid="true"] { border-color: var(--st-danger); }
+.sz-edit-note { font-size: 12px; color: var(--text-secondary); }
+.sz-edit-banner { border-radius: var(--r-md); padding: 10px 12px; font-size: 13px; border: 1px solid var(--border-strong); background: var(--bg-elevated); }
+.sz-edit-banner.bad { border-color: var(--st-danger); background: var(--st-danger-bg); }
+.sz-edit-banner.warn { border-color: var(--st-warn); background: var(--st-warn-bg); }
+.sz-edit-banner ul { margin: 6px 0 0; padding-left: 18px; }
+.sz-edit-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.sz-edit-history { font-size: 12.5px; color: var(--text-secondary); }
+.sz-edit-history summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.sz-edit-history ol { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+
+/* ---------------------------------------------------------------- goals page */
+.sz-goal-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.sz-goal-actions .br-btn, .sz-kr-actions .br-btn { padding: 3px 9px; font-size: 11.5px; }
+.sz-kr-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.sz-kr-source { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+.sz-kr-history { margin: 4px 0 0; padding: 0; list-style: none; font-size: 11.5px; color: var(--text-secondary); }
+.sz-kr-history li { margin-top: 2px; }
+.sz-goal-desc { font-size: 12.5px; color: var(--text-secondary); margin-top: 6px; white-space: pre-wrap; }
+.sz-chip-archived { background: var(--st-neutral-bg); color: var(--text-secondary); }
+
+/* ---------------------------------------------------------------- website intake chips */
+.sz-intake { display: inline-flex; align-items: center; gap: 4px; }
+.sz-intake-note { font-size: 11.5px; color: var(--text-secondary); margin-top: 4px; max-width: 260px; }
+
+/* ---------------------------------------------------------------- settings forms */
+.sz-v3-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.sz-v3-form .sz-edit-field.wide { grid-column: 1 / -1; }
+.sz-v3-current { font-size: 12.5px; color: var(--text-secondary); margin: 4px 0 12px; }
+.sz-v3-pending { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.sz-rule-card { border: 1px solid var(--border-subtle); border-radius: var(--r-lg); padding: 14px; margin-bottom: 12px; background: var(--bg-canvas); }
+.sz-rule-pool { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin-top: 6px; }
+.sz-rule-pool label { display: flex; align-items: center; gap: 8px; font-size: 13px; min-height: 32px; }
+.sz-rule-mode { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; }
+.sz-rule-mode label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+fieldset.sz-v3-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+fieldset.sz-v3-fieldset legend { font-size: 12px; font-weight: 600; color: var(--text-secondary); padding: 0; margin-bottom: 4px; }
+.sz-v3-highlight { outline: 2px solid var(--brand-yellow); outline-offset: 2px; background: var(--brand-yellow-soft); }
+.sz-settings-shell { display: grid; grid-template-columns: minmax(230px, 260px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.sz-settings-nav { position: sticky; top: 76px; display: flex; flex-direction: column; gap: 5px; }
+
+@media (max-width: 768px) {
+  .sz-settings-shell { grid-template-columns: 1fr; }
+  .sz-settings-nav { position: static; }
+  .sz-settings-nav .br-nav-item { min-height: 44px; }
+}
+
+@media (max-width: 640px) {
+  .sz-pal-backdrop { padding: 8px; align-items: stretch; }
+  .sz-pal { max-height: calc(100vh - 16px); }
+  .sz-pal-list { max-height: none; flex: 1; }
+  .sz-pal-opt { min-height: 44px; }
+  .sz-pal-meta { max-width: 40%; }
+  .sz-edit-form, .sz-v3-form { grid-template-columns: 1fr; }
+  .sz-edit-actions .br-btn, .sz-goal-actions .br-btn, .sz-kr-actions .br-btn, .sz-pal-close { min-height: 44px; }
+  .sz-rule-pool label, .sz-rule-mode label { min-height: 44px; }
+  .br-header-right .br-menu-pop { max-width: calc(100vw - 24px); }
+}

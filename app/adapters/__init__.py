@@ -70,7 +70,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("brevo", "Brevo (Sendinblue)", "email", "manual", ["api_key"], ["sender_name", "sender_email"]),
     _prov("zoho_mail", "Zoho Mail", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "account_id"], "https://accounts.zoho.com/oauth/v2/auth", "https://accounts.zoho.com/oauth/v2/token", "ZohoMail.messages.ALL"),
     _prov("google_calendar", "Google Calendar", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "calendar_id"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/calendar.events"),
-    _prov("calendly", "Calendly Scheduling", "email", "oauth2", ["client_secret", "refresh_token"], ["client_id", "ics_feed_url", "scheduling_url"], "https://auth.calendly.com/oauth/authorize", "https://auth.calendly.com/oauth/token", "default"),
+    _prov("calendly", "Calendly Scheduling", "email", "oauth2", ["client_secret", "refresh_token", "access_token", "personal_access_token", "webhook_signing_key"], ["client_id", "ics_feed_url", "scheduling_url", "organization_uri", "webhook_uri", "webhook_scope"], "https://auth.calendly.com/oauth/authorize", "https://auth.calendly.com/oauth/token", "default"),
     _prov("apple_ical", "Apple iCloud / CalDAV ICS", "email", "manual", [], ["ics_feed_url", "calendar_name"]),
     # Storage & Video Review (8)
     _prov("google_drive", "Google Drive", "storage", "oauth2", ["client_secret", "oauth_refresh_token"], ["client_id", "root_folder_id", "template_folders"], "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://www.googleapis.com/auth/drive.file"),
@@ -87,6 +87,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
     _prov("webflow", "Webflow", "crm", "oauth2", ["client_secret", "access_token"], ["client_id", "site_id"], "https://webflow.com/oauth/authorize", "https://api.webflow.com/oauth/access_token", "sites:read,forms:read"),
     _prov("typeform", "Typeform", "crm", "oauth2", ["client_secret", "access_token"], ["client_id", "workspace_id"], "https://api.typeform.com/oauth/authorize", "https://api.typeform.com/oauth/token", "forms:read,responses:read"),
     _prov("tally", "Tally Forms", "crm", "manual", ["signing_secret", "api_key"], ["workspace_id"]),
+    _prov("youtube_data", "YouTube Data API v3", "crm", "manual", ["api_key"], ["daily_quota_units"]),
     _prov("vercel", "Vercel Deployments", "website", "manual", ["deploy_hook_url", "api_token"], ["project_name", "production_url"]),
     _prov("sanity", "Sanity CMS", "website", "manual", ["api_token"], ["project_id", "dataset"]),
     _prov("indexnow", "IndexNow Search", "website", "manual", ["indexnow_key", "admin_secret"], ["site_url"]),
@@ -194,6 +195,7 @@ def get_connection_public(provider: str) -> dict[str, Any] | None:
 
 _EXTRA_SECRET_KEYS = {
     "access_token", "refresh_token", "client_secret", "webhook_secret", "signing_secret",
+    "webhook_signing_key", "personal_access_token",
     "api_key", "api_secret", "smtp_user", "smtp_password", "app_password", "bot_token",
 }
 _SMTP_ALLOWED_PORTS = {25, 465, 587, 2525}
@@ -1056,6 +1058,180 @@ class AIGatewayAdapter:
         record_integration_event("ai_gateway", task_type, {"provider": provider, "prompt_len": len(prompt)}, status="queued")
         return {"ok": True, "status": "queued", "provider": provider}
 
+    @staticmethod
+    def resolve_provider_key(provider: str) -> tuple[bool, str, str]:
+        """Return (gateway_enabled, api_key, default_model) for provider."""
+        active, sec, cfg = _provider_active("ai_gateway", "AI_GATEWAY_ENABLED")
+        prov = (provider or cfg.get("default_provider") or "claude").strip().lower()
+        if prov not in AIGatewayAdapter.SUPPORTED_PROVIDERS:
+            return False, "", ""
+        key_val = (sec.get(f"{prov}_api_key") or "").strip()
+        if not key_val:
+            p_active, p_sec, p_cfg = _provider_active(prov)
+            if p_active and p_sec.get("api_key"):
+                key_val = str(p_sec["api_key"]).strip()
+                active = True
+                cfg = {**cfg, **p_cfg}
+        if not key_val:
+            key_val = (os.environ.get(f"{prov.upper()}_API_KEY") or "").strip()
+        default_models = {
+            "claude": "claude-3-5-sonnet-latest",
+            "gemini": "gemini-2.5-flash",
+            "grok": "grok-2-latest",
+        }
+        model = str(cfg.get("default_model") or default_models[prov]).strip()
+        return bool(active and key_val), key_val, model
+
+    @staticmethod
+    def generate_structured(
+        provider: str,
+        system_prompt: str,
+        user_prompt: str,
+        model: str = "",
+        timeout: int = 30,
+    ) -> dict[str, Any]:
+        """Execute a bounded single-turn structured JSON prompt via safe_http_request."""
+        prov = (provider or "claude").strip().lower()
+        if prov not in AIGatewayAdapter.SUPPORTED_PROVIDERS:
+            return {"ok": False, "status": "error", "error": f"Unsupported provider: {prov}"}
+        enabled, api_key, default_model = AIGatewayAdapter.resolve_provider_key(prov)
+        if not enabled or not api_key:
+            return {"ok": False, "status": "unconfigured", "error": f"{prov} key missing or AI gateway disabled."}
+        chosen_model = (model or default_model).strip()
+        if prov == "claude":
+            url = "https://api.anthropic.com/v1/messages"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            }
+            payload = {
+                "model": chosen_model,
+                "max_tokens": 1200,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+        elif prov == "gemini":
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen_model}:generateContent?{_urlencode({'key': api_key})}"
+            headers = {"Content-Type": "application/json"}
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+        else:  # grok
+            url = "https://api.x.ai/v1/chat/completions"
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+            payload = {
+                "model": chosen_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+        code, raw = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers, timeout=min(int(timeout), 30))
+        if code >= 400:
+            return {"ok": False, "status": "http_error", "error": f"HTTP {code}", "raw": raw[:300]}
+        parsed = json.loads(raw or "{}")
+        text = ""
+        in_tok = 0
+        out_tok = 0
+        if prov == "claude":
+            text = "".join(str(b.get("text") or "") for b in (parsed.get("content") or []) if isinstance(b, dict))
+            usage = parsed.get("usage") or {}
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+        elif prov == "gemini":
+            cands = parsed.get("candidates") or []
+            if cands:
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            usage = parsed.get("usageMetadata") or {}
+            in_tok = int(usage.get("promptTokenCount") or 0)
+            out_tok = int(usage.get("candidatesTokenCount") or 0)
+        else:
+            choices = parsed.get("choices") or []
+            if choices:
+                text = str(((choices[0].get("message") or {}).get("content")) or "")
+            usage = parsed.get("usage") or {}
+            in_tok = int(usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("completion_tokens") or 0)
+        cost_micros = int(round(in_tok * 3 + out_tok * 15))
+        return {
+            "ok": True,
+            "provider": prov,
+            "model": chosen_model,
+            "text": text,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd_micros": cost_micros,
+        }
+
+
+class YouTubeDataAdapter:
+    """Public channel statistics via YouTube Data API v3 (`safe_http_request`)."""
+
+    @staticmethod
+    def is_configured() -> tuple[bool, str]:
+        active, sec, _ = _provider_active("youtube_data")
+        key = (sec.get("api_key") or os.environ.get("YOUTUBE_DATA_API_KEY") or "").strip()
+        if not key:
+            return False, ""
+        return bool(active or os.environ.get("YOUTUBE_DATA_API_KEY")), key
+
+    @staticmethod
+    def fetch_channel_stats(channel_id: str, timeout: int = 15) -> dict[str, Any]:
+        ok, api_key = YouTubeDataAdapter.is_configured()
+        if not ok:
+            return {"ok": False, "status": "unconfigured", "quota_units": 0}
+        cid = (channel_id or "").strip()
+        if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+            return {"ok": False, "status": "invalid_channel_id", "quota_units": 0}
+        q1 = _urlencode({"part": "statistics,contentDetails", "id": cid, "key": api_key})
+        code, raw = safe_http_request(f"https://www.googleapis.com/youtube/v3/channels?{q1}", timeout=timeout)
+        quota_used = 1
+        if code >= 400:
+            return {"ok": False, "status": "http_error", "error": f"HTTP {code}", "quota_units": quota_used}
+        items = (json.loads(raw or "{}").get("items")) or []
+        if not items:
+            return {"ok": False, "status": "not_found", "quota_units": quota_used}
+        ch = items[0]
+        subs = int(((ch.get("statistics") or {}).get("subscriberCount")) or 0)
+        uploads_pl = (((ch.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")) or ""
+        cadence = None
+        avg_min = None
+        if uploads_pl:
+            q2 = _urlencode({"part": "contentDetails", "playlistId": uploads_pl, "maxResults": 10, "key": api_key})
+            c2, r2 = safe_http_request(f"https://www.googleapis.com/youtube/v3/playlistItems?{q2}", timeout=timeout)
+            quota_used += 1
+            if c2 < 400:
+                v_items = (json.loads(r2 or "{}").get("items")) or []
+                vids = [str((it.get("contentDetails") or {}).get("videoId") or "") for it in v_items]
+                vids = [v for v in vids if v]
+                if vids:
+                    q3 = _urlencode({"part": "contentDetails", "id": ",".join(vids), "key": api_key})
+                    c3, r3 = safe_http_request(f"https://www.googleapis.com/youtube/v3/videos?{q3}", timeout=timeout)
+                    quota_used += 1
+                    if c3 < 400:
+                        durs: list[float] = []
+                        for vrow in (json.loads(r3 or "{}").get("items")) or []:
+                            iso = str((vrow.get("contentDetails") or {}).get("duration") or "")
+                            m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso)
+                            if m:
+                                secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+                                durs.append(secs / 60.0)
+                        if durs:
+                            avg_min = round(sum(durs) / len(durs), 2)
+                        cadence = round(len(vids) * 1.0, 2)
+        return {
+            "ok": True,
+            "subscriber_count": subs,
+            "upload_cadence_per_month": cadence,
+            "avg_video_minutes": avg_min,
+            "quota_units": quota_used,
+        }
+
 
 # ---------------------------------------------------------------------------
 # P1-18 & P2-22: SSRF Guard (Pinned-IP + No-Redirect), Real OAuth2 Token Exchange & Email Transport
@@ -1513,3 +1689,118 @@ class EmailTransportAdapter:
 
         status_code, _ = safe_http_request(api_url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers, timeout=15)
         return {"ok": status_code < 400, "provider": prov, "mode": "rest", "status": status_code, "to": to_addr}
+
+
+class PushNotificationAdapter:
+    """Disabled-by-default mobile push notification adapter for FCM (Android/Web) and APNs (iOS)."""
+
+    @staticmethod
+    def is_enabled() -> bool:
+        return _flag("API_V1_PUSH_ENABLED")
+
+    @staticmethod
+    def _provider_for_platform(platform: str) -> str:
+        return "apns" if (platform or "").strip().lower() == "ios" else "fcm"
+
+    @staticmethod
+    def send_to_device(
+        device: dict[str, Any],
+        title: str,
+        body: str,
+        data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        from app.crypto_vault import decrypt_sensitive_field
+
+        platform = str(device.get("platform") or "android").strip().lower()
+        provider = PushNotificationAdapter._provider_for_platform(platform)
+        device_id = strip_control(str(device.get("device_id") or ""), 128)
+        clean_title = strip_control(title, 160)
+        clean_body = strip_control(body, 500)
+        token_enc = str(device.get("push_token_encrypted") or "").strip()
+
+        if device.get("revoked_at") is not None:
+            record_integration_event(
+                provider,
+                "push_skipped_revoked",
+                {"device_id": device_id, "platform": platform, "title": clean_title},
+                idempotency_key,
+                "skipped",
+            )
+            return {"sent": False, "status": "revoked", "provider": provider, "device_id": device_id}
+
+        if not PushNotificationAdapter.is_enabled():
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title, "body_preview": clean_body[:120]},
+                idempotency_key,
+                "disabled",
+            )
+            return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "Push notification adapter disabled"}
+
+        push_token = decrypt_sensitive_field(token_enc, strict=False)
+        if not push_token:
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title},
+                idempotency_key,
+                "skipped",
+                error_message="missing_push_token",
+            )
+            return {"sent": False, "status": "skipped", "provider": provider, "device_id": device_id, "reason": "No push token registered"}
+
+        if _is_testing():
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title, "body_preview": clean_body[:120]},
+                idempotency_key,
+                "skipped",
+            )
+            return {"sent": False, "status": "skipped", "provider": provider, "device_id": device_id, "reason": "Push live send skipped under tests"}
+
+        if provider == "fcm":
+            project_id = (os.environ.get("FCM_PROJECT_ID") or "").strip()
+            server_key = (os.environ.get("FCM_SERVER_KEY") or "").strip()
+            if not project_id or not server_key:
+                record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform}, idempotency_key, "disabled", error_message="missing_fcm_credentials")
+                return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "FCM credentials not configured"}
+            url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+            payload = {"message": {"token": push_token, "notification": {"title": clean_title, "body": clean_body}, "data": {str(k): str(v) for k, v in (data or {}).items()}}}
+            code, _ = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers={"Authorization": f"Bearer {server_key}", "Content-Type": "application/json"}, timeout=10)
+            ok = 200 <= code < 300
+            record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform, "title": clean_title}, idempotency_key, "sent" if ok else "failed", error_message="" if ok else f"HTTP {code}")
+            return {"sent": ok, "status": "sent" if ok else "failed", "provider": provider, "device_id": device_id}
+
+        bundle_id = (os.environ.get("APNS_BUNDLE_ID") or "").strip()
+        key_id = (os.environ.get("APNS_KEY_ID") or "").strip()
+        team_id = (os.environ.get("APNS_TEAM_ID") or "").strip()
+        if not bundle_id or not key_id or not team_id:
+            record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform}, idempotency_key, "disabled", error_message="missing_apns_credentials")
+            return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "APNs credentials not configured"}
+        url = f"https://api.push.apple.com/3/device/{push_token}"
+        payload = {"aps": {"alert": {"title": clean_title, "body": clean_body}}, "data": data or {}}
+        code, _ = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers={"apns-topic": bundle_id, "Content-Type": "application/json"}, timeout=10)
+        ok = 200 <= code < 300
+        record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform, "title": clean_title}, idempotency_key, "sent" if ok else "failed", error_message="" if ok else f"HTTP {code}")
+        return {"sent": ok, "status": "sent" if ok else "failed", "provider": provider, "device_id": device_id}
+
+    @staticmethod
+    def send_to_user(
+        user_id: int,
+        title: str,
+        body: str,
+        data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        devices = query_all(
+            "SELECT * FROM api_devices WHERE user_id = %s AND revoked_at IS NULL ORDER BY id ASC",
+            (user_id,),
+        )
+        results: list[dict[str, Any]] = []
+        for dev in devices:
+            per_dev_key = f"{idempotency_key}:dev:{dev['id']}" if idempotency_key else None
+            results.append(PushNotificationAdapter.send_to_device(dev, title, body, data=data, idempotency_key=per_dev_key))
+        return results

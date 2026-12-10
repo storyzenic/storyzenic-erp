@@ -1,0 +1,143 @@
+{
+  "teams": [
+    {
+      "id": "team-sz-1",
+      "name": "StoryZenic Studio",
+      "members": [
+        {"user": {"id": 9001, "username": "editor1", "email": "editor@storyzenic.com"}},
+        {"user": {"id": 9002, "username": "pm1", "email": "pm@storyzenic.com"}},
+        {"user": {"id": 9003, "username": "contractor_x", "email": "unmatched.freelancer@external.example"}}
+      ]
+    }
+  ],
+  "spaces_by_team": {
+    "team-sz-1": [
+      {"id": "space-prod-1", "name": "Client Production"}
+    ]
+  },
+  "folders_by_space": {
+    "space-prod-1": [
+      {"id": "folder-yt-1", "name": "YouTube Retainers"}
+    ]
+  },
+  "lists_by_folder": {
+    "folder-yt-1": [
+      {
+        "id": "cu-list-p4",
+        "name": "Team",
+        "statuses": [
+          {"status": "TO DO", "type": "open", "color": "#F2C94C"},
+          {"status": "IN PROGRESS", "type": "custom", "color": "#3B82F6"},
+          {"status": "IN REVIEW", "type": "custom", "color": "#F97316"},
+          {"status": "COMPLETED", "type": "closed", "color": "#15803D"}
+        ]
+      }
+    ]
+  },
+  "folderless_lists_by_space": {
+    "space-prod-1": []
+  },
+  "fields_by_list": {
+    "cu-list-p4": [
+      {"id": "cf-cu-1", "name": "Video Hook Score", "type": "number"},
+      {"id": "cf-cu-2", "name": "Sponsor Name", "type": "text"}
+    ]
+  },
+  "tasks_by_list": {
+    "cu-list-p4": [
+      {
+        "id": "cu-task-101",
+        "name": "HOLY #136 Main Documentary Cut",
+        "description": "Long form edit imported from ClickUp fixture.",
+        "status": {"status": "IN PROGRESS", "type": "custom"},
+        "priority": {"id": "2"},
+        "date_created": "1764547200000",
+        "date_updated": "1764633600000",
+        "due_date": "1765324800000",
+        "time_estimate": 43200000,
+        "assignees": [{"id": 9001, "email": "editor@storyzenic.com"}],
+        "tags": [{"name": "YouTube"}, {"name": "Retention"}],
+        "custom_fields": [
+          {"id": "cf-cu-1", "name": "Video Hook Score", "value": "9.5"}
+        ],
+        "attachments": [
+          {"id": "att-1", "title": "Raw Footage Drive", "url": "https://drive.google.com/drive/folders/holy136raw"},
+          {"id": "att-bad-1", "title": "Insecure Local File", "url": "http://127.0.0.1/evil.mp4"},
+          {"id": "att-bad-2", "title": "Plain HTTP Link", "url": "http://example.com/footage.mp4"}
+        ],
+        "checklists": [
+          {
+            "id": "cl-101",
+            "name": "Long form",
+            "items": [
+              {"id": "cli-1", "name": "Footage check", "resolved": true, "orderindex": 0},
+              {"id": "cli-2", "name": "Sound & color", "resolved": false, "orderindex": 1}
+            ]
+          }
+        ],
+        "subtasks": [
+          {
+            "id": "cu-sub-101a",
+            "name": "HOLY #136 Thumbnail Concept",
+            "status": {"status": "TO DO", "type": "open"},
+            "assignees": [{"id": 9001, "email": "editor@storyzenic.com"}],
+            "due_date": "1765238400000",
+            "time_estimate": 3600000
+          }
+        ],
+        "history": [
+          {"id": "h-101-1", "field": "status", "after": {"status": "IN PROGRESS"}, "date": "1764550800000"}
+        ]
+      },
+      {
+        "id": "cu-task-102",
+        "name": "HOLY #137 Completed Launch Cut",
+        "description": "Closed ClickUp task that must still import with include_closed=true.",
+        "status": {"status": "COMPLETED", "type": "closed"},
+        "priority": {"id": "1"},
+        "date_created": "1764000000000",
+        "date_updated": "1764500000000",
+        "date_closed": "1764499000000",
+        "due_date": "1764500000000",
+        "assignees": [{"id": 9001, "email": "editor@storyzenic.com"}],
+        "tags": [{"name": "Completed"}],
+        "attachments": [
+          {"id": "att-2", "title": "Final Delivery Frame", "url": "https://frame.io/presentations/holy137final"}
+        ],
+        "subtasks": [
+          {
+            "id": "cu-sub-102a",
+            "name": "Closed Subtask Captions",
+            "status": {"status": "COMPLETED", "type": "closed"},
+            "assignees": [{"id": 9001, "email": "editor@storyzenic.com"}]
+          }
+        ],
+        "history": [
+          {"id": "h-102-1", "field": "status", "after": {"status": "COMPLETED"}, "date": "1764499000000"}
+        ]
+      },
+      {
+        "id": "cu-task-103",
+        "name": "Orphan Task Without Client Prefix",
+        "description": "Task whose client prefix does not match when no default project is provided.",
+        "status": {"status": "TO DO", "type": "open"},
+        "priority": {"id": "3"},
+        "assignees": [{"id": 9003, "email": "unmatched.freelancer@external.example"}],
+        "subtasks": []
+      }
+    ]
+  },
+  "time_entries_by_task": {
+    "cu-task-101": [
+      {
+        "id": "te-cu-1",
+        "task": {"id": "cu-sub-101a"},
+        "user": {"email": "editor@storyzenic.com"},
+        "start": "1764550800000",
+        "end": "1764554400000",
+        "billable": true,
+        "description": "Thumbnail assembly pass"
+      }
+    ]
+  }
+}

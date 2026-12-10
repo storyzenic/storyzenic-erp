@@ -44,10 +44,12 @@
       <span class="br-badge">{{ pages | length }}</span>
     </div>
     <div style="display:flex;flex-direction:column;gap:5px;">
-      {% for p in pages %}
+      {% for row in (tree_rows or []) %}
+      {% set p = row.page %}
       <a href="/wiki?page={{ p.slug }}&lang={{ lang_filter }}&q={{ search_q }}"
-         class="br-nav-item {{ 'current' if active_page and active_page.slug == p.slug }}" style="justify-content:space-between;">
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ p.title }}</span>
+         class="br-nav-item {{ 'current' if active_page and active_page.slug == p.slug }}"
+         style="justify-content:space-between;padding-left:{{ 10 + row.depth * 14 }}px;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{% if row.depth > 0 %}&#8627; {% endif %}{{ p.title }}</span>
         <span class="br-badge accent">{{ p.lang | upper }}</span>
       </a>
       {% else %}
@@ -66,6 +68,18 @@
         </div>
         <span class="br-badge">{{ active_page.source_file or 'ERP Wiki' }}</span>
       </div>
+      {% if active_links %}
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        <span style="font-size:11px;color:var(--text-muted);">Linked to:</span>
+        {% for lnk in active_links %}
+        <span class="br-badge">
+          {% if lnk.deliverable_type %}Type: {{ lnk.deliverable_type }}{% endif %}
+          {% if lnk.stage_key %}Stage: {{ lnk.stage_key }}{% endif %}
+          {% if lnk.client_name %}Client: {{ lnk.client_name }}{% endif %}
+        </span>
+        {% endfor %}
+      </div>
+      {% endif %}
       <div class="sz-md" id="wiki-rendered-body">{{ rendered.html }}</div>
       {% else %}
       <div class="sz-empty">Select a wiki page from the left sidebar.</div>
@@ -119,6 +133,18 @@
           <option value="bilingual" {{ 'selected' if active_page and active_page.lang == 'bilingual' }}>Bilingual</option>
         </select>
       </div>
+      <div class="sz-field"><label>Parent Page (max depth 5)</label>
+        <select class="br-input" name="parent_id">
+          <option value="">(Top-level root)</option>
+          {% for opt in (all_pages or []) %}
+          {% if not active_page or opt.id != active_page.id %}
+          <option value="{{ opt.id }}" {{ 'selected' if active_page and active_page.parent_id == opt.id }}>{{ opt.title }}</option>
+          {% endif %}
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field"><label>Linked Deliverable Type (optional)</label><input class="br-input" name="link_deliverable_type" placeholder="long_form" value="{{ active_links[0].deliverable_type if active_links and active_links[0].deliverable_type else '' }}"></div>
+      <div class="sz-field"><label>Linked Stage Key (optional)</label><input class="br-input" name="link_stage_key" placeholder="internal_qc" value="{{ active_links[0].stage_key if active_links and active_links[0].stage_key else '' }}"></div>
       <div class="sz-field" id="wiki-write-pane" style="grid-column:1/-1;"><label>Markdown Content</label><textarea class="br-input" id="wiki-md-input" name="content_md" rows="11" required>{{ active_page.content_md if active_page else '' }}</textarea></div>
       <div id="wiki-prev-pane" class="sz-md" style="display:none;grid-column:1/-1;max-height:360px;overflow-y:auto;padding:16px;border-radius:12px;background:var(--bg-canvas);border:1px solid var(--border-subtle);"></div>
       <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;"><button class="br-btn br-btn-primary" type="submit">Publish Revision</button></div>
@@ -157,9 +183,24 @@ function toggleWikiPreview(showPrev) {
 document.getElementById('wiki-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;
+  var links = [];
+  if (f.link_deliverable_type.value.trim() || f.link_stage_key.value.trim()) {
+    links.push({
+      deliverable_type: f.link_deliverable_type.value.trim() || null,
+      stage_key: f.link_stage_key.value.trim() || null
+    });
+  }
   window.szFetch('/wiki/api/pages', {
     method: 'POST',
-    body: JSON.stringify({ title: f.title.value, slug: f.slug.value, category: f.category.value, lang: f.lang.value, content_md: f.content_md.value })
+    body: JSON.stringify({
+      title: f.title.value,
+      slug: f.slug.value,
+      category: f.category.value,
+      lang: f.lang.value,
+      parent_id: f.parent_id.value || null,
+      links: links,
+      content_md: f.content_md.value
+    })
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (d.ok) { window.szToast('Wiki revision v' + d.page.version + ' published'); location.href = '/wiki?page=' + encodeURIComponent(d.page.slug); }
     else window.szToast(d.error || 'Error', 'error');

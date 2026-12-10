@@ -43,7 +43,7 @@
           {
             "@type": "Question",
             "name": "How do clients review cuts and request revisions?",
-            "acceptedAnswer": { "@type": "Answer", "text": "Clients use our dedicated studio portal to review cuts, pin timecoded notes, and approve final deliveries." }
+            "acceptedAnswer": { "@type": "Answer", "text": "Clients receive private Frame.io / Google Drive review links, submit feedback through their dedicated producer, and sign off final deliveries." }
           }
         ]
       }
@@ -51,11 +51,8 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" data-async-css>
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ url_for('static', filename='fonts/inter/InterVariable-latin.woff2') }}">
   <script src="{{ url_for('static', filename='js/csp-actions.js') }}" defer></script>
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet"></noscript>
   <style>
     :root {
       --site-bg: {{ settings.style_json.bg_canvas }};
@@ -167,7 +164,11 @@
       <a href="#portfolio" style="color:var(--site-muted);text-decoration:none;">Portfolio</a>
       <a href="#creators" style="color:var(--site-muted);text-decoration:none;">Creators</a>
       <a href="#services" style="color:var(--site-muted);text-decoration:none;">Services</a>
-      <a href="#contact" class="btn-primary" style="padding:8px 16px;font-size:13px;">{{ settings.primary_cta_label or 'Book a Call' }}</a>
+      {% if calendly_url %}
+      <a href="{{ calendly_url }}" data-calendly-cta data-calendly-base="{{ calendly_url }}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="padding:8px 16px;font-size:13px;">Get a call</a>
+      {% else %}
+      <a href="#contact" class="btn-primary" style="padding:8px 16px;font-size:13px;">{{ settings.primary_cta_label or 'Get a call' }}</a>
+      {% endif %}
     </nav>
   </header>
 
@@ -186,6 +187,9 @@
           <h1 id="hero-headline" style="font-size:clamp(34px, 5vw, 56px);margin:16px auto 12px;max-width:780px;line-height:1.08;">{{ settings.hero_headline or sec.title }}</h1>
           <p id="hero-sub" style="color:var(--site-muted);max-width:600px;margin:0 auto 24px;">{{ settings.hero_subheadline or sec.subtitle }}</p>
           <a href="#contact" class="btn-primary">{{ settings.primary_cta_label or 'Book a Discovery Call' }}</a>
+          {% if calendly_url %}
+          <a href="{{ calendly_url }}" data-calendly-cta data-calendly-base="{{ calendly_url }}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="margin-left:10px;background:transparent;color:var(--site-yellow);border:1px solid var(--site-yellow);">Get a call</a>
+          {% endif %}
         </section>
 
         {% elif sec.type == 'metrics' %}
@@ -280,6 +284,7 @@
               <textarea id="site-contact-brief" name="brief" rows="3" required autocomplete="off" aria-label="Project Brief" placeholder="Tell us about your channel, weekly cadence, and timeline..." style="padding:10px 12px;border-radius:8px;border:1px solid var(--site-border);background:var(--site-bg);color:var(--site-text);"></textarea>
               <button class="btn-primary" type="submit">Send Inquiry</button>
               <div id="site-contact-msg" style="font-size:13px;"></div>
+              <div id="site-contact-calendly" data-calendly-base="{{ calendly_url or '' }}"></div>
             </form>
           </div>
         </section>

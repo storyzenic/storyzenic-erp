@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Automation Rules — {{ app_name }}{% endblock %}
 {% block page_title %}WORKFLOW AUTOMATIONS{% endblock %}
-{% block page_sub %}FRAPPE-PATTERN TRIGGERS · CONDITIONS · DEAD-LETTER RETRIES{% endblock %}
+{% block page_sub %}ENGINE V1 + V2 · MULTI-STEP CHAINS · ALLOW-LIST CONDITIONS · RATE LIMITS{% endblock %}
 {% block back_url %}/admin{% endblock %}
 
 {% block content %}
@@ -9,28 +9,60 @@
   <div class="br-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
       <div>
-        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>No-Code Rule Builder</span>
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Automation Builder</span>
         <h3 style="margin:6px 0 0;font-size:15px;">Create Automation Rule</h3>
       </div>
       <button class="br-btn" type="button" data-click="runDue()">Run Retry Queue</button>
     </div>
     <form id="rule-form" class="sz-form-grid">
-      <div class="sz-field" style="grid-column:1/-1;"><label>Rule Name</label><input class="br-input" name="name" required placeholder="Notify Slack on Final Delivery" aria-label="Notify Slack on Final Delivery"></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label>Rule Name</label><input class="br-input" name="name" required placeholder="Overdue cut escalates to PM" aria-label="Rule Name"></div>
+      <div class="sz-field">
+        <label>Engine Version</label>
+        <select class="br-input" name="engine_version" id="engine-version-select">
+          <option value="2" selected>v2 Multi-Step (Allow-list validated)</option>
+          <option value="1">v1 Legacy (Single action)</option>
+        </select>
+      </div>
+      <div class="sz-field">
+        <label>Max Runs / Hour</label>
+        <input class="br-input" type="number" name="max_runs_per_hour" value="120" min="1" max="3600">
+      </div>
       <div class="sz-field">
         <label>Trigger Event</label>
-        <select class="br-input" name="trigger_event">
+        <select class="br-input" name="trigger_event" id="trigger-select">
           {% for t in triggers %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
         </select>
       </div>
       <div class="sz-field">
-        <label>Action</label>
-        <select class="br-input" name="action_type">
+        <label>Primary Action</label>
+        <select class="br-input" name="action_type" id="action-select">
           {% for a in actions %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
         </select>
       </div>
-      <div class="sz-field"><label>Condition Field (Optional)</label><input class="br-input" name="cond_field" placeholder="stage" aria-label="stage"></div>
-      <div class="sz-field"><label>Condition Value</label><input class="br-input" name="cond_value" placeholder="final_delivery" aria-label="final_delivery"></div>
-      <div class="sz-field" style="grid-column:1/-1;"><label>Action Target / Message</label><input class="br-input" name="message" placeholder="Deliverable {{title}} moved to {{stage}}" aria-label="Deliverable {{title}} moved to {{stage}}"></div>
+      <div class="sz-field">
+        <label>Condition Field (Allow-listed)</label>
+        <input class="br-input" name="cond_field" list="trigger-field-list" placeholder="deliverable.priority" aria-label="Condition Field">
+        <datalist id="trigger-field-list"></datalist>
+      </div>
+      <div class="sz-field">
+        <label>Operator &amp; Value</label>
+        <div style="display:flex;gap:6px;">
+          <select class="br-input" name="cond_op" style="max-width:120px;">
+            <option value="eq">eq</option><option value="neq">neq</option><option value="lte">lte</option><option value="gte">gte</option>
+            <option value="gt">gt</option><option value="lt">lt</option><option value="contains">contains</option><option value="exists">exists</option>
+            <option value="changed_to">changed_to</option><option value="changed_from">changed_from</option>
+          </select>
+          <input class="br-input" name="cond_value" placeholder="final_delivery" aria-label="Condition Value">
+        </div>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label>Action Message / Config JSON</label>
+        <input class="br-input" name="message" placeholder="Deliverable {{title}} update" aria-label="Action Message">
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label>Advanced v2 Actions JSON (optional, overrides single action, up to 6 steps)</label>
+        <textarea class="br-input" name="actions_json_raw" rows="2" placeholder='[{"type":"notify_slack","config":{"message":"{{title}}"},"on_error":"continue"}]'></textarea>
+      </div>
       <div style="grid-column:1/-1;"><button class="br-btn br-btn-primary" type="submit">Save Automation Rule</button></div>
     </form>
   </div>
@@ -39,18 +71,25 @@
     <h3 style="margin:0 0 12px;font-size:15px;">Configured Rules ({{ rules | length }})</h3>
     <div class="br-table-wrap">
       <table class="br-table">
-        <thead><tr><th>Rule</th><th>Trigger</th><th>Action</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>Rule</th><th>Ver</th><th>Trigger</th><th>Actions</th><th>Status</th><th></th></tr></thead>
         <tbody>
           {% for r in rules %}
           <tr>
             <td><strong>{{ r.name }}</strong></td>
+            <td><span class="br-badge">v{{ r.engine_version or 1 }}</span></td>
             <td><code>{{ r.trigger_event }}</code></td>
-            <td><span class="br-badge accent">{{ r.action_type }}</span></td>
+            <td>
+              {% if (r.engine_version or 1) == 2 %}
+                <span class="br-badge accent">{{ (r.actions_json or [])|length }} steps</span>
+              {% else %}
+                <span class="br-badge accent">{{ r.action_type }}</span>
+              {% endif %}
+            </td>
             <td><span class="br-badge {{ 'ok' if r.is_enabled else '' }}">{{ 'Enabled' if r.is_enabled else 'Disabled' }}</span></td>
             <td><button class="br-btn" style="padding:4px 8px;font-size:11px;" data-click="toggleRule({{ r.id }})">Toggle</button></td>
           </tr>
           {% else %}
-          <tr><td colspan="5" class="sz-empty">No automation rules yet.</td></tr>
+          <tr><td colspan="6" class="sz-empty">No automation rules yet.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -62,20 +101,21 @@
   <h3 style="margin:0 0 12px;font-size:15px;">Execution &amp; Dead-Letter Log</h3>
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th>ID</th><th>Rule</th><th>Trigger</th><th>Status</th><th>Retries</th><th>Error</th><th>Created</th></tr></thead>
+      <thead><tr><th>ID</th><th>Rule</th><th>Trigger</th><th>Depth</th><th>Status</th><th>Retries</th><th>Error</th><th>Created</th></tr></thead>
       <tbody>
         {% for run in runs %}
         <tr>
           <td>#{{ run.id }}</td>
           <td>{{ run.rule_name }}</td>
           <td><code>{{ run.trigger_event }}</code></td>
+          <td>{{ run.chain_depth or 0 }}</td>
           <td><span class="br-badge {{ 'ok' if run.status == 'succeeded' else ('danger' if run.status == 'dead_letter' else 'warn') }}">{{ run.status }}</span></td>
           <td>{{ run.retry_count }}</td>
           <td style="font-size:12px;color:var(--text-secondary);">{{ run.last_error or '—' }}</td>
           <td>{{ run.created_at | dhaka }}</td>
         </tr>
         {% else %}
-        <tr><td colspan="7" class="sz-empty">No automation runs recorded yet.</td></tr>
+        <tr><td colspan="8" class="sz-empty">No automation runs recorded yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -85,19 +125,54 @@
 
 {% block extra_scripts %}
 <script nonce="{{ csp_nonce }}">
+var ALLOWLISTS = {{ trigger_allowlists | default({}) | tojson }};
+var trigSel = document.getElementById('trigger-select');
+var dl = document.getElementById('trigger-field-list');
+function refreshFieldDatalist() {
+  if (!trigSel || !dl) return;
+  var fields = ALLOWLISTS[trigSel.value] || [];
+  dl.innerHTML = fields.map(function (fld) { return '<option value="' + fld + '"></option>'; }).join('');
+}
+if (trigSel) {
+  trigSel.addEventListener('change', refreshFieldDatalist);
+  refreshFieldDatalist();
+}
+
 document.getElementById('rule-form').onsubmit = function (e) {
   e.preventDefault();
   var f = this;
-  var cond = f.cond_field.value.trim() ? { field: f.cond_field.value.trim(), op: 'eq', value: f.cond_value.value.trim() } : {};
-  window.szFetch('/api/automations/rules', {
-    method: 'POST',
-    body: JSON.stringify({
+  var ver = parseInt(f.engine_version.value, 10) || 1;
+  var cond = f.cond_field.value.trim() ? { field: f.cond_field.value.trim(), op: f.cond_op.value, value: f.cond_value.value.trim() } : {};
+  var payload;
+  if (ver === 2) {
+    var actions = null;
+    if (f.actions_json_raw.value.trim()) {
+      try { actions = JSON.parse(f.actions_json_raw.value.trim()); }
+      catch (err) { window.szToast('Invalid actions JSON', 'error'); return; }
+    } else {
+      actions = [{ type: f.action_type.value, config: { message: f.message.value }, on_error: 'stop' }];
+    }
+    payload = {
+      engine_version: 2,
+      name: f.name.value,
+      trigger_event: f.trigger_event.value,
+      condition_json: cond,
+      actions_json: actions,
+      max_runs_per_hour: parseInt(f.max_runs_per_hour.value, 10) || 120
+    };
+  } else {
+    payload = {
+      engine_version: 1,
       name: f.name.value,
       trigger_event: f.trigger_event.value,
       action_type: f.action_type.value,
       condition_json: cond,
       action_config_json: { message: f.message.value }
-    })
+    };
+  }
+  window.szFetch('/api/automations/rules', {
+    method: 'POST',
+    body: JSON.stringify(payload)
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (d.ok) { window.szToast('Rule saved'); location.reload(); }
     else window.szToast(d.error || 'Error', 'error');

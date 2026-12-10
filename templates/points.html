@@ -1,0 +1,203 @@
+{% extends "base.html" %}
+{% block title %}Points &amp; Leaderboard — {{ app_name }}{% endblock %}
+{% block page_title %}POINTS LEADERBOARD{% endblock %}
+{% block page_sub %}MONTHLY CONFIRMED &amp; PROVISIONAL POINTS · INCENTIVE TIERS · DISPUTES{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <label for="pts-month-picker" style="font-size:12px;color:var(--text-secondary);">Month</label>
+    <input type="month" id="pts-month-picker" class="br-input" value="{{ month_key }}" style="width:auto;">
+    <span class="br-badge">{{ gamification_mode | upper }}</span>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    {% if can_request_adjustment and gamification_active %}
+    <button type="button" class="br-btn br-btn-primary" data-modal-open="pts-adj-modal">+ Request Points Adjustment</button>
+    {% endif %}
+    <a class="br-btn" href="/people">People Directory</a>
+  </div>
+</div>
+
+<div class="br-card" style="margin-bottom:16px;">
+  <div class="br-table-wrap">
+    <table class="br-table" id="pts-leaderboard-table">
+      <thead>
+        <tr>
+          <th scope="col">Rank</th>
+          <th scope="col">Team Member</th>
+          <th scope="col" class="sz-num">Confirmed</th>
+          <th scope="col" class="sz-num">Provisional</th>
+          <th scope="col">Progress</th>
+          <th scope="col" class="sz-num">Deliveries</th>
+          <th scope="col">Tier &amp; Distance</th>
+          {% if board.can_view_all_amounts or board.my_employee_id %}
+          <th scope="col" class="sz-num">Incentive</th>
+          {% endif %}
+          {% if board.can_view_fault_counts %}
+          <th scope="col" class="sz-num">Editor Faults</th>
+          {% endif %}
+        </tr>
+      </thead>
+      <tbody id="pts-leaderboard-body">
+        {% for row in board.rows %}
+        <tr>
+          <td class="sz-num"><strong>#{{ row.rank }}</strong></td>
+          <td>
+            <div style="display:flex;align-items:center;gap:10px;">
+              {% if row.avatar_sha256 %}
+              <img src="/people/avatars/{{ row.avatar_sha256 }}.webp" alt="{{ row.name }}" width="32" height="32" style="border-radius:50%;object-fit:cover;">
+              {% else %}
+              <div style="width:32px;height:32px;border-radius:50%;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:grid;place-items:center;font-weight:700;font-size:12px;color:var(--brand-yellow);">{{ row.name[:2].upper() }}</div>
+              {% endif %}
+              <div>
+                <a href="/people/{{ row.employee_id }}?tab=points" style="font-weight:600;color:inherit;text-decoration:none;">{{ row.name }}</a>
+                <div style="font-size:11px;color:var(--text-secondary);">{{ row.employee_code }}{% if row.department %} · {{ row.department }}{% endif %}</div>
+              </div>
+            </div>
+          </td>
+          <td class="sz-num"><strong>{{ '%.2f'|format(row.confirmed_points) }}</strong></td>
+          <td class="sz-num" style="color:var(--text-secondary);">+{{ '%.2f'|format(row.provisional_points) }}</td>
+          <td style="min-width:140px;">
+            {% set conf_w = [100, (row.confirmed_points|float)]|min %}
+            {% set prov_w = [100 - conf_w, (row.provisional_points|float)]|min %}
+            <div style="height:8px;background:var(--bg-elevated);border-radius:4px;overflow:hidden;display:flex;" title="Confirmed vs Provisional">
+              <div style="width:{{ conf_w }}%;background:var(--brand-yellow);"></div>
+              <div style="width:{{ prov_w }}%;background:rgba(234,179,8,0.35);"></div>
+            </div>
+          </td>
+          <td class="sz-num">{{ row.deliveries_count }}</td>
+          <td>
+            <span class="br-badge">{{ row.current_tier_label }}</span>
+            <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;">{{ row.distance_text }}</div>
+          </td>
+          {% if board.can_view_all_amounts or board.my_employee_id %}
+          <td class="sz-num">
+            {% if row.amount_bdt is defined and row.amount_bdt is not none %}
+            &#2547; {{ '{:,.0f}'.format(row.amount_bdt) }}
+            {% else %}
+            <span style="color:var(--text-secondary);">—</span>
+            {% endif %}
+          </td>
+          {% endif %}
+          {% if board.can_view_fault_counts %}
+          <td class="sz-num">{{ row.editor_fault_count | default(0) }}</td>
+          {% endif %}
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="sz-empty">No active team members found.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_decide_disputes %}
+<div class="br-card">
+  <h3 style="margin:0 0 10px;font-size:15px;">Open Points Cause Disputes ({{ open_disputes | length }})</h3>
+  <div class="br-table-wrap">
+    <table class="br-table">
+      <thead><tr><th scope="col">Employee</th><th scope="col">Deliverable</th><th scope="col">Cause</th><th scope="col">Contest Note</th><th scope="col">Decision</th></tr></thead>
+      <tbody>
+        {% for d in open_disputes %}
+        <tr data-dispute-id="{{ d.id }}">
+          <td>{{ d.employee_name }}</td>
+          <td>{{ d.deliverable_title }}</td>
+          <td><span class="br-badge warn">{{ d.cause or 'editor_error' }}</span></td>
+          <td>{{ d.note }}</td>
+          <td>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="br-btn br-btn-primary pts-dispute-btn" data-dispute-id="{{ d.id }}" data-decision="reinstate">Reinstate Points</button>
+              <button type="button" class="br-btn br-btn-danger pts-dispute-btn" data-dispute-id="{{ d.id }}" data-decision="uphold">Uphold Cause</button>
+            </div>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="sz-empty">No open points disputes.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% if can_request_adjustment and gamification_active %}
+<div class="sz-modal-backdrop" id="pts-adj-modal">
+  <div class="sz-modal" style="width:min(460px,100%);">
+    <h3 style="margin-top:0;">Request Points Adjustment (Dual Control)</h3>
+    <form id="pts-adj-form" class="sz-form-grid">
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="pts-adj-emp">Employee *</label>
+        <select class="br-select" id="pts-adj-emp" name="employee_id" required>
+          {% for e in employees %}
+          <option value="{{ e.id }}">{{ e.full_name }} ({{ e.employee_code }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="pts-adj-pts">Points (+ or -, e.g. 5 or -2) *</label>
+        <input class="br-input" id="pts-adj-pts" name="points" type="number" step="0.01" min="-500" max="500" required>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="pts-adj-reason">Reason (5+ chars) *</label>
+        <textarea class="br-textarea" id="pts-adj-reason" name="reason" rows="2" minlength="5" required></textarea>
+      </div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="pts-adj-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Submit for Approval</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+document.addEventListener('DOMContentLoaded', function () {
+  var picker = document.getElementById('pts-month-picker');
+  if (picker) {
+    picker.addEventListener('change', function () {
+      if (picker.value) window.location.href = '/points?month=' + encodeURIComponent(picker.value);
+    });
+  }
+  var adjForm = document.getElementById('pts-adj-form');
+  if (adjForm) {
+    adjForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      window.szFetch('/points/api/adjustments', {
+        method: 'POST',
+        body: JSON.stringify({
+          employee_id: Number(adjForm.employee_id.value),
+          points: adjForm.points.value,
+          reason: adjForm.reason.value.trim()
+        })
+      }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) return window.szToast((res.j && res.j.error) || 'Request failed', 'error');
+          document.getElementById('pts-adj-modal').classList.remove('open');
+          adjForm.reset();
+          window.szToast('Points adjustment queued for approval (#' + res.j.pending_approval_id + ')');
+        });
+    });
+  }
+  document.querySelectorAll('.pts-dispute-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var did = btn.dataset.disputeId;
+      var dec = btn.dataset.decision;
+      var note = dec === 'uphold' ? (window.prompt('Reason for upholding the revision cause (5+ chars):') || '') : 'Dispute reversed on review';
+      if (dec === 'uphold' && note.trim().length < 5) return;
+      window.szFetch('/points/api/disputes/' + encodeURIComponent(did) + '/decide', {
+        method: 'POST',
+        body: JSON.stringify({ decision: dec, note: note })
+      }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+        .then(function (res) {
+          if (!res.ok) return window.szToast((res.j && res.j.error) || 'Decision failed', 'error');
+          window.szToast('Dispute ' + (dec === 'reinstate' ? 'reinstated' : 'upheld'));
+          location.reload();
+        });
+    });
+  });
+});
+</script>
+{% endblock %}

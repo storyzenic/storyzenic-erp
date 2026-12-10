@@ -599,6 +599,20 @@ def _workday(back: int = 3) -> date:
     return d
 
 
+def _distinct_workdays(back: int, count: int) -> list[date]:
+    """`count` different non-Friday dates walking back from `back` days ago.
+
+    Two `_workday()` calls can collide: on a Thursday, 6 days back is Friday and steps onto the same date as 7 back.
+    """
+    out: list[date] = []
+    d = att.business_today() - timedelta(days=back)
+    while len(out) < count:
+        if d.strftime("%A") != "Friday":
+            out.append(d)
+        d -= timedelta(days=1)
+    return out
+
+
 def test_rc24_correction_and_approval_are_created_atomically(client, app, monkeypatch):
     emp = _mk_employee(app, "RC24-E", "RC24 Person", badge="9401")
     d = _workday(5)
@@ -618,7 +632,7 @@ def test_rc24_expired_or_orphaned_pending_corrections_are_released(app):
     import worker
 
     emp = _mk_employee(app, "RC24-X", "RC24 Expire", badge="9402")
-    d1, d2 = _workday(6), _workday(7)
+    d1, d2 = _distinct_workdays(6, 2)
     with app.app_context():
         uid = query_one("SELECT id FROM users WHERE email = %s", (PM[0],))["id"]
         with db_cursor(commit=True) as cur:

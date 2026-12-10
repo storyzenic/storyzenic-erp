@@ -12,6 +12,7 @@ from datetime import date, timedelta
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any
@@ -22,12 +23,21 @@ import psycopg
 from app.adapters import process_queued_integration_events, refresh_expiring_oauth_tokens
 from app.approvals import expire_stale_approvals
 from app.audit import push_notification
-from app.automation_engine import process_pending_automation_runs, trigger_automations
+from app.automation_engine import process_pending_automation_runs, run_automation_time_triggers, trigger_automations
 from app.blueprints.attendance import DeviceBusyError, _business_tz, _get_employee_shift, _shift_local_bounds, business_today, recompute_attendance_day
+from app.clickup_import import run_clickup_drift_report
+from app.clickup_sync import run_clickup_reconcile
+from app.crm_service import run_lead_scoring, run_youtube_metrics_refresh, scan_crm_dedupe_candidates
 from app.db import db_cursor, get_pool, query_all, query_one
+from app.gamification import run_gamification_auto_confirm
+from app.goal_metrics import run_goal_rollups
+from app.lead_intake import run_website_lead_intake
 from app.logging_config import configure_logging
+from app.outreach_engine import run_mailbox_sync, run_outreach_dns_checks, run_outreach_sender
 from app.settings_engine import get_setting
 from app.utils import UTC_TZ, d2, today_dhaka, utc_now
+from app.work_service import run_running_timer_nudges, run_time_entry_guard
+from app.ai_center import run_ai_jobs
 
 load_dotenv()
 configure_logging()
@@ -44,20 +54,22 @@ def run_sla_check() -> dict[str, int]:
 
     rows = query_all(
         """
-        SELECT d.id, d.title, d.stage, d.sla_status, d.footage_received_at, d.due_at, d.sla_hours,
+        SELECT d.id, d.title, d.stage, d.status, d.sla_status, d.footage_received_at, d.due_at, d.sla_hours,
                d.sla_paused_at, COALESCE(d.sla_paused_seconds, 0) AS sla_paused_seconds, p.pm_id
         FROM deliverables d
         JOIN projects p ON p.id = d.project_id
         WHERE d.stage <> 'final_delivery'
+          AND d.status NOT IN ('completed', 'rejected', 'awaiting_assets')
         """
     )
 
     with db_cursor(commit=True) as cur:
         for r in rows:
-            # RecReview Dual-Deadline SLA Pause: never penalize studio SLA while blocked on client_review
+            # RecReview Dual-Deadline SLA Pause: never penalize studio SLA while blocked on client/hold
             paused_sec = float(r["sla_paused_seconds"] or 0)
             active_wait_sec = 0.0
-            if r["stage"] == "client_review" and r["sla_paused_at"]:
+            is_paused = bool(r["sla_paused_at"] and (r["stage"] == "client_review" or r.get("status") in ("delivered", "on_hold")))
+            if is_paused:
                 active_wait_sec = max(0.0, (now - r["sla_paused_at"]).total_seconds())
             effective_due = r["due_at"] + timedelta(seconds=active_wait_sec)
             total_sec = max(1.0, (effective_due - r["footage_received_at"]).total_seconds() - paused_sec - active_wait_sec)
@@ -65,7 +77,7 @@ def run_sla_check() -> dict[str, int]:
             ratio = elapsed_sec / total_sec
             new_status = r["sla_status"]
 
-            if r["stage"] == "client_review" and r["sla_paused_at"]:
+            if is_paused:
                 new_status = "on_track" if ratio < warn_ratio else r["sla_status"]
             elif ratio >= over_ratio:
                 new_status = "overdue"
@@ -415,7 +427,8 @@ PURGE_BATCH_ROWS = 2000
 PURGE_MAX_BATCHES = 25
 PURGEABLE_TABLES = frozenset({
     "integration_events", "notifications", "raw_punches", "oauth_states", "rate_limit_events", "webhook_idempotency_events",
-    "plugin_executions", "email_deliveries", "lead_touchpoints", "website_submissions", "api_idempotency_keys",
+    "webhook_receipts", "plugin_executions", "email_deliveries", "lead_touchpoints", "website_submissions", "api_idempotency_keys",
+    "ai_jobs", "outreach_drafts",
 })
 
 
@@ -623,8 +636,88 @@ def cleanup_stale_login_attempts() -> int:
         return cur.rowcount or 0
 
 
+def run_attendance_channel_health() -> dict[str, Any]:
+    from app.attendance_engine import run_attendance_channel_health as _run
+
+    return _run()
+
+
+def run_unnotified_absence_scan() -> dict[str, Any]:
+    from app.red_flags import run_unnotified_absence_scan as _run
+
+    return _run()
+
+
+def run_red_flag_reminders() -> dict[str, int]:
+    from app.red_flags import run_red_flag_reminders as _run
+
+    return _run()
+
+
+def run_payroll_autodraft() -> dict[str, Any]:
+    from app.payroll_engine import run_payroll_autodraft as _run
+
+    return _run()
+
+
+def run_payout_hold_escalation() -> dict[str, Any]:
+    from app.payroll_engine import run_payout_hold_escalation as _run
+
+    return _run()
+
+
+def run_calendar_watch_renewal() -> dict[str, Any]:
+    from app.calendar_sync import renew_expiring_watch_channels
+
+    return renew_expiring_watch_channels(hours_ahead=48)
+
+
+def run_chain_b_nudges() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_b_nudges as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_chain_c_dunning() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_c_dunning as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_chain_d_weekly_prospects() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_d_weekly_prospects as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_weekly_ceo_report_job() -> dict[str, Any]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_weekly_ceo_report_job as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
 STEP_STATUS: dict[str, dict[str, Any]] = {}
-CORE_STEPS = ("sla_check", "automation_outbox", "integration_outbox")
+CORE_STEPS = (
+    "sla_check",
+    "attendance_channel_health",
+    "unnotified_absence_scan",
+    "payroll_autodraft",
+    "payout_hold_escalation",
+    "automation_outbox",
+    "integration_outbox",
+)
 LEADER_LOCK_KEY = 8421001
 _lock_skip_streak = 0
 STEP_WARN_SECONDS = 30.0
@@ -680,7 +773,10 @@ def purge_expired_operational_rows() -> dict[str, int]:
     statements = (
         ("api_idempotency_keys", "api_idempotency_keys", "created_at < NOW() - make_interval(days => %s)", (idem_days,)),
         ("webhook_idempotency_events", "webhook_idempotency_events", "created_at < NOW() - make_interval(days => %s)", (_webhook_events_days(),)),
+        ("webhook_receipts", "webhook_receipts", "received_at < NOW() - INTERVAL '90 days'", ()),
         ("oauth_states", "oauth_states", "expires_at < NOW() - INTERVAL '1 hour'", ()),
+        ("ai_jobs", "ai_jobs", "status IN ('rejected', 'failed', 'cancelled') AND finished_at IS NOT NULL AND finished_at < NOW() - INTERVAL '180 days'", ()),
+        ("outreach_drafts", "outreach_drafts", "status IN ('rejected', 'cancelled') AND created_at < NOW() - INTERVAL '180 days'", ()),
     )
     for name, table, where_sql, params in statements:
         try:
@@ -688,6 +784,13 @@ def purge_expired_operational_rows() -> dict[str, int]:
         except Exception:
             logger.exception("Operational retention for %s failed", name)
             purged[name] = -1
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE email_messages SET body_text = '' WHERE sent_at < NOW() - INTERVAL '365 days' AND body_text <> ''")
+            purged["email_messages_body_blanked"] = cur.rowcount or 0
+    except Exception:
+        logger.exception("Operational retention for email_messages body blanking failed")
+        purged["email_messages_body_blanked"] = -1
     try:
         purged["automation_runs"] = _purge_automation_runs(outbox_days)
     except Exception:
@@ -829,15 +932,40 @@ def run_once() -> "TickResult | bool":
     try:
         sla = step("sla_check", run_sla_check)
         stale = step("device_health", run_device_health_check)
+        chan_health = step("attendance_channel_health", run_attendance_channel_health)
         absent_mat = step("absent_materialization", run_daily_absent_materialization)
+        rf_scan = step("unnotified_absence_scan", run_unnotified_absence_scan)
+        rf_rem = step("red_flag_reminders", run_red_flag_reminders)
+        pay_auto = step("payroll_autodraft", run_payroll_autodraft)
+        pay_hold = step("payout_hold_escalation", run_payout_hold_escalation)
+        t_guard = step("time_entry_guard", run_time_entry_guard)
+        t_nudges = step("running_timer_nudges", run_running_timer_nudges)
+        gam_conf = step("gamification_auto_confirm", run_gamification_auto_confirm)
+        cb_nudges = step("chain_b_nudges", run_chain_b_nudges)
+        auto_time = step("automation_time_triggers", run_automation_time_triggers)
         subs = step("subscription_alerts", run_subscription_alerts)
         rets = step("monthly_retainer_drafts", run_monthly_retainer_drafts)
         inv_auto = step("overdue_invoice_automations", run_overdue_invoice_automations)
+        cc_dun = step("chain_c_dunning", run_chain_c_dunning)
         auto_q = step("automation_outbox", process_pending_automation_runs)
         int_outbox = step("integration_outbox", process_queued_integration_events)
+        cu_rec = step("clickup_reconcile", run_clickup_reconcile)
+        cu_drift = step("clickup_drift_report", run_clickup_drift_report)
+        g_roll = step("goal_rollups", run_goal_rollups)
+        l_score = step("lead_scoring", run_lead_scoring)
+        crm_dedupe = step("crm_dedupe_scan", scan_crm_dedupe_candidates)
+        step("website_lead_intake", run_website_lead_intake)
+        yt_sync = step("youtube_metrics_refresh", run_youtube_metrics_refresh)
+        cd_prosp = step("chain_d_prospecting", run_chain_d_weekly_prospects)
+        ceo_rep = step("weekly_ceo_report", run_weekly_ceo_report_job)
+        mb_sync = step("mailbox_sync", run_mailbox_sync)
+        out_send = step("outreach_sender", run_outreach_sender)
+        out_dns = step("outreach_dns_checks", run_outreach_dns_checks)
+        ai_q = step("ai_jobs", run_ai_jobs)
         oauth_ref = step("oauth_refresh", refresh_expiring_oauth_tokens)
         from app.crm_journey import process_due_email_sequences, resume_pending_campaigns
         cal_sync = step("calendar_sync", run_calendar_sync)
+        cal_watch = step("calendar_watch_renewal", run_calendar_watch_renewal)
         seq_runs = step("crm_email_sequences", process_due_email_sequences)
         camp_resumed = step("crm_campaign_resume", resume_pending_campaigns)
         retention_events = step("retention_cleanup_events", cleanup_retention)
@@ -845,8 +973,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, absent_mat=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, absent_mat, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, cb_nudges=%s, auto_time=%s, cu_rec=%s, cu_drift=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, cd_prosp=%s, ceo_rep=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, cc_dun=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, cb_nudges, auto_time, cu_rec, cu_drift, g_roll, l_score, crm_dedupe, yt_sync, cd_prosp, ceo_rep, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, cc_dun, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:
@@ -873,10 +1001,34 @@ def write_heartbeat(stats: dict[str, int] | None = None, standby: bool = False) 
         logger.warning("Could not write worker heartbeat: %s", exc)
 
 
+def run_identity_backfill() -> dict[str, int]:
+    """Idempotently encrypt legacy employee NID/emergency contacts and backfill payout last4."""
+    from app.people_service import migrate_legacy_identity, migrate_payout_last4
+
+    has_tbl = query_one("SELECT to_regclass('public.employee_identity_docs') AS tbl")
+    if not has_tbl or not has_tbl.get("tbl"):
+        return {"employees_processed": 0, "nids_migrated": 0, "emergency_contacts_migrated": 0, "payout_methods_updated": 0}
+    res = migrate_legacy_identity()
+    res.update(migrate_payout_last4())
+    return res
+
+
 def main() -> None:
     from app import create_app
 
     app = create_app()
+    if "--migrate-identity" in sys.argv[1:]:
+        with app.app_context():
+            res = run_identity_backfill()
+        logger.info("Identity backfill completed: %s", res)
+        return
+    try:
+        with app.app_context():
+            res = run_identity_backfill()
+            if res.get("employees_processed") or res.get("payout_methods_updated"):
+                logger.info("Startup identity backfill completed: %s", res)
+    except Exception:
+        logger.exception("Startup identity backfill failed")
     poll_sec = _env_int("WORKER_POLL_SECONDS", 60, minimum=5)
     logger.info("Starting StoryZenic Digital background worker (interval=%ss)", poll_sec)
     start_watchdog()

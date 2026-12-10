@@ -5,11 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sign In — {{ app_name }}</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" data-async-css>
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ url_for('static', filename='fonts/inter/InterVariable-latin.woff2') }}">
   <script src="{{ url_for('static', filename='js/csp-actions.js') }}" defer></script>
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet"></noscript>
   <script nonce="{{ csp_nonce }}">(function(){try{var t=localStorage.getItem('sz-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
   <style>
@@ -75,7 +72,7 @@
       <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Studio ERP Workspace</span>
     </div>
     <h1 class="login-h">Sign in to StoryZenic ERP</h1>
-    <p class="login-sub">Production, Accounting, Payroll &amp; Client Portal</p>
+    <p class="login-sub">Production, People, Payroll &amp; Agency Operations</p>
     {% if error %}
       <div class="login-err" role="alert">{{ error }}</div>
     {% endif %}

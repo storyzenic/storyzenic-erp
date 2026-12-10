@@ -154,18 +154,19 @@ def test_branded_pdfs_and_web_esign_immutability(app, client):
 
 
 def test_helpdesk_wiki_leave_calendar_and_vendors_po_journal(app, client):
-    # Client opens ticket from Portal
-    csrf_cl = login_as(client, "client@creatorhub.example", "Client!2026")
+    # PM opens ticket on behalf of client, posts internal note, resolves ticket
+    csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
+    with app.app_context():
+        cl = query_one("SELECT id FROM clients ORDER BY id LIMIT 1")
     r_tkt = client.post(
         "/helpdesk/api/tickets",
-        headers={"X-CSRF-Token": csrf_cl},
-        json={"subject": "Caption Font Adjust", "priority": "high", "description": "Use Inter bold for hooks."},
+        headers={"X-CSRF-Token": csrf_pm},
+        json={"client_id": cl["id"], "subject": "Caption Font Adjust", "priority": "high", "description": "Use Inter bold for hooks."},
     )
     assert r_tkt.status_code == 201
     tkt_id = r_tkt.get_json()["ticket"]["id"]
 
     # PM views /helpdesk, posts an internal note, resolves ticket
-    csrf_pm = login_as(client, "pm@storyzenic.com", "PM!2026")
     assert client.get("/helpdesk").status_code == 200
     assert client.post(
         f"/helpdesk/api/tickets/{tkt_id}/reply",

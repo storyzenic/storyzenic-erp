@@ -966,6 +966,7 @@ def test_e51_worker_heartbeat_semantics_and_healthcheck(tmp_path, monkeypatch):
 
     beat = tmp_path / "beat"
     monkeypatch.setattr(worker, "HEARTBEAT_FILE", str(beat))
+    monkeypatch.setattr(worker, "STEP_STATUS", {})
     worker.write_heartbeat({"ok": 3, "failed": 1})
     assert beat.read_text().endswith("ok=3 failed=1")
     assert hc.is_healthy(str(beat))
@@ -983,10 +984,16 @@ def test_e51_run_once_reports_failed_steps_so_heartbeat_is_not_refreshed(app, mo
     import worker
 
     for name in (
-        "run_sla_check", "run_device_health_check", "run_daily_absent_materialization", "run_subscription_alerts", "run_monthly_retainer_drafts",
+        "run_sla_check", "run_device_health_check", "run_attendance_channel_health", "run_daily_absent_materialization",
+        "run_unnotified_absence_scan", "run_red_flag_reminders", "run_payroll_autodraft", "run_payout_hold_escalation",
+        "run_time_entry_guard", "run_running_timer_nudges", "run_gamification_auto_confirm", "run_automation_time_triggers", "run_clickup_reconcile", "run_clickup_drift_report", "run_goal_rollups",
+        "run_lead_scoring", "scan_crm_dedupe_candidates", "run_youtube_metrics_refresh",
+        "run_mailbox_sync", "run_outreach_sender", "run_outreach_dns_checks", "run_ai_jobs",
+        "run_subscription_alerts", "run_monthly_retainer_drafts",
         "run_overdue_invoice_automations", "process_pending_automation_runs", "process_queued_integration_events", "refresh_expiring_oauth_tokens",
         "cleanup_stale_login_attempts", "purge_expired_operational_rows",
-        "run_calendar_sync", "cleanup_retention", "run_retention_cleanup",
+        "run_calendar_sync", "run_calendar_watch_renewal", "cleanup_retention", "run_retention_cleanup", "run_website_lead_intake",
+        "run_chain_b_nudges", "run_chain_c_dunning", "run_chain_d_weekly_prospects", "run_weekly_ceo_report_job",
     ):
         monkeypatch.setattr(worker, name, lambda: (_ for _ in ()).throw(RuntimeError("down")))
     import app.crm_journey as journey
@@ -1116,7 +1123,7 @@ def test_e23_cli_seed_issues_random_policy_compliant_passwords(scratch_db, test_
         init_pool(test_db_url)
     out = capsys.readouterr().out
     issued = re.findall(r"^\s{2}(\S+@\S+): (\S+)$", out, flags=re.M)
-    assert len(issued) == 7 and all(len(pw) >= 10 for _, pw in issued)
+    assert len(issued) == 6 and all(len(pw) >= 10 for _, pw in issued)
     assert "StoryZenic!2026" not in out
     from werkzeug.security import check_password_hash
 
@@ -1171,7 +1178,7 @@ def test_e25_seeded_users_are_restored_after_a_test_mutates_them(test_db_url, _s
 
 
 def test_e26_every_state_changing_route_enforces_csrf(app):
-    exempt = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/")
+    exempt = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/", "/integrations/slack/events")
     client = app.test_client()
     checked = 0
     for rule in app.url_map.iter_rules():
@@ -1189,7 +1196,7 @@ def test_e26_every_state_changing_route_enforces_csrf(app):
 
 
 def test_e26_anonymous_requests_cannot_reach_protected_state_changing_routes(app):
-    public = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/", "/login", "/logout", "/sign/", "/crm/email/", "/api/theme")
+    public = ("/api/v1/attendance/push", "/api/v1/webhooks/", "/api/v1/mcp", "/api/public/v1/website/", "/integrations/slack/events", "/login", "/logout", "/sign/", "/crm/email/", "/api/theme", "/portal")
     client = app.test_client()
     token = get_csrf_from_html(client.get("/login").get_data(as_text=True))
     checked = 0

@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% block title %}CRM Organizations — {{ app_name }}{% endblock %}
+{% block page_title %}ORGANIZATIONS{% endblock %}
+{% block page_sub %}CREATOR &amp; BRAND ACCOUNTS · TIERS, DEDUPE &amp; LIFECYCLE{% endblock %}
+{% block back_url %}/crm{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <form method="get" action="/crm/organizations" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <input name="q" value="{{ q }}" class="br-input" aria-label="Search organizations" placeholder="Search name, domain, niche..." style="min-width:220px;">
+    <select name="lifecycle" class="br-input" aria-label="Filter lifecycle">
+      <option value="">All lifecycles</option>
+      {% for lc in ('prospect', 'active_client', 'past_client', 'partner', 'disqualified') %}
+      <option value="{{ lc }}" {{ 'selected' if lifecycle == lc }}>{{ lc|replace('_', ' ')|title }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="br-btn">Filter</button>
+    <a href="/crm/people" class="br-btn">People</a>
+    <a href="/crm/pipeline" class="br-btn">{{ 'Deals' if is_crm_v3 else 'Pipeline' }}</a>
+    {% if is_crm_v3 %}
+    <a href="/crm/meetings" class="br-btn">Meetings</a>
+    {% endif %}
+  </form>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    {% if is_crm_v3 and can('crm', 'export') %}
+    <a href="/crm/export.csv?kind=organizations" class="br-btn">Export CSV</a>
+    {% endif %}
+    {% if can('crm', 'create') %}
+    <button type="button" class="br-btn br-btn-primary" id="open-new-org-btn">+ New Organization</button>
+    {% endif %}
+  </div>
+</div>
+
+{% if dedupe_candidates %}
+<div class="br-card" style="margin-bottom:14px;border-left:3px solid var(--br-warn);" id="dedupe-banner">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div>
+      <strong>{{ dedupe_candidates|length }} potential duplicate{{ 's' if dedupe_candidates|length != 1 }} detected</strong>
+      <div style="font-size:12px;color:var(--text-secondary);">Review exact domain, channel ID, or channel URL matches before merging.</div>
+    </div>
+  </div>
+  <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+    {% for cand in dedupe_candidates[:10] %}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;background:var(--surface-2);border-radius:6px;flex-wrap:wrap;">
+      <div style="font-size:12px;">
+        <span class="br-badge">{{ cand.entity_kind }}</span>
+        <strong>{{ cand.left_label or cand.left_id }}</strong> ↔ <strong>{{ cand.right_label or cand.right_id }}</strong>
+        <span style="color:var(--text-secondary);">({{ cand.match_key }}: <code>{{ cand.match_value }}</code>)</span>
+      </div>
+      {% if can('crm', 'approve') %}
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="br-btn dedupe-decide-btn" data-id="{{ cand.id }}" data-decision="merge" style="padding:3px 9px;font-size:11px;">Merge</button>
+        <button type="button" class="br-btn dedupe-decide-btn" data-id="{{ cand.id }}" data-decision="dismiss" style="padding:3px 9px;font-size:11px;">Dismiss</button>
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<div class="br-card" style="overflow-x:auto;">
+  <table class="br-table">
+    <thead>
+      <tr>
+        <th scope="col">Organization</th>
+        <th scope="col">Tier</th>
+        <th scope="col">Niche</th>
+        <th scope="col">Cadence</th>
+        <th scope="col">Lifecycle</th>
+        <th scope="col">Owner</th>
+        <th scope="col">Leads</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for o in organizations %}
+      <tr>
+        <td>
+          <a href="/crm/organizations/{{ o.id }}" style="font-weight:600;color:var(--text-primary);">{{ o.name }}</a>
+          {% if o.primary_domain %}<div style="font-size:11px;color:var(--text-secondary);">{{ o.primary_domain }}</div>{% endif %}
+        </td>
+        <td><span class="br-badge">{{ o.subscriber_tier }}</span></td>
+        <td>{{ o.niche or '-' }}</td>
+        <td style="font-family:var(--font-mono);">{{ o.upload_cadence_per_month ~ '/mo' if o.upload_cadence_per_month is not none else '-' }}</td>
+        <td><span class="br-badge {{ 'ok' if o.lifecycle == 'active_client' else 'warn' if o.lifecycle == 'past_client' else '' }}">{{ o.lifecycle|replace('_', ' ') }}</span></td>
+        <td>{{ o.owner_name or 'Unassigned' }}</td>
+        <td style="font-family:var(--font-mono);">{{ o.leads_count }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" style="color:var(--text-secondary);">No organizations match this filter.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if can('crm', 'create') %}
+<div class="sz-modal" id="new-org-modal" hidden>
+  <div class="sz-modal-card">
+    <h3>Create Organization</h3>
+    <form id="new-org-form" style="display:flex;flex-direction:column;gap:10px;">
+      <div>
+        <label for="org-name-in" style="font-size:12px;">Name</label>
+        <input id="org-name-in" name="name" class="br-input" required minlength="1" placeholder="e.g., Northline Studio">
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label for="org-kind-in" style="font-size:12px;">Kind</label>
+          <select id="org-kind-in" name="kind" class="br-input">
+            <option value="creator">Creator</option>
+            <option value="brand">Brand</option>
+            <option value="agency">Agency</option>
+            <option value="media_company">Media Company</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div>
+          <label for="org-domain-in" style="font-size:12px;">Primary Domain</label>
+          <input id="org-domain-in" name="primary_domain" class="br-input" placeholder="northline.studio">
+        </div>
+      </div>
+      <div>
+        <label for="org-ch-in" style="font-size:12px;">YouTube Channel URL</label>
+        <input id="org-ch-in" name="channel_url" class="br-input" placeholder="https://youtube.com/@northline">
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label for="org-subs-in" style="font-size:12px;">Subscribers</label>
+          <input id="org-subs-in" name="subscriber_count" type="number" min="0" class="br-input" placeholder="250000">
+        </div>
+        <div>
+          <label for="org-niche-in" style="font-size:12px;">Niche</label>
+          <input id="org-niche-in" name="niche" class="br-input" placeholder="Tech Documentary">
+        </div>
+      </div>
+      <div id="org-dedupe-box" hidden style="padding:10px;border:1px solid var(--br-warn);border-radius:6px;background:var(--surface-2);">
+        <strong style="font-size:12px;">Possible duplicate organization found:</strong>
+        <ul id="org-dedupe-list" style="margin:6px 0;padding-left:18px;font-size:12px;"></ul>
+        <label for="org-force-reason" style="font-size:12px;">Reason to force create anyway:</label>
+        <input id="org-force-reason" name="reason" class="br-input" placeholder="Separate sub-channel team">
+        <div style="margin-top:6px;">
+          <button type="button" id="org-force-submit" class="br-btn">Create Anyway (Force)</button>
+        </div>
+      </div>
+      <div id="org-form-error" style="color:var(--br-out);font-size:12px;" aria-live="polite"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" id="close-new-org-btn">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Organization</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+
+var openBtn = document.getElementById('open-new-org-btn');
+var closeBtn = document.getElementById('close-new-org-btn');
+var modal = document.getElementById('new-org-modal');
+if (openBtn && modal) openBtn.addEventListener('click', function () { modal.hidden = false; modal.classList.add('open'); });
+if (closeBtn && modal) closeBtn.addEventListener('click', function () { modal.hidden = true; modal.classList.remove('open'); });
+
+function submitOrg(forceCreate) {
+  var form = document.getElementById('new-org-form');
+  var errBox = document.getElementById('org-form-error');
+  var dupBox = document.getElementById('org-dedupe-box');
+  var dupList = document.getElementById('org-dedupe-list');
+  errBox.textContent = '';
+  var fd = new FormData(form);
+  var payload = {};
+  fd.forEach(function (v, k) { if (v !== '') payload[k] = v; });
+  var url = '/crm/api/organizations' + (forceCreate ? '?force=1' : '');
+  fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+    body: JSON.stringify(payload)
+  }).then(function (r) { return r.json().then(function (d) { return {status: r.status, data: d}; }); })
+    .then(function (res) {
+      if (res.status === 409 && res.data.dedupe_candidates) {
+        dupList.innerHTML = res.data.dedupe_candidates.map(function (m) {
+          return '<li>' + m.name + ' (' + m.match_key + ': ' + m.match_value + ')</li>';
+        }).join('');
+        dupBox.hidden = false;
+        return;
+      }
+      if (res.status >= 400) {
+        errBox.textContent = res.data.error || 'Could not save organization.';
+        return;
+      }
+      window.location.href = '/crm/organizations/' + res.data.organization.id;
+    });
+}
+
+var orgForm = document.getElementById('new-org-form');
+if (orgForm) orgForm.addEventListener('submit', function (e) { e.preventDefault(); submitOrg(false); });
+var forceBtn = document.getElementById('org-force-submit');
+if (forceBtn) forceBtn.addEventListener('click', function () { submitOrg(true); });
+
+document.querySelectorAll('.dedupe-decide-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    fetch('/crm/api/dedupe/' + btn.dataset.id + '/decide', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({decision: btn.dataset.decision})
+    }).then(function () { window.location.reload(); });
+  });
+});
+</script>
+{% endblock %}

@@ -57,12 +57,25 @@ def _grant(app, email, module, view=True, create=False, edit=False, approve=Fals
                 """,
                 (module, module.title(), f"/{module}", uid, view, create, edit, approve),
             )
+            for act, flag in (("view", view), ("create", create), ("edit", edit), ("approve", approve)):
+                cur.execute(
+                    """
+                    INSERT INTO user_permission_overrides (user_id, module_key, action, effect, data_scope, reason)
+                    VALUES (%s, %s, %s, %s, 'all', 'test fixture temporary override')
+                    ON CONFLICT (user_id, module_key, action)
+                    DO UPDATE SET effect = EXCLUDED.effect, data_scope = 'all', expires_at = NULL
+                    """,
+                    (uid, module, act, "grant" if flag else "deny"),
+                )
+            cur.execute("UPDATE users SET permissions_version = permissions_version + 1 WHERE id = %s", (uid,))
 
 
 def _revoke(app, email, module):
     with app.app_context():
         with db_cursor(commit=True) as cur:
             cur.execute("DELETE FROM access_rules WHERE module_key = %s AND user_id = (SELECT id FROM users WHERE email = %s)", (module, email))
+            cur.execute("DELETE FROM user_permission_overrides WHERE module_key = %s AND user_id = (SELECT id FROM users WHERE email = %s)", (module, email))
+            cur.execute("UPDATE users SET permissions_version = permissions_version + 1 WHERE email = %s", (email,))
 
 
 def _set_proposal_status(app, prop_id, status):

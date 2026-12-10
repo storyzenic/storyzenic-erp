@@ -1,11 +1,53 @@
-/* StoryZenic Digital ERP — Studio-Grade Design System
-   Aligned with story-zenic-website-v2 design tokens, typography, and glass surfaces. */
+/* StoryZenic Digital ERP v2.0 — Self-Hosted Design System */
+
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/inter/InterVariable-latin.woff2") format("woff2");
+  font-weight: 400 600;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212, U+2215;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/jetbrains-mono/JetBrainsMono-400-latin.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212, U+2215;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/jetbrains-mono/JetBrainsMono-500-latin.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212, U+2215;
+}
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/static/fonts/hind-siliguri/HindSiliguri-400-bengali.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/static/fonts/hind-siliguri/HindSiliguri-500-bengali.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/static/fonts/hind-siliguri/HindSiliguri-600-bengali.woff2") format("woff2");
+  font-weight: 600;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
 
 :root, [data-theme="dark"] {
   --bg-canvas: #030406;
   --bg-surface: #090b0f;
   --bg-elevated: #0f1218;
-  --header-bg: rgba(4, 5, 7, 0.78);
+  --header-bg: rgba(4, 5, 7, 0.85);
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
 
@@ -20,9 +62,66 @@
   --brand-yellow-glow: rgba(255, 243, 62, 0.28);
   --brand-ink: #040507;
 
-  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-display: 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --font-bangla: "Hind Siliguri", "Noto Sans Bengali", var(--font-sans);
+  --font-display: var(--font-sans);
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* v2 Scale Tokens */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-12: 48px;
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 10px;
+  --r-full: 999px;
+
+  --fs-xs: 12px;
+  --lh-xs: 16px;
+  --fs-sm: 13px;
+  --lh-sm: 20px;
+  --fs-md: 14px;
+  --lh-md: 22px;
+  --fs-lg: 16px;
+  --lh-lg: 24px;
+  --fs-xl: 20px;
+  --lh-xl: 28px;
+  --fs-2xl: 24px;
+  --lh-2xl: 32px;
+
+  --st-ok: #4ade80;
+  --st-ok-bg: rgba(74, 222, 128, 0.12);
+  --st-warn: #f59e0b;
+  --st-warn-bg: rgba(245, 158, 11, 0.12);
+  --st-danger: #f87171;
+  --st-danger-bg: rgba(248, 113, 113, 0.12);
+  --st-info: #60a5fa;
+  --st-info-bg: rgba(96, 165, 250, 0.12);
+  --st-neutral: var(--text-muted);
+  --st-neutral-bg: rgba(255, 255, 255, 0.06);
+
+  --elev-0: none;
+  --elev-1: 0 0 0 1px var(--border-subtle);
+  --elev-2: 0 8px 24px rgb(0 0 0 / .40), 0 0 0 1px var(--border-strong);
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--brand-yellow);
+
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+
+  --z-sticky: 10;
+  --z-drawer: 40;
+  --z-modal: 50;
+  --z-palette: 60;
+  --z-toast: 70;
+
+  --sz-row-h: 36px;
+  --sz-ctl-h: 32px;
 
   /* Semantic & backward-compatible --br-* aliases */
   --br-surface: var(--bg-canvas);
@@ -46,8 +145,8 @@
   --br-warn: #f59e0b;
   --br-info: #60a5fa;
   --br-tag-bg: rgba(255, 255, 255, 0.06);
-  --br-shadow: 0 1px 3px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.04);
-  --br-shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 50px rgba(0, 0, 0, 0.52);
+  --br-shadow: var(--elev-1);
+  --br-shadow-card: var(--elev-1);
   color-scheme: dark;
 }
 
@@ -55,19 +154,31 @@
   --bg-canvas: #f7f8fa;
   --bg-surface: #ffffff;
   --bg-elevated: #eef1f6;
-  --header-bg: rgba(247, 248, 250, 0.82);
+  --header-bg: rgba(247, 248, 250, 0.88);
   --border-subtle: rgba(15, 18, 24, 0.10);
   --border-strong: rgba(15, 18, 24, 0.18);
 
   --text-primary: #0b0d12;
   --text-secondary: #434c5e;
-  --text-muted: #647084;
+  --text-muted: #475569;
 
   --brand-yellow: #8f7200;
   --brand-yellow-hover: #735b00;
   --brand-yellow-soft: rgba(143, 114, 0, 0.12);
   --brand-yellow-glow: rgba(143, 114, 0, 0.18);
   --brand-ink: #ffffff;
+
+  --st-ok: #15803d;
+  --st-ok-bg: rgba(21, 128, 61, 0.10);
+  --st-warn: #b45309;
+  --st-warn-bg: rgba(180, 83, 9, 0.10);
+  --st-danger: #b91c1c;
+  --st-danger-bg: rgba(185, 28, 28, 0.10);
+  --st-info: #1d4ed8;
+  --st-info-bg: rgba(29, 78, 216, 0.10);
+  --st-neutral-bg: rgba(15, 18, 24, 0.06);
+
+  --elev-2: 0 8px 24px rgb(15 18 24 / .10), 0 0 0 1px var(--border-strong);
 
   --br-accent-soft: rgba(143, 114, 0, 0.06);
   --br-azure: #2563eb;
@@ -78,9 +189,32 @@
   --br-warn: #b45309;
   --br-info: #1d4ed8;
   --br-tag-bg: rgba(15, 18, 24, 0.06);
-  --br-shadow: 0 1px 3px rgba(15, 18, 24, 0.08), 0 0 0 1px rgba(15, 18, 24, 0.04);
-  --br-shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 14px 36px rgba(15, 18, 24, 0.07);
+  --br-shadow: var(--elev-1);
+  --br-shadow-card: var(--elev-1);
   color-scheme: light;
+}
+
+[data-density="compact"] {
+  --sz-row-h: 32px;
+  --sz-ctl-h: 28px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root, *, *::before, *::after {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+:lang(bn) {
+  font-family: var(--font-bangla);
+  line-height: 1.6;
+}
+
+code, kbd, pre, .sz-mono, .sz-timer, .sz-tc-pill {
+  font-family: var(--font-mono);
 }
 
 * { box-sizing: border-box; }
@@ -115,20 +249,20 @@ html[data-theme="light"] .sz-lockup-dark { display: none !important; }
   outline-offset: 2px;
 }
 
-/* Sculpted glass & obsidian cards */
+/* Flat bordered studio cards (v2 discipline: borders over shadows) */
 .br-card, .sz-panel-card {
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.04) 0%, var(--bg-surface) 52%, var(--bg-canvas) 100%);
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: 16px;
-  box-shadow: var(--br-shadow-card);
-  padding: 20px;
+  border-radius: var(--r-md);
+  box-shadow: var(--elev-0);
+  padding: var(--sp-4);
   min-width: 0;
-  transition: border-color 220ms var(--ease-out-quint), box-shadow 220ms var(--ease-out-quint);
+  transition: border-color var(--dur-1) var(--ease-out-quint);
 }
 
 [data-theme="light"] .br-card,
 [data-theme="light"] .sz-panel-card {
-  background: linear-gradient(165deg, #ffffff 0%, #f5f7fb 100%);
+  background: var(--bg-surface);
 }
 
 .br-card:hover { border-color: var(--border-strong); }
@@ -335,8 +469,8 @@ html[data-theme="light"] .sz-lockup-dark { display: none !important; }
   height: 17px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--br-out);
-  color: #fff;
+  background: #b91c1c;
+  color: #ffffff;
   font-size: 10px;
   font-weight: 800;
   display: none;
@@ -569,8 +703,8 @@ html[data-theme="light"] .sz-lockup-dark { display: none !important; }
 .sz-panel.active { display: block; }
 
 /* Left sidebar navigation */
-body.br-side { --br-side-w: 256px; padding-left: var(--br-side-w); transition: padding-left 0.2s var(--ease-out-quint); }
-body.br-side.br-side-mini { --br-side-w: 70px; }
+body.br-side { --br-side-w: 240px; padding-left: var(--br-side-w); transition: padding-left var(--dur-2) var(--ease-out-quint); }
+body.br-side.br-side-mini { --br-side-w: 56px; }
 .br-side-nav {
   position: fixed;
   left: 0;

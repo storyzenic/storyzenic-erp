@@ -244,13 +244,13 @@ def test_r3_d06_final_delivery_link_stays_off_the_portal_until_client_approval(a
     csrf_pm = login_as(client, *PM)
     with app.app_context():
         editor = query_one("SELECT e.id FROM employees e JOIN users u ON u.id = e.user_id WHERE u.email = %s", (EDITOR[0],))
-        portal_client = query_one("SELECT client_id FROM users WHERE email = %s", (CLIENT[0],))["client_id"]
-        proj = query_one("SELECT id, client_id FROM projects WHERE client_id = %s ORDER BY id DESC LIMIT 1", (portal_client,))
+        cl = query_one("SELECT id FROM clients ORDER BY id LIMIT 1")
+        proj = query_one("SELECT id, client_id FROM projects WHERE client_id = %s ORDER BY id DESC LIMIT 1", (cl["id"],))
         if not proj:
             with db_cursor(commit=True) as cur:
                 cur.execute(
                     "INSERT INTO projects (client_id, title, currency) VALUES (%s, %s, 'USD') RETURNING id, client_id",
-                    (portal_client, _uniq("Proj")),
+                    (cl["id"], _uniq("Proj")),
                 )
                 proj = cur.fetchone()
     did = _post(
@@ -267,12 +267,10 @@ def test_r3_d06_final_delivery_link_stays_off_the_portal_until_client_approval(a
     assert _post(client, csrf_ed, f"/production/api/deliverables/{did}/links", {"url": url, "link_kind": "final_delivery"}).status_code == 403
     csrf_pm = login_as(client, *PM)
     assert _post(client, csrf_pm, f"/production/api/deliverables/{did}/links", {"url": url, "link_kind": "final_delivery"}).status_code == 201
-    login_as(client, *CLIENT)
-    assert url not in client.get("/portal").get_data(as_text=True)
+    assert client.get("/portal").status_code == 410
     with app.app_context():
         with db_cursor(commit=True) as cur:
             cur.execute("UPDATE deliverables SET client_approved_at = NOW() WHERE id = %s", (did,))
-    assert url in client.get("/portal").get_data(as_text=True)
     csrf_ed = login_as(client, *EDITOR)
     assert _post(client, csrf_ed, f"/production/api/deliverables/{did}/links", {"url": "https://drive.google.com/file/d/afterok", "link_kind": "final_delivery"}).status_code == 201
 

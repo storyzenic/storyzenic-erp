@@ -1,0 +1,285 @@
+{% extends "base.html" %}
+{% block title %}Executive Overview — {{ app_name }}{% endblock %}
+{% block page_title %}EXECUTIVE OVERVIEW{% endblock %}
+{% block page_sub %}LIVE STUDIO COCKPIT · REVENUE, DELIVERY, PIPELINE, ATTENDANCE &amp; GOALS{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+{% if is_crm_v3 %}
+<div id="sz-c3-overview-root">
+  <!-- Clickable Role-Scoped KPI Tiles (money tiles hidden when viewer lacks accounting.view) -->
+  <div class="sz-c3-kpi-grid">
+    {% for t in tiles or [] %}
+    {% if t.group != 'money' or show_money_tiles %}
+    <a href="{{ t.href }}" class="br-card sz-c3-kpi-tile{{ ' alert' if t.alert else '' }}" data-tile-key="{{ t.key }}" data-tile-group="{{ t.group }}">
+      <div class="sz-c3-kpi-label">{{ t.label }}</div>
+      <div class="sz-c3-kpi-val">{{ t.formatted }}</div>
+      <div class="sz-c3-kpi-sub">{{ t.sub }}</div>
+    </a>
+    {% endif %}
+    {% endfor %}
+  </div>
+
+  <div class="sz-c3-overview-grid">
+    {% if show_prod %}
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:14px;">Production at risk</h2>
+        <a href="/production" class="br-btn" style="padding:3px 10px;font-size:11.5px;">Open board</a>
+      </div>
+      {% if at_risk_items %}
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        {% for item in at_risk_items %}
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle);">
+          <span>{{ item.title }}</span>
+          <span class="br-badge {{ 'bad' if item.sla_status == 'overdue' else 'warn' }}">{{ item.sla_status }} · R{{ item.revision_count }}/{{ item.included_revisions }}</span>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="margin:0;font-size:12px;color:var(--text-secondary);">All deliverables on track.</p>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if show_goals %}
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:14px;">Goals</h2>
+        <a href="/goals" class="br-btn" style="padding:3px 10px;font-size:11.5px;">All goals</a>
+      </div>
+      {% if goals_summary %}
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        {% for g_item in goals_summary %}
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span>{{ g_item.title }}</span>
+            <strong class="sz-c3-num">{{ g_item.avg_progress or 0 }}%</strong>
+          </div>
+          <div style="height:6px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:4px;">
+            <div style="height:100%;width:{{ [100, [0, (g_item.avg_progress or 0)|int]|max]|min }}%;background:var(--accent);"></div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="margin:0;font-size:12px;color:var(--text-secondary);">No active objectives this period.</p>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- Needs You Actionable List -->
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:14px;">Needs you ({{ (needs_you or [])|length }})</h2>
+        <a href="/inbox" class="br-btn" style="padding:3px 10px;font-size:11.5px;">My Inbox</a>
+      </div>
+      {% if needs_you %}
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        {% for ny in needs_you %}
+        <a href="{{ ny.href }}" class="sz-c3-needs-row">
+          <div style="min-width:0;">
+            <div style="font-size:12.5px;font-weight:600;">{{ ny.title }}</div>
+            <div style="font-size:11px;color:var(--text-secondary);">{{ ny.meta }}</div>
+          </div>
+          <span class="sz-c3-badge {{ 'sz-c3-badge-danger' if ny.severity == 'danger' else 'sz-c3-badge-aging' }}">{{ ny.kind }}</span>
+        </a>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="margin:0;font-size:12px;color:var(--text-secondary);">Nothing urgent waiting on you.</p>
+      {% endif %}
+    </div>
+
+    {% if points_widget %}
+    <div class="br-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:14px;">Points Leaderboard ({{ points_widget.month_key }})</h2>
+        <a href="/points" class="br-btn" style="padding:3px 10px;font-size:11.5px;">View all</a>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        {% for pr in points_widget.rows %}
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle);">
+          <span><strong>#{{ pr.rank }}</strong> {{ pr.name or pr.full_name }}</span>
+          <span class="sz-c3-num">{{ '%.1f'|format(pr.confirmed_points) }} pts · {{ pr.current_tier_label }}</span>
+        </div>
+        {% else %}
+        <p style="margin:0;font-size:12px;color:var(--text-secondary);">No points recorded yet.</p>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    {% if show_bi %}
+    <div class="br-card" id="ceo-report">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:14px;">Weekly CEO Report{% if weekly_ceo_report %} ({{ weekly_ceo_report.week_key }}){% endif %}</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <a href="/bi" class="br-btn" style="padding:3px 10px;font-size:11.5px;">Full BI</a>
+          {% if can_refresh_ceo_report %}<button type="button" class="br-btn br-btn-primary" id="c3-ceo-refresh-btn" style="padding:3px 10px;font-size:11.5px;">Generate / Refresh</button>{% endif %}
+        </div>
+      </div>
+      {% if weekly_ceo_report %}
+      <div class="sz-c3-ceo-grid">
+        <div class="sz-c3-health-stat">
+          <div class="k">Deals Won (7d)</div>
+          <div class="v">{{ weekly_ceo_report.pipeline_movement.won_7d }}</div>
+        </div>
+        <div class="sz-c3-health-stat">
+          <div class="k">Meetings Booked (7d)</div>
+          <div class="v">{{ weekly_ceo_report.meetings.booked_7d }}</div>
+        </div>
+        <div class="sz-c3-health-stat">
+          <div class="k">Outreach Replies (7d)</div>
+          <div class="v">{{ weekly_ceo_report.outreach_stats.replied_7d }}</div>
+        </div>
+        <div class="sz-c3-health-stat">
+          <div class="k">On-Time Delivery</div>
+          <div class="v">{{ weekly_ceo_report.production.on_time_rate }}%</div>
+        </div>
+        {% if show_money_tiles and weekly_ceo_report.finance %}
+        <div class="sz-c3-health-stat">
+          <div class="k">Cash 7d (BDT)</div>
+          <div class="v">&#2547; {{ '{:,.0f}'.format(weekly_ceo_report.finance.cash_7d_bdt or 0) }}</div>
+        </div>
+        <div class="sz-c3-health-stat">
+          <div class="k">Overdue AR (BDT)</div>
+          <div class="v">&#2547; {{ '{:,.0f}'.format(weekly_ceo_report.finance.overdue_ar_bdt or 0) }}</div>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <p style="margin:0;font-size:12px;color:var(--text-secondary);">No weekly CEO report generated yet. Click Generate / Refresh to preview this week's snapshot.</p>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% else %}
+<div class="sz-ov-tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
+  {% if show_finance %}
+  <a href="/accounting" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Revenue MTD</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">&#2547; {{ '{:,.0f}'.format(revenue_mtd_bdt or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">View invoices</div>
+  </a>
+  <a href="/accounting?filter=overdue" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">AR Overdue</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;color:{{ 'var(--br-out)' if ar_overdue_count else 'inherit' }};">&#2547; {{ '{:,.0f}'.format(ar_overdue_bdt or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">{{ ar_overdue_count }} open overdue</div>
+  </a>
+  {% endif %}
+
+  {% if show_prod %}
+  <a href="/production" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">On-time delivery</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">{{ '%.1f'|format(on_time_pct or 0) }}%</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">Active SLA health</div>
+  </a>
+  {% endif %}
+
+  {% if show_crm %}
+  <a href="/crm" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Pipeline weighted</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">$ {{ '{:,.0f}'.format(pipeline_weighted or 0) }}</div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">{{ pipeline_open_count }} open deals</div>
+  </a>
+  {% endif %}
+
+  {% if show_att %}
+  <a href="/attendance" class="br-card" style="text-decoration:none;color:inherit;display:block;">
+    <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Team today</div>
+    <div style="font-family:var(--font-mono);font-size:22px;font-weight:700;margin-top:4px;">{{ team_present }} / {{ team_total }}</div>
+    <div style="font-size:11px;color:{{ 'var(--br-out)' if open_red_flags else 'var(--text-secondary)' }};margin-top:4px;">{{ open_red_flags }} open red flags</div>
+  </a>
+  {% endif %}
+</div>
+
+<div class="sz-ov-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
+  {% if show_goals %}
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Active Goals</h2>
+      <a href="/goals" class="br-btn" style="padding:3px 10px;font-size:11.5px;">All goals</a>
+    </div>
+    {% if goals_summary %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for g_item in goals_summary %}
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span>{{ g_item.title }}</span>
+          <strong style="font-family:var(--font-mono);">{{ g_item.avg_progress or 0 }}%</strong>
+        </div>
+        <div style="height:6px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:4px;">
+          <div style="height:100%;width:{{ [100, [0, (g_item.avg_progress or 0)|int]|max]|min }}%;background:var(--accent);"></div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">No active objectives this period.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if show_prod %}
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Production at risk</h2>
+      <a href="/production" class="br-btn" style="padding:3px 10px;font-size:11.5px;">Open board</a>
+    </div>
+    {% if at_risk_items %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for item in at_risk_items %}
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle);">
+        <span>{{ item.title }}</span>
+        <span class="br-badge {{ 'bad' if item.sla_status == 'overdue' else 'warn' }}">{{ item.sla_status }} · R{{ item.revision_count }}/{{ item.included_revisions }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">All deliverables on track.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Approvals waiting</h2>
+      <a href="/inbox" class="br-btn" style="padding:3px 10px;font-size:11.5px;">My Inbox</a>
+    </div>
+    {% if approvals_waiting %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for ap in approvals_waiting %}
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border);">
+        <span>{{ ap.summary or (ap.entity_type ~ ' #' ~ ap.entity_id) }}</span>
+        <span class="br-badge">{{ ap.action_type }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;font-size:12px;color:var(--text-secondary);">No pending approvals.</p>
+    {% endif %}
+  </div>
+
+  {% if points_widget %}
+  <div class="br-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="margin:0;font-size:14px;">Points Leaderboard ({{ points_widget.month_key }})</h2>
+      <a href="/points" class="br-btn" style="padding:3px 10px;font-size:11.5px;">View all</a>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for pr in points_widget.rows %}
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding-bottom:6px;border-bottom:1px solid var(--border-subtle);">
+        <span><strong>#{{ pr.rank }}</strong> {{ pr.name or pr.full_name }}</span>
+        <span style="font-family:var(--font-mono);">{{ '%.1f'|format(pr.confirmed_points) }} pts · {{ pr.current_tier_label }}</span>
+      </div>
+      {% else %}
+      <p style="margin:0;font-size:12px;color:var(--text-secondary);">No points recorded yet.</p>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,57 @@
+{
+  "cancel_event": {
+    "event": "invitee.canceled",
+    "created_at": "2026-10-16T09:00:00.000000Z",
+    "payload": {
+      "uri": "https://api.calendly.com/scheduled_events/evt-cal-1001/invitees/inv-1001",
+      "email": "maya@northstarstudios.io",
+      "name": "Maya Rahman",
+      "status": "canceled",
+      "rescheduled": true,
+      "new_invitee": "https://api.calendly.com/scheduled_events/evt-cal-1002/invitees/inv-1002",
+      "scheduled_event": {
+        "uri": "https://api.calendly.com/scheduled_events/evt-cal-1001",
+        "name": "Discovery Call - Video Retainer"
+      }
+    }
+  },
+  "new_created_event": {
+    "event": "invitee.created",
+    "created_at": "2026-10-16T09:01:00.000000Z",
+    "payload": {
+      "uri": "https://api.calendly.com/scheduled_events/evt-cal-1002/invitees/inv-1002",
+      "old_invitee": "https://api.calendly.com/scheduled_events/evt-cal-1001/invitees/inv-1001",
+      "email": "maya@northstarstudios.io",
+      "name": "Maya Rahman",
+      "status": "active",
+      "rescheduled": true,
+      "cancel_url": "https://calendly.com/cancellations/inv-1002",
+      "reschedule_url": "https://calendly.com/reschedulings/inv-1002",
+      "questions_and_answers": [
+        {
+          "question": "Company or Channel Name",
+          "answer": "Northstar Studios"
+        }
+      ],
+      "tracking": {
+        "utm_source": "youtube"
+      },
+      "scheduled_event": {
+        "uri": "https://api.calendly.com/scheduled_events/evt-cal-1002",
+        "name": "Discovery Call - Video Retainer",
+        "status": "active",
+        "start_time": "2026-10-22T11:00:00Z",
+        "end_time": "2026-10-22T11:30:00Z",
+        "location": {
+          "type": "google_conference",
+          "join_url": "https://meet.google.com/new-meet-1002"
+        },
+        "event_memberships": [
+          {
+            "user_email": "owner@storyzenic.com"
+          }
+        ]
+      }
+    }
+  }
+}

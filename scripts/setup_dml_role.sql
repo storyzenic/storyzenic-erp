@@ -44,6 +44,17 @@ SELECT format('ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICA
 SELECT format('REVOKE CREATE ON SCHEMA public FROM PUBLIC') \gexec
 SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_role') \gexec
+-- Generic DML grants also cover tables added later without their own GRANT line (for example 051 `assignment_rules`,
+-- whose `last_assigned_user_id` the worker and the website intake update, Phase 1 052-054 tables `work_statuses`,
+-- `status_transition_rules`, `tags`, `deliverable_tags`, `internal_task_tags`, `work_types`, `subtask_types`,
+-- `timesheet_weeks`, `employee_capacity`, `capacity_overrides`, Phase 2 055 tables `point_awards`,
+-- `point_award_events`, `point_disputes`, `incentive_schemes`, `incentive_tiers`, Phase 3 056 tables `meetings`,
+-- `webhook_receipts` [pruned after 90 days by worker; non-financial], `calendar_watch_channels`, Phase 4 057
+-- tables `clickup_import_runs`, `clickup_import_issues`, and Phase 6 058 tables `user_preferences`, `api_devices`,
+-- `api_refresh_tokens`, `api_idempotency_keys`). Tables guarded by `trg_%_no_delete` (including
+-- `trg_%_no_delete` (including `time_entries` from 048, `timesheet_weeks` from 054, and `point_awards` /
+-- `point_award_events` / `point_disputes` from 055, `incentive_schemes` / `incentive_tiers` from 061) have
+-- DELETE/TRUNCATE revoked below.
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'app_role') \gexec
@@ -75,7 +86,11 @@ HAVING count(*) > 0
 -- The app reads an existing rate with a plain SELECT plus pg_advisory_xact_lock: FOR UPDATE needs UPDATE.
 SELECT format('REVOKE UPDATE ON %s FROM %I', string_agg(format('%I.%I', schemaname, tablename), ', '), :'app_role')
 FROM pg_tables
-WHERE schemaname = 'public' AND tablename IN ('fx_rates', 'document_counters')
+WHERE schemaname = 'public' AND tablename IN (
+    'fx_rates', 'document_counters', 'attendance_raw_events', 'hr_policy_versions',
+    'payroll_run_lines', 'goal_checkins', 'lead_score_snapshots', 'lead_stage_history',
+    'point_award_events'
+)
 HAVING count(*) > 0
 \gexec
 

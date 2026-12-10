@@ -34,6 +34,120 @@
     <input class="br-input" id="prov-search" aria-label="Search integration providers" placeholder="Search 44 providers..." style="max-width:240px;" data-input="filterSearch(this.value)">
   </div>
 
+  <div class="br-card" id="calendly-webhook-panel" style="margin-bottom:14px;border-color:var(--border-strong);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <span class="br-badge accent">SCHEDULING</span>
+        <strong style="margin-left:6px;font-size:14.5px;">Calendly Webhook &amp; Get-a-Call Setup</strong>
+      </div>
+      <span class="br-badge {{ 'ok' if calendly_webhooks_enabled else 'warn' }}">
+        CALENDLY_WEBHOOKS={{ 'ON' if calendly_webhooks_enabled else 'OFF' }}
+      </span>
+    </div>
+    <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
+      Inbound Webhook Endpoint: <code>{{ calendly_webhook_url }}</code> · Signed with <code>Calendly-Webhook-Signature</code> (3-minute replay window).
+    </div>
+    <form id="calendly-connect-form" class="sz-form-grid" style="gap:8px;">
+      <div class="sz-field">
+        <label for="cal-scheduling-url">Public Calendly Booking URL (https://)</label>
+        <input id="cal-scheduling-url" class="br-input" name="scheduling_url" value="{{ ((calendly_conn or {}).get('config_json') or {}).get('scheduling_url', '') }}" placeholder="https://calendly.com/storyzenic/discovery-call">
+      </div>
+      <div class="sz-field">
+        <label for="cal-org-uri">Organization URI</label>
+        <input id="cal-org-uri" class="br-input" name="organization_uri" value="{{ ((calendly_conn or {}).get('config_json') or {}).get('organization_uri', '') }}" placeholder="https://api.calendly.com/organizations/...">
+      </div>
+      <div class="sz-field">
+        <label for="cal-pat-in">Personal Access Token (Encrypted)</label>
+        <input id="cal-pat-in" class="br-input" type="password" name="personal_access_token" placeholder="Enter new PAT to update">
+      </div>
+      <div class="sz-field">
+        <label for="cal-sig-in">Webhook Signing Key (Encrypted)</label>
+        <input id="cal-sig-in" class="br-input" type="password" name="webhook_signing_key" placeholder="Enter new signing key to update">
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:12px;align-items:center;font-size:12px;">
+        <label><input type="checkbox" name="is_enabled" {{ 'checked' if (calendly_conn or {}).get('is_enabled') }}> Enabled</label>
+        <label><input type="checkbox" name="sandbox_mode" {{ 'checked' if calendly_conn is none or calendly_conn.get('sandbox_mode', True) }}> Sandbox Mode</label>
+        <button class="br-btn br-btn-primary" type="button" data-action="connect-calendly">Connect Calendly Webhook</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="br-card" id="clickup-import" style="margin-bottom:14px;border-color:var(--border-strong);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <span class="br-badge accent">CLICKUP RETIREMENT (STEPS A-F)</span>
+        <strong style="margin-left:6px;font-size:14.5px;">ClickUp Importer, Parallel Drift Monitor &amp; Cutover</strong>
+      </div>
+      {% set cu_live = clickup_conn and clickup_conn.get('is_enabled') and not clickup_conn.get('sandbox_mode', True) %}
+      <span class="br-badge {{ 'ok' if cu_live else 'warn' }}">
+        {{ 'LIVE ADAPTER' if cu_live else ('SANDBOX' if (clickup_conn and clickup_conn.get('is_enabled')) else 'ADAPTER DISABLED') }}
+      </span>
+    </div>
+    <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
+      Paced strictly under 80 req/min with resumable <code>cursor_json</code> checkpoints, links-only attachments, and daily parallel drift checks.
+      Exit readiness: <strong>{{ clickup_import.readiness.zero_drift_days_observed }}/5</strong> zero-drift days ·
+      Open issues: <strong>{{ clickup_import.readiness.open_issues }}</strong> ·
+      Incomplete active tasks: <strong>{{ clickup_import.readiness.incomplete_active_tasks }}</strong>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+      <select class="br-input" id="cu-binding-select" aria-label="ClickUp List Binding" style="max-width:240px;">
+        <option value="">Select ClickUp Binding...</option>
+        {% for b in clickup_bindings %}
+        <option value="{{ b.id }}" data-list-id="{{ b.clickup_list_id }}">List {{ b.clickup_list_id }} ({{ 'Enabled' if b.is_enabled else 'Disabled' }})</option>
+        {% endfor %}
+      </select>
+      <button class="br-btn" type="button" data-action="cu-step" data-step="inventory">A. Inventory</button>
+      <button class="br-btn" type="button" data-action="cu-step" data-step="mapping">B. Propose Mapping</button>
+      <button class="br-btn" type="button" data-action="cu-step" data-step="dry-run">C. Dry Run</button>
+      <button class="br-btn br-btn-primary" type="button" data-action="cu-step" data-step="run">D. Import / Resume</button>
+      <button class="br-btn" type="button" data-action="cu-step" data-step="drift-report">E. Drift Report</button>
+      <button class="br-btn br-btn-danger" type="button" data-action="cu-step" data-step="cutover">F. Cutover &amp; Retire</button>
+    </div>
+    <div id="cu-import-status" style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;"></div>
+    <div class="sz-grid-2" style="gap:12px;">
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Run</th><th>Phase</th><th>Status</th><th>Counts</th></tr></thead>
+          <tbody>
+            {% for r in clickup_import.runs %}
+            <tr>
+              <td>#{{ r.id }}</td>
+              <td><strong>{{ r.phase }}</strong></td>
+              <td><span class="br-badge {{ 'ok' if r.status == 'completed' else ('warn' if r.status == 'paused_rate_limit' else 'danger') }}">{{ r.status }}</span></td>
+              <td><code style="font-size:11px;">{{ r.counts_json }}</code></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="sz-empty">No ClickUp import or drift runs yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Issue</th><th>Remote ID</th><th>Message</th><th></th></tr></thead>
+          <tbody>
+            {% for iss in clickup_import.issues %}
+            <tr>
+              <td><span class="br-badge warn">{{ iss.kind }}</span></td>
+              <td><code>{{ iss.remote_id }}</code></td>
+              <td style="font-size:11.5px;">{{ iss.message }}</td>
+              <td>
+                {% if not iss.resolved_at %}
+                <button class="br-btn" style="padding:3px 8px;font-size:11px;" type="button" data-action="cu-resolve-issue" data-issue-id="{{ iss.id }}">Resolve</button>
+                {% else %}
+                <span class="br-badge ok">Resolved</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="sz-empty">Zero open import or drift issues.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;" id="prov-grid">
     {% for c in connections %}
     <div class="br-card prov-card" data-cat="{{ c.category }}" data-name="{{ (c.display_name ~ ' ' ~ c.provider ~ ' ' ~ c.category) | lower }}">
@@ -385,9 +499,74 @@ function dryRunBridge(bridge) {
     .then(function (d) { window.szToast(d.status === 'verified' ? ('Verified ' + bridge.toUpperCase() + ' bridge') : ('Not ready: ' + JSON.stringify(d.checks || d.error || {})), d.status !== 'verified'); });
 }
 
+function connectCalendlyWebhook() {
+  var f = document.getElementById('calendly-connect-form');
+  if (!f) return;
+  window.szFetch('/integrations/api/calendly/connect', {
+    method: 'POST',
+    body: JSON.stringify({
+      scheduling_url: f.scheduling_url.value,
+      organization_uri: f.organization_uri.value,
+      personal_access_token: f.personal_access_token.value,
+      webhook_signing_key: f.webhook_signing_key.value,
+      is_enabled: f.is_enabled.checked,
+      sandbox_mode: f.sandbox_mode.checked
+    })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) {
+      window.szToast('Calendly webhook saved (' + (d.simulated ? 'sandbox' : 'live') + ')');
+      f.personal_access_token.value = '';
+      f.webhook_signing_key.value = '';
+    } else {
+      window.szToast((d && d.error) || 'Failed to connect Calendly', 'error');
+    }
+  });
+}
+
+function runClickUpStep(step) {
+  var sel = document.getElementById('cu-binding-select');
+  var opt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
+  var bindingId = sel && sel.value ? Number(sel.value) : null;
+  var listId = opt && opt.dataset ? (opt.dataset.listId || '') : '';
+  var payload = {};
+  if (bindingId) payload.binding_id = bindingId;
+  if (listId) payload.clickup_list_id = listId;
+  window.szFetch('/integrations/api/clickup/import/' + step, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    var box = document.getElementById('cu-import-status');
+    if (d && d.ok) {
+      if (box) box.textContent = 'Step ' + step + ' succeeded (run #' + (d.run_id || '-') + ').';
+      window.szToast('ClickUp ' + step + ' completed');
+      location.reload();
+    } else {
+      var msg = (d && d.error) || ('ClickUp ' + step + ' blocked');
+      if (box) box.textContent = msg;
+      window.szToast(msg, 'error');
+    }
+  });
+}
+
+function resolveClickUpIssue(issueId) {
+  window.szFetch('/integrations/api/clickup/import/issues/' + issueId + '/resolve', {
+    method: 'POST',
+    body: '{}'
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) { window.szToast('Issue #' + issueId + ' resolved'); location.reload(); }
+    else { window.szToast((d && d.error) || 'Failed to resolve issue', 'error'); }
+  });
+}
+
 document.addEventListener('click', function (ev) {
   var b = ev.target.closest('[data-action="test-conn"]');
   if (b) testConn(b.dataset.provider);
+  var c = ev.target.closest('[data-action="connect-calendly"]');
+  if (c) connectCalendlyWebhook();
+  var cu = ev.target.closest('[data-action="cu-step"]');
+  if (cu) runClickUpStep(cu.dataset.step);
+  var ci = ev.target.closest('[data-action="cu-resolve-issue"]');
+  if (ci) resolveClickUpIssue(Number(ci.dataset.issueId));
 });
 document.addEventListener('submit', function (ev) {
   var f = ev.target.closest('form[data-action="save-conn"]');

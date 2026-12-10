@@ -418,23 +418,29 @@ def test_r3_a_05_reencrypt_binds_totp_and_rewrites_approval_ciphertext(app, test
             )
             approval_id = cur.fetchone()["id"]
     with psycopg.connect(test_db_url, row_factory=dict_row) as conn:
-        dry = process(conn, apply=False)
-        assert dry["users.totp_secret_encrypted"]["fallback"] >= 1
-        assert dry["users.totp_secret_encrypted"]["rewritten"] == 0
-        assert dry["approvals.payload_json"]["fallback"] >= 1
-        done = process(conn, apply=True)
-        conn.commit()
-        assert done["users.totp_secret_encrypted"]["rewritten"] >= 1
-        assert done["approvals.payload_json"]["rewritten"] >= 1
-    stored = _one(app, "SELECT totp_secret_encrypted AS t FROM users WHERE id = %s", (uid,))["t"]
-    plain = json.loads(primary_only(cv.PURPOSE_TOTP).decrypt(stored.encode("utf-8")))
-    assert plain["secret"] == "JBSWY3DPEHPK3PXP" and plain["uid"] == str(uid)
-    payload = _one(app, "SELECT payload_json FROM approvals WHERE id = %s", (approval_id,))["payload_json"]
-    bank = payload["bank_account_number"]
-    assert bank.startswith("enc:v1:")
-    clear = primary_only(cv.PURPOSE_BANK_PII).decrypt(bank[len("enc:v1:"):].encode("utf-8")).decode()
-    assert clear == "5544332211"
-    _exec(app, "UPDATE approvals SET status = 'rejected' WHERE id = %s", (approval_id,))
+        orig_ic = [(r["provider"], r["credentials_encrypted"]) for r in conn.execute("SELECT provider, credentials_encrypted FROM integration_connections")]
+        try:
+            dry = process(conn, apply=False)
+            assert dry["users.totp_secret_encrypted"]["fallback"] >= 1
+            assert dry["users.totp_secret_encrypted"]["rewritten"] == 0
+            assert dry["approvals.payload_json"]["fallback"] >= 1
+            done = process(conn, apply=True)
+            conn.commit()
+            assert done["users.totp_secret_encrypted"]["rewritten"] >= 1
+            assert done["approvals.payload_json"]["rewritten"] >= 1
+            stored = _one(app, "SELECT totp_secret_encrypted AS t FROM users WHERE id = %s", (uid,))["t"]
+            plain = json.loads(primary_only(cv.PURPOSE_TOTP).decrypt(stored.encode("utf-8")))
+            assert plain["secret"] == "JBSWY3DPEHPK3PXP" and plain["uid"] == str(uid)
+            payload = _one(app, "SELECT payload_json FROM approvals WHERE id = %s", (approval_id,))["payload_json"]
+            bank = payload["bank_account_number"]
+            assert bank.startswith("enc:v1:")
+            clear = primary_only(cv.PURPOSE_BANK_PII).decrypt(bank[len("enc:v1:"):].encode("utf-8")).decode()
+            assert clear == "5544332211"
+        finally:
+            for prov, creds in orig_ic:
+                conn.execute("UPDATE integration_connections SET credentials_encrypted = %s WHERE provider = %s", (creds, prov))
+            conn.commit()
+            _exec(app, "UPDATE approvals SET status = 'rejected' WHERE id = %s", (approval_id,))
 
 
 # ---------------------------------------------------------------- R3-A-06

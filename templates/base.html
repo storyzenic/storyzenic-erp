@@ -3,16 +3,25 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090b0f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="description" content="{% block meta_description %}StoryZenic Digital Studio ERP workspace for creator video production, CRM, accounting, payroll, and attendance.{% endblock %}">
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand/favicon.svg') }}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" media="print" data-async-css>
-  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet"></noscript>
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='brand/favicon.svg') }}">
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ url_for('static', filename='fonts/inter/InterVariable-latin.woff2') }}">
   <script nonce="{{ csp_nonce }}">(function(){try{var t=localStorage.getItem('sz-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/brand.css') }}">
+  {%- if quick_wins_v3 %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/v3-ui.css') }}">
+  {%- endif %}
+  {%- if is_crm_v3 %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/crm-v3.css') }}">
+  {%- endif %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/v3-mobile.css') }}">
   {% block extra_head %}{% endblock %}
 </head>
 <body>
@@ -23,8 +32,69 @@
   <main class="sz-main">
     {% block content %}{% endblock %}
   </main>
+  {%- if current_user %}
+  <nav id="sz-mobile-bottom-nav" class="sz-mobile-bottom-nav" aria-label="Mobile navigation">
+    <a class="sz-mnav-item" data-mnav="home" href="{{ '/overview' if (is_superadmin() or can('overview', 'view')) else '/' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-8 9 8v10a1 1 0 01-1 1h-5v-7H9v7H4a1 1 0 01-1-1z"/></svg>
+      <span>Home</span>
+    </a>
+    {%- if is_superadmin() or can('production', 'view') %}
+    <a class="sz-mnav-item" data-mnav="tasks" href="/production">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+      <span>Tasks</span>
+    </a>
+    {%- endif %}
+    {%- if is_superadmin() or can('inbox', 'view') %}
+    <a class="sz-mnav-item" data-mnav="inbox" href="/inbox">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>
+      <span>Inbox</span>
+    </a>
+    {%- endif %}
+    {%- if is_superadmin() or can('time', 'view') %}
+    <a class="sz-mnav-item" data-mnav="time" href="/time">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+      <span>Time</span>
+    </a>
+    {%- endif %}
+    <button type="button" class="sz-mnav-item" id="sz-mobile-more-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="sz-mobile-more-drawer">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      <span>More</span>
+    </button>
+  </nav>
+  <div id="sz-mobile-more-drawer" class="sz-mobile-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="sz-mobile-more-title">
+    <div class="sz-mobile-drawer">
+      <div class="sz-mobile-drawer-head">
+        <h2 class="sz-mobile-drawer-title" id="sz-mobile-more-title">All Modules</h2>
+        <button type="button" class="br-btn" id="sz-mobile-more-close">Close</button>
+      </div>
+      <div class="sz-mobile-drawer-tools">
+        <button type="button" class="br-btn" id="sz-mobile-search-btn">Search / Jump</button>
+        <button type="button" class="br-btn" id="sz-mobile-theme-btn">Toggle Theme</button>
+      </div>
+      <div id="sz-mobile-more-links" class="sz-mobile-drawer-groups">
+        <div class="sz-mobile-drawer-grid">
+          {%- for mod in nav_modules() %}
+          <a class="sz-mnav-link" href="{{ mod.route_path }}"><span>{{ mod.module_title }}</span></a>
+          {%- endfor %}
+          {%- if is_superadmin() or can('settings', 'view') or can('admin', 'view') %}
+          <a class="sz-mnav-link" href="/settings"><span>Settings</span></a>
+          {%- endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+  {%- endif %}
   <script src="{{ url_for('static', filename='js/brand.js') }}"></script>
   <script src="{{ url_for('static', filename='js/csp-actions.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/v3-mobile.js') }}"></script>
+  {%- if quick_wins_v3 %}
+  <script src="{{ url_for('static', filename='js/shell-v3.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/inline-edit.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/v3-phase0-pages.js') }}"></script>
+  {%- endif %}
+  {%- if is_crm_v3 %}
+  <script src="{{ url_for('static', filename='js/crm-v3.js') }}"></script>
+  {%- endif %}
   {% block extra_scripts %}{% endblock %}
 </body>
 </html>

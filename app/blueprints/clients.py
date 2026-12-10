@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import uuid
+from typing import Any
 
 from flask import Blueprint, g, jsonify, render_template
 
 from app.approvals import create_approval_request
 from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
-from app.rbac import require_module
+from app.rbac import has_permission, is_superadmin_user, require_module
 from app.settings_engine import get_setting
 from app.safe_input import (
     bounded_int,
@@ -18,7 +19,22 @@ from app.safe_input import (
     json_body,
     register_input_error_handlers,
 )
-from app.utils import d2
+from app.utils import d2, get_json_object
+from app.edit_framework import (
+    EditError,
+    EntitySpec,
+    FieldSpec,
+    editable_fields,
+    field_history,
+    jsonable,
+    patch_entity,
+    v_choice,
+    v_int,
+    v_text,
+)
+from app.entity_access import can_access_entity
+from app.quick_wins import require_quick_wins
+from app.safe_input import ValidationError
 
 clients_bp = Blueprint("clients", __name__)
 register_input_error_handlers(clients_bp)
@@ -114,7 +130,7 @@ def api_create_client():
                 clean_text(data.get("primary_phone"), 40, keep_newlines=False),
                 currency,
                 terms_days,
-                bool(data.get("hide_editor_names", get_setting("portal", "hide_editor_names_default", True))),
+                bool(data.get("hide_editor_names", get_setting("clients", "hide_editor_names_default", True))),
             ),
         )
         client = cur.fetchone()
@@ -125,8 +141,8 @@ def api_create_client():
 @clients_bp.route("/clients/api/contracts", methods=["POST"])
 @require_module("clients", "create")
 def api_create_contract():
-    """Direct contract creation is owner/accounts only; everyone else converts a client-accepted proposal."""
-    if g.current_user.get("designation_code") not in ("owner", "accounts"):
+    """Direct contract creation is Super Admin / accounts / clients.approve only; everyone else converts a client-accepted proposal."""
+    if not (is_superadmin_user(g.current_user) or has_permission(g.current_user, "clients", "approve") or has_permission(g.current_user, "accounting", "view")):
         return jsonify({"error": "Only owner/accounts can create contracts directly; convert an accepted proposal instead"}), 403
     data = json_body()
     client_id = bounded_int(data.get("client_id"), 1, 2_147_483_647)
@@ -406,3 +422,61 @@ def api_archive_style_memory(rule_id: int):
     if not row:
         return jsonify({"error": "Rule not found"}), 404
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 0: client inline edit (QUICK_WINS_V3=on). Billing fields need accounting.edit on top of clients.edit.
+# Clients hold no bank details; contract terms stay versioned through the contract_version approval.
+# ---------------------------------------------------------------------------
+
+def _v_client_email(value: Any, _row: dict) -> str:
+    email = clean_email(value) if isinstance(value, str) else None
+    if not email:
+        raise ValidationError("must be a single valid e-mail address")
+    return email
+
+
+CLIENT_SPEC = EntitySpec(
+    entity_type="client",
+    table="clients",
+    module="clients",
+    access_type="client",
+    response_key="client",
+    fields={
+        "company_name": FieldSpec(v_text(1, 200)),
+        "primary_contact_name": FieldSpec(v_text(0, 200)),
+        "primary_email": FieldSpec(_v_client_email),
+        "primary_phone": FieldSpec(v_text(0, 40)),
+        "status": FieldSpec(v_choice(("active", "paused", "churned"))),
+        "billing_currency": FieldSpec(lambda v, _r: v_choice(("usd", "eur", "gbp", "bdt"))(v, _r).upper(), permission=("accounting", "edit")),
+        "payment_terms_days": FieldSpec(v_int(0, 365), permission=("accounting", "edit")),
+    },
+)
+
+
+@clients_bp.route("/clients/api/clients/<int:client_id>", methods=["GET"])
+@require_module("clients", "view")
+@require_quick_wins
+def api_get_client(client_id: int):
+    client = query_one("SELECT * FROM clients WHERE id = %s", (client_id,))
+    if not client:
+        return jsonify({"error": "Client not found", "code": "not_found"}), 404
+    if not can_access_entity(g.current_user, "client", client_id):
+        return jsonify({"error": "Forbidden: record is outside your assigned scope", "code": "forbidden_scope"}), 403
+    return jsonify({
+        "ok": True,
+        "client": jsonable(client),
+        "editable_fields": editable_fields(CLIENT_SPEC, client, client_id, g.current_user),
+        "history": field_history("client", client_id),
+    })
+
+
+@clients_bp.route("/clients/api/clients/<int:client_id>", methods=["PATCH"])
+@require_module("clients", "edit")
+@require_quick_wins
+def api_update_client(client_id: int):
+    try:
+        body, status = patch_entity(CLIENT_SPEC, client_id, get_json_object(), g.current_user)
+    except EditError as exc:
+        return exc.response()
+    return jsonify(body), status

@@ -7,15 +7,16 @@
 {% block content %}
 <div class="sz-tabs">
   <button class="sz-tab active" data-tab="profile">My Profile &amp; Bank</button>
-  {% if current_user.designation_code in ['owner', 'pm', 'accounts'] %}
+  {% if is_superadmin() or can('admin', 'approve') or can('people', 'view') %}
   <button class="sz-tab" data-tab="approvals">Pending Approvals ({{ approvals | length }})</button>
   <button class="sz-tab" data-tab="directory">Team Directory ({{ employees | length }})</button>
   {% endif %}
-  {% if current_user.designation_code in ['owner', 'accounts'] %}
+  {% if is_superadmin() or can('settings', 'view') or can('accounting', 'view') %}
   <button class="sz-tab" data-tab="settings">Office &amp; Policy Settings</button>
   {% endif %}
-  {% if current_user.designation_code == 'owner' %}
+  {% if is_superadmin() %}
   <a class="br-btn" href="/automations" style="margin-left:auto;">Workflow Automations</a>
+  <a class="br-btn" href="/settings/roles">Role Builder</a>
   <a class="br-btn br-btn-primary" href="/admin/access">Access Rules Matrix</a>
   {% endif %}
 </div>
@@ -78,7 +79,7 @@
   </div>
 </div>
 
-{% if current_user.designation_code in ['owner', 'pm', 'accounts'] %}
+{% if is_superadmin() or can('admin', 'approve') or can('people', 'view') %}
 <div class="sz-panel" id="tab-approvals">
   <div class="br-table-wrap">
     <table class="br-table">
@@ -86,13 +87,13 @@
       <tbody>
         {% for a in approvals %}
         <tr id="appr-row-{{ a.id }}">
-          <td>#{{ a.id }}</td>
-          <td>{{ a.entity_type }} #{{ a.entity_id or '—' }}</td>
-          <td><span class="br-badge warn">{{ a.action_type }}</span></td>
-          <td>{{ a.creator_name }}</td>
-          <td>{{ a.reason }}</td>
-          <td class="sz-timer" style="text-align:left;">{{ a.created_at | dhaka }}</td>
-          <td>
+          <td data-label="ID">#{{ a.id }}</td>
+          <td data-label="Entity">{{ a.entity_type }} #{{ a.entity_id or '—' }}</td>
+          <td data-label="Action"><span class="br-badge warn">{{ a.action_type }}</span></td>
+          <td data-label="Creator">{{ a.creator_name }}</td>
+          <td data-label="Reason">{{ a.reason }}</td>
+          <td data-label="Created" class="sz-timer" style="text-align:left;">{{ a.created_at | dhaka }}</td>
+          <td data-label="Decision">
             {% if a.creator_id == current_user.id %}
               <span class="br-badge">Dual-Control Locked (Own Request)</span>
             {% else %}
@@ -114,20 +115,20 @@
 <div class="sz-panel" id="tab-directory">
   <div class="br-table-wrap">
     <table class="br-table">
-      <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Designation</th><th scope="col">Dept</th><th scope="col">Type</th><th scope="col">Mode</th><th scope="col">Device ID</th><th scope="col" class="sz-num">Capacity</th>{% if current_user.designation_code == 'owner' %}<th scope="col">Action</th>{% endif %}</tr></thead>
+      <thead><tr><th scope="col">Code</th><th scope="col">Name</th><th scope="col">Designation</th><th scope="col">Dept</th><th scope="col">Type</th><th scope="col">Mode</th><th scope="col">Device ID</th><th scope="col" class="sz-num">Capacity</th>{% if is_superadmin() %}<th scope="col">Action</th>{% endif %}</tr></thead>
       <tbody>
         {% for e in employees %}
         <tr>
-          <td><strong>{{ e.employee_code }}</strong></td>
-          <td>{{ e.full_name }}<div style="font-size:11px;color:var(--text-muted);">{{ e.work_email }}</div></td>
-          <td><span class="br-badge accent">{{ e.designation_name or '—' }}</span></td>
-          <td>{{ e.department }}</td>
-          <td>{{ e.employment_type }}</td>
-          <td>{{ e.attendance_mode }}</td>
-          <td>{{ e.device_user_id or '—' }}</td>
-          <td class="sz-num">{{ e.weekly_capacity_hours }}h/wk</td>
-          {% if current_user.designation_code == 'owner' %}
-          <td>
+          <td data-label="Code"><strong>{{ e.employee_code }}</strong></td>
+          <td data-label="Name">{{ e.full_name }}<div style="font-size:11px;color:var(--text-muted);">{{ e.work_email }}</div></td>
+          <td data-label="Designation"><span class="br-badge accent">{{ e.designation_name or '—' }}</span></td>
+          <td data-label="Dept">{{ e.department }}</td>
+          <td data-label="Type">{{ e.employment_type }}</td>
+          <td data-label="Mode">{{ e.attendance_mode }}</td>
+          <td data-label="Device ID">{{ e.device_user_id or '—' }}</td>
+          <td data-label="Capacity" class="sz-num">{{ e.weekly_capacity_hours }}h/wk</td>
+          {% if is_superadmin() %}
+          <td data-label="Action">
             {% if e.user_id and e.user_id != current_user.id %}
             <button class="br-btn br-btn-danger" type="button" style="padding:3px 8px;font-size:11px;" data-click='deactivateUser({{ e.user_id }}, {{ e.full_name|tojson }})'>Offboard</button>
             {% endif %}
@@ -141,7 +142,7 @@
 </div>
 {% endif %}
 
-{% if current_user.designation_code in ['owner', 'accounts'] %}
+{% if is_superadmin() or can('settings', 'view') or can('accounting', 'view') %}
 <div class="sz-panel" id="tab-settings">
   <div class="br-table-wrap">
     <table class="br-table">
@@ -149,10 +150,10 @@
       <tbody>
         {% for s in settings %}
         <tr>
-          <td><code>{{ s.key }}</code></td>
-          <td>{{ s.description }}</td>
-          <td><input class="br-input" id="set-{{ s.key }}" value='{{ s.value_json | tojson }}'></td>
-          <td><button class="br-btn br-btn-primary" data-action="save-setting" data-key="{{ s.key }}">Save</button></td>
+          <td data-label="Key"><code>{{ s.key }}</code></td>
+          <td data-label="Description">{{ s.description }}</td>
+          <td data-label="Value (JSON)"><input class="br-input" id="set-{{ s.key }}" value='{{ s.value_json | tojson }}' aria-label="Setting {{ s.key }}"></td>
+          <td data-label="Action"><button class="br-btn br-btn-primary" data-action="save-setting" data-key="{{ s.key }}">Save</button></td>
         </tr>
         {% endfor %}
       </tbody>

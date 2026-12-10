@@ -28,17 +28,17 @@
   };
 
   var GROUP_MAP = {
-    'Core': 'Core',
-    'Analytics': 'Core',
-    'Growth': 'Growth & Web',
-    'Production': 'Operations',
+    'Core': 'Home',
+    'Home': 'Home',
+    'Analytics': 'Analytics',
+    'Production': 'Production',
+    'Growth': 'Growth',
+    'People': 'People',
+    'Finance': 'Finance',
     'Operations': 'Operations',
-    'Finance': 'Finance & People',
-    'People': 'Finance & People',
-    'System': 'System',
-    'Portal': 'Client Portal'
+    'System': 'System'
   };
-  var GROUP_ORDER = ['Core', 'Operations', 'Finance & People', 'Growth & Web', 'System', 'Client Portal'];
+  var GROUP_ORDER = ['Home', 'Production', 'Growth', 'People', 'Finance', 'Operations', 'Analytics', 'System'];
   var NAV_CACHE = [];
 
   function svg(name, sz) {
@@ -208,9 +208,11 @@
           '<div class="br-menu-pop" id="sz-user-pop" style="width:225px;">' +
             '<div class="sz-drop-hdr" id="sz-user-role">Workspace Member</div>' +
             '<a class="sz-drop-item" href="/admin"><span>My Profile &amp; Security</span></a>' +
+            '<a class="sz-drop-item" href="/people"><span>People Directory</span></a>' +
             '<a class="sz-drop-item" href="/calendar"><span>Master Calendar</span></a>' +
             '<a class="sz-drop-item" id="sz-user-settings-link" href="/settings" style="display:none;"><span>System Settings</span></a>' +
-            '<button class="sz-drop-item" type="button" data-click="openSzCommand()"><span>Keyboard Shortcuts</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
+            '<button class="sz-drop-item" type="button" id="sz-density-toggle"><span>Toggle Density (Compact)</span></button>' +
+            '<button class="sz-drop-item" type="button" data-click="openSzCommand()"><span>Command Palette</span><kbd style="font-size:10px;opacity:.7;">Ctrl+K</kbd></button>' +
             '<button class="sz-drop-item" type="button" id="br-theme"><span>Toggle Light / Dark</span></button>' +
             '<div class="sz-drop-div"></div>' +
             '<form method="POST" action="/logout" style="margin:0;"><input type="hidden" name="csrf_token" value="' + esc(csrfToken()) + '"><button class="sz-drop-item" type="submit" style="width:100%;color:var(--br-out);"><span>Sign Out</span>' + svg('logout', 14) + '</button></form>' +
@@ -235,6 +237,18 @@
       applyTheme(nxt);
       window.szFetch('/api/theme', { method: 'POST' }).catch(function () {});
     };
+
+    var densBtn = document.getElementById('sz-density-toggle');
+    var storedDens = store('sz-density') || 'comfortable';
+    document.documentElement.dataset.density = storedDens;
+    if (densBtn) {
+      densBtn.onclick = function () {
+        var curD = document.documentElement.dataset.density === 'compact' ? 'compact' : 'comfortable';
+        var nxtD = curD === 'compact' ? 'comfortable' : 'compact';
+        document.documentElement.dataset.density = nxtD;
+        store('sz-density', nxtD);
+      };
+    }
 
     var notifWrap = document.getElementById('br-notif-wrap');
     var createWrap = document.getElementById('sz-create-wrap');
@@ -264,7 +278,9 @@
     });
 
     buildSidebar();
-    buildCommandModal();
+    // ERP v3 Phase 0 (QUICK_WINS_V3=on loads static/js/shell-v3.js): accessible palette instead of the v2 modal.
+    if (window.szShellV3 && window.szShellV3.buildPalette) window.szShellV3.buildPalette();
+    else buildCommandModal();
   }
 
   function loadNotifications() {
@@ -315,21 +331,29 @@
 
     var inp = document.getElementById('sz-cmd-input');
     var resBox = document.getElementById('sz-cmd-results');
+    inp.placeholder = 'Search or jump… (> actions, # deliverables, @ people)';
 
     var searchTimer = null;
-    function renderList(liveItems) {
+    function renderSections(sections, flatItems) {
+      if (sections && sections.length) {
+        resBox.innerHTML = sections.map(function (sec) {
+          var rows = (sec.items || []).map(function (it) {
+            return '<a class="sz-cmd-item" href="' + esc(it.href || '/') + '">' +
+              '<span>' + esc(it.label) + '</span>' +
+              '<span style="font-size:11px;opacity:.65;">' + esc(it.meta || sec.title) + '</span>' +
+            '</a>';
+          }).join('');
+          return '<div class="sz-drop-hdr">' + esc(sec.title) + '</div>' + rows;
+        }).join('');
+        var first = resBox.querySelector('.sz-cmd-item');
+        if (first) first.classList.add('active');
+        return;
+      }
       var q = inp.value.trim().toLowerCase();
-      var all = [{ title: 'Command Center (Home)', link: '/', group: 'Operations' }].concat(NAV_CACHE);
-      var quick = [
-        { title: '+ Quick Action: New Lead (CRM)', link: '/crm', group: 'Quick' },
-        { title: '+ Quick Action: New Deliverable', link: '/production', group: 'Quick' },
-        { title: '+ Quick Action: New Invoice', link: '/accounting', group: 'Quick' },
-        { title: '+ Quick Action: Open Ticket', link: '/helpdesk', group: 'Quick' }
-      ];
-      var merged = all.concat(quick);
-      var filtered = merged.filter(function (x) { return !q || x.title.toLowerCase().indexOf(q) > -1 || x.link.toLowerCase().indexOf(q) > -1; });
-      if (liveItems && liveItems.length) {
-        filtered = filtered.concat(liveItems.map(function (r) { return { title: r.label + ' (' + r.meta + ')', link: r.href }; }));
+      var all = [{ title: 'Command Center (Home)', link: '/', group: 'Home' }].concat(NAV_CACHE);
+      var filtered = all.filter(function (x) { return !q || x.title.toLowerCase().indexOf(q) > -1 || x.link.toLowerCase().indexOf(q) > -1; });
+      if (flatItems && flatItems.length) {
+        filtered = filtered.concat(flatItems.map(function (r) { return { title: r.label + ' (' + r.meta + ')', link: r.href }; }));
       }
       resBox.innerHTML = filtered.map(function (x, idx) {
         return '<a class="sz-cmd-item' + (idx === 0 ? ' active' : '') + '" href="' + esc(x.link) + '">' +
@@ -342,27 +366,42 @@
     window.openSzCommand = function () {
       backdrop.classList.add('open');
       inp.value = '';
-      renderList([]);
+      renderSections([], []);
+      window.szFetch('/api/command/search?q=').then(function (r) { return r.json(); }).then(function (d) {
+        renderSections(d.sections || [], d.results || []);
+      }).catch(function () {});
       inp.focus();
     };
     document.getElementById('sz-cmd-open').onclick = window.openSzCommand;
     backdrop.onclick = function (e) { if (e.target === backdrop) backdrop.classList.remove('open'); };
     inp.addEventListener('input', function () {
-      renderList([]);
       clearTimeout(searchTimer);
       var q = inp.value.trim();
-      if (q.length >= 2) {
+      if (q.length >= 2 || q.charAt(0) === '>' || q.charAt(0) === '@' || q.charAt(0) === '#') {
         searchTimer = setTimeout(function () {
           window.szFetch('/api/command/search?q=' + encodeURIComponent(q)).then(function (r) { return r.json(); }).then(function (d) {
-            renderList(d.results || []);
+            renderSections(d.sections || [], d.results || []);
           }).catch(function () {});
-        }, 180);
+        }, 140);
+      } else {
+        renderSections([], []);
       }
     });
     inp.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') {
-        var first = resBox.querySelector('.sz-cmd-item');
-        if (first) location.href = first.getAttribute('href');
+      var items = Array.prototype.slice.call(resBox.querySelectorAll('.sz-cmd-item'));
+      if (!items.length) return;
+      var curIdx = items.findIndex(function (el) { return el.classList.contains('active'); });
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (curIdx >= 0) items[curIdx].classList.remove('active');
+        items[(curIdx + 1) % items.length].classList.add('active');
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (curIdx >= 0) items[curIdx].classList.remove('active');
+        items[(curIdx - 1 + items.length) % items.length].classList.add('active');
+      } else if (e.key === 'Enter') {
+        var chosen = resBox.querySelector('.sz-cmd-item.active') || items[0];
+        if (chosen) location.href = chosen.getAttribute('href');
       }
     });
   }
@@ -402,13 +441,36 @@
       store('sz_side_mini', mini ? '1' : '0');
     };
 
+    var gChordAt = 0;
     document.addEventListener('keydown', function (e) {
+      var tag = (e.target && e.target.tagName || '').toUpperCase();
+      var inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (window.openSzCommand) window.openSzCommand();
-      } else if (e.key === 'Escape') {
+        return;
+      }
+      if (e.key === 'Escape') {
         b.classList.remove('br-side-open');
         document.querySelectorAll('.sz-modal-backdrop.open').forEach(function (m) { m.classList.remove('open'); });
+        return;
+      }
+      if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === '[') {
+        var colBtn = document.getElementById('br-collapse');
+        if (colBtn) colBtn.click();
+      } else if (e.key === '/') {
+        var filterInput = document.querySelector('#people-search, input[type="search"], .sz-filter-input');
+        if (filterInput) { e.preventDefault(); filterInput.focus(); }
+      } else if (e.key.toLowerCase() === 'g') {
+        gChordAt = Date.now();
+      } else if (Date.now() - gChordAt < 900) {
+        var lk = e.key.toLowerCase();
+        gChordAt = 0;
+        if (lk === 'h') location.href = '/';
+        else if (lk === 'p') location.href = '/production';
+        else if (lk === 'c') location.href = '/crm';
+        else if (lk === 'i') location.href = '/inbox';
       }
     });
 
@@ -435,6 +497,10 @@
       }
 
       NAV_CACHE = d.items || [];
+      if (d.nav_version === 'v3' && window.szShellV3 && window.szShellV3.renderNav) {
+        window.szShellV3.renderNav(d, list);
+        return;
+      }
       var createBox = document.getElementById('sz-create-list');
       if (createBox) {
         var modKeys = {};

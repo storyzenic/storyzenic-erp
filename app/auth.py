@@ -64,6 +64,7 @@ MFA_ALLOWED_PATHS = (
     "/api/theme",
     "/api/nav",
     "/healthz",
+    "/sw.js",
 )
 _DUMMY_SCRYPT_HASH = generate_password_hash("storyzenic-constant-time-timing-guard", method="scrypt")
 
@@ -286,6 +287,9 @@ def revoke_user_sessions(cur, user_id: int, keep_current: bool = False) -> None:
         )
     else:
         cur.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
+    # Every session_version bump (password change, MFA change or reset, role change, admin reset) also ends all
+    # /api/v1 refresh tokens: the web session kept by keep_current is never an API token (ADR-051).
+    cur.execute("UPDATE api_refresh_tokens SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
 
 
 def _required_mfa_designations() -> set[str]:
@@ -300,7 +304,17 @@ def _required_mfa_designations() -> set[str]:
 
 
 def mfa_enrollment_required(user: dict) -> bool:
-    return user.get("designation_code") in _required_mfa_designations() and not user.get("totp_enabled")
+    from app.rbac import notification_role_codes
+
+    if user.get("totp_enabled"):
+        return False
+    req = _required_mfa_designations()
+    codes = set(notification_role_codes(user))
+    if codes & req:
+        return True
+    if not (current_app.config.get("TESTING") or insecure_dev_allowed()):
+        return bool(user.get("role_requires_mfa"))
+    return False
 
 
 def _recovery_hash_with(key: bytes, user_id: int, code: str) -> str:
@@ -472,6 +486,7 @@ def step_up_required_response():
 
 def require_recent_auth(fn):
     """Privileged operations need a password (+TOTP) proof from the last STEP_UP_MAX_AGE_MINUTES."""
+    fn._sz_recent_auth = True  # type: ignore[attr-defined]
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -479,6 +494,7 @@ def require_recent_auth(fn):
             return step_up_required_response()
         return fn(*args, **kwargs)
 
+    wrapper._sz_recent_auth = True  # type: ignore[attr-defined]
     return wrapper
 
 
@@ -522,9 +538,13 @@ def login():
 
         user = query_one(
             """
-            SELECT u.*, d.code AS designation_code, d.name AS designation_name
+            SELECT u.*, d.name AS designation_name,
+                   r.code AS role_code, r.name AS role_name, r.is_superadmin,
+                   r.requires_mfa AS role_requires_mfa, r.archived_at AS role_archived_at,
+                   r.updated_at AS role_updated_at
             FROM users u
             JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             WHERE LOWER(u.email) = %s
             """,
             (email,),
@@ -575,8 +595,7 @@ def login():
                 (user["id"],),
             )
         _release_attempts(reservations)
-        default_url = "/portal" if user["designation_code"] == "client" else "/"
-        next_dest = _safe_next_url(request.args.get("next"), default_url)
+        next_dest = _safe_next_url(request.args.get("next"), "/")
 
         if user.get("totp_enabled") and user.get("totp_secret_encrypted"):
             session.clear()
@@ -627,26 +646,29 @@ def toggle_theme():
 @auth_bp.route("/api/nav", methods=["GET"])
 @require_login
 def api_nav():
+    from app.rbac import has_permission, is_superadmin_user, notification_role_codes
+
     user = g.current_user
     items = get_user_nav_items(user)
+    role_codes = notification_role_codes(user)
     unread = query_one(
         """
         SELECT COUNT(*) AS c FROM notifications n
         WHERE n.is_read = FALSE
-          AND (n.user_id = %s OR n.role_code = %s)
+          AND (n.user_id = %s OR n.role_code = ANY(%s))
           AND NOT EXISTS (
               SELECT 1 FROM notification_reads nr
               WHERE nr.notification_id = n.id AND nr.user_id = %s
           )
         """,
-        (user["id"], user["designation_code"], user["id"]),
+        (user["id"], role_codes, user["id"]),
     )
     pending_appr = 0
-    if user["designation_code"] in ("owner", "accounts", "pm"):
+    if is_superadmin_user(user) or has_permission(user, "inbox", "approve") or has_permission(user, "admin", "approve"):
         pa = query_one("SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'")
         pending_appr = int(pa["c"] or 0) if pa else 0
     sla_cnt = 0
-    if user["designation_code"] in ("owner", "pm", "editor"):
+    if has_permission(user, "production", "view"):
         scope = editor_scope_employee_id(user)
         if scope is None:
             sc = query_one("SELECT COUNT(*) AS c FROM deliverables WHERE sla_status IN ('at_risk','overdue') AND stage <> 'final_delivery'")
@@ -657,13 +679,24 @@ def api_nav():
             )
         sla_cnt = int(sc["c"] or 0) if sc else 0
     notif_cnt = int(unread["c"] or 0) if unread else 0
+    role_label = user.get("role_name") or user["designation_name"]
+    from app.quick_wins import quick_wins_enabled
+
+    v3_shell: dict = {}
+    if quick_wins_enabled():
+        # ERP v3 Phase 0 (ADR-044): grouped sidebar and "+ New" menu built in code; absent while the flag is off.
+        from app.nav_v3 import create_menu, grouped_nav
+
+        v3_shell = {"nav_version": "v3", "groups": grouped_nav(user), "create_menu": create_menu(user)}
     return jsonify(
         {
-            "user": f"{user['full_name']} ({user['designation_name']})",
+            **v3_shell,
+            "user": f"{user['full_name']} ({role_label})",
             "full_name": user["full_name"],
-            "role_name": user["designation_name"],
-            "designation": user["designation_code"],
-            "can_settings": user["designation_code"] in ("owner", "accounts", "pm"),
+            "role_name": role_label,
+            "role_code": user.get("role_code"),
+            "is_superadmin": is_superadmin_user(user),
+            "can_settings": is_superadmin_user(user) or has_permission(user, "settings", "view") or has_permission(user, "admin", "view"),
             "unread_notifications": notif_cnt + pending_appr + sla_cnt,
             "items": [
                 {
@@ -682,7 +715,10 @@ def api_nav():
 @auth_bp.route("/api/notifications", methods=["GET"])
 @require_login
 def api_notifications():
+    from app.rbac import has_permission, is_superadmin_user, notification_role_codes
+
     user = g.current_user
+    role_codes = notification_role_codes(user)
     rows = query_all(
         """
         SELECT n.id, n.title, n.body, n.link, n.severity,
@@ -692,19 +728,19 @@ def api_notifications():
                )) AS is_read,
                n.created_at
         FROM notifications n
-        WHERE n.user_id = %s OR n.role_code = %s
+        WHERE n.user_id = %s OR n.role_code = ANY(%s)
         ORDER BY n.created_at DESC
         LIMIT 20
         """,
-        (user["id"], user["id"], user["designation_code"]),
+        (user["id"], user["id"], role_codes),
     )
     approvals = []
-    if user["designation_code"] in ("owner", "accounts", "pm"):
+    if is_superadmin_user(user) or has_permission(user, "inbox", "approve") or has_permission(user, "admin", "approve"):
         approvals = query_all(
             "SELECT id, action_type, entity_type, reason, created_at FROM approvals WHERE status = 'pending' ORDER BY id DESC LIMIT 6"
         )
     sla_alerts = []
-    if user["designation_code"] in ("owner", "pm", "editor"):
+    if has_permission(user, "production", "view"):
         scope = editor_scope_employee_id(user)
         if scope is None:
             sla_alerts = query_all(
@@ -721,10 +757,13 @@ def api_notifications():
 @auth_bp.route("/api/notifications/<int:nid>/read", methods=["POST"])
 @require_login
 def api_notifications_read(nid: int):
+    from app.rbac import notification_role_codes
+
     user = g.current_user
+    role_codes = notification_role_codes(user)
     notif = query_one(
-        "SELECT id, user_id, role_code FROM notifications WHERE id = %s AND (user_id = %s OR role_code = %s)",
-        (nid, user["id"], user["designation_code"]),
+        "SELECT id, user_id, role_code FROM notifications WHERE id = %s AND (user_id = %s OR role_code = ANY(%s))",
+        (nid, user["id"], role_codes),
     )
     if not notif:
         return jsonify({"error": "Notification not found"}), 404
@@ -852,8 +891,7 @@ def change_password_page():
         refreshed = _commit_password_change(user, hash_password(new_pw), factor, matched_step, code)
         if factor in ("totp", "recovery") and not refreshed:
             return _password_form_error("Valid authenticator or recovery code required.", 401, user)
-        dest = "/portal" if user.get("designation_code") == "client" else "/"
-        return redirect(dest)
+        return redirect("/")
     return render_template("change_password.html", error=None, totp_enabled=bool(user.get("totp_enabled")))
 
 
@@ -888,9 +926,13 @@ def mfa_verify_page():
         code = (request.form.get("code") or "").strip()[:64]
         user = query_one(
             """
-            SELECT u.*, d.code AS designation_code
+            SELECT u.*, d.name AS designation_name,
+                   r.code AS role_code, r.name AS role_name, r.is_superadmin,
+                   r.requires_mfa AS role_requires_mfa, r.archived_at AS role_archived_at,
+                   r.updated_at AS role_updated_at
             FROM users u
             JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             WHERE u.id = %s AND u.status = 'active'
             """,
             (pending_uid,),

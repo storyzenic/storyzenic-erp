@@ -1,0 +1,223 @@
+{% extends "base.html" %}
+{% block title %}Time Tracking — {{ app_name }}{% endblock %}
+{% block page_title %}TIME TRACKING{% endblock %}
+{% block page_sub %}MY WEEK · TEAM LIVE TIMERS · REPORTS · VOID-AND-REPLACE EDITS{% endblock %}
+{% block back_url %}/production{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/board-v3.css') }}">
+{% endblock %}
+
+{% block content %}
+<div id="sz-time-v3-root">
+  <!-- Pinned Running Timer -->
+  <div class="br-card" style="margin-bottom:14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div>
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Active Timer</span>
+        {% if running_timer %}
+        <div id="running-timer-status" style="margin-top:6px;font-size:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span>
+            <strong>Running:</strong>
+            {% if running_timer.deliverable_id %}Deliverable #{{ running_timer.deliverable_id }}{% elif running_timer.internal_task_id %}Task #{{ running_timer.internal_task_id }}{% endif %}
+            · Started <span class="sz-timer" style="font-family:var(--font-mono);">{{ running_timer.started_at | dhaka }}</span>
+          </span>
+          <span class="br-badge accent" id="sz-time-live-elapsed" data-started-at="{{ running_timer.started_at.isoformat() }}" style="font-family:var(--font-mono);">00:00:00</span>
+        </div>
+        {% else %}
+        <div id="running-timer-status" style="margin-top:6px;font-size:13px;color:var(--text-secondary);">No timer running. Select a deliverable or task to start tracking.</div>
+        {% endif %}
+      </div>
+      <div class="sz-m-flow-bar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {% if running_timer %}
+        <button type="button" class="br-btn br-btn-danger sz-m-timer-cta" id="stop-timer-btn">Stop Timer</button>
+        {% else %}
+        <select id="timer-deliv-select" class="br-input" style="max-width:240px;" aria-label="Deliverable for timer">
+          <option value="">-- Select Deliverable --</option>
+          {% for d in deliverables %}
+          <option value="{{ d.id }}">{{ d.title }}</option>
+          {% endfor %}
+        </select>
+        <select id="timer-task-select" class="br-input" style="max-width:220px;" aria-label="Task for timer">
+          <option value="">-- Or Internal Task --</option>
+          {% for t in tasks %}
+          <option value="{{ t.id }}">{{ t.title }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" class="br-btn br-btn-primary sz-m-timer-cta" id="start-timer-btn">Start Timer</button>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Tabs: My week / Team / Reports -->
+  <div class="sz-tabs" role="tablist" aria-label="Time tracking views">
+    <button type="button" class="sz-tab sz-time-tab active" role="tab" aria-selected="true" data-time-tab="my-week">My week</button>
+    {% if is_superadmin() or can('time', 'approve') %}
+    <button type="button" class="sz-tab sz-time-tab" role="tab" aria-selected="false" data-time-tab="team">Team</button>
+    {% endif %}
+    <button type="button" class="sz-tab sz-time-tab" role="tab" aria-selected="false" data-time-tab="reports">Reports</button>
+  </div>
+
+  <!-- Tab 1: My week -->
+  <section class="sz-panel sz-time-panel active" id="time-panel-my-week">
+    <div class="br-card" style="margin-bottom:16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="br-btn" id="sz-time-prev-week">&larr; Prev</button>
+          <button type="button" class="br-btn" id="sz-time-cur-week">This Week</button>
+          <button type="button" class="br-btn" id="sz-time-next-week">Next &rarr;</button>
+          <strong id="sz-time-week-label" style="font-size:14px;">This Week</strong>
+          <span class="br-badge" id="sz-time-week-status">OPEN</span>
+        </div>
+        <button type="button" class="br-btn br-btn-primary" id="sz-time-submit-week">Submit Week</button>
+      </div>
+      <div id="sz-time-week-grid"></div>
+    </div>
+
+    <div class="sz-grid-2">
+      <div class="br-card">
+        <h3 style="margin:0 0 12px;font-size:15px;">Log Manual Time Entry</h3>
+        <form id="manual-time-form" class="sz-form-grid">
+          <div class="sz-field">
+            <label for="mt-deliv">Deliverable (optional)</label>
+            <select class="br-input" id="mt-deliv" name="deliverable_id">
+              <option value="">-- None --</option>
+              {% for d in deliverables %}
+              <option value="{{ d.id }}">{{ d.title }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="sz-field">
+            <label for="mt-task">Internal Task (optional)</label>
+            <select class="br-input" id="mt-task" name="internal_task_id">
+              <option value="">-- None --</option>
+              {% for t in tasks %}
+              <option value="{{ t.id }}">{{ t.title }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="sz-field"><label for="mt-mins">Duration (minutes)</label><input class="br-input" id="mt-mins" type="number" name="duration_minutes" value="30" min="1" max="720" required></div>
+          <div class="sz-field"><label for="mt-bill">Billable</label>
+            <select class="br-input" id="mt-bill" name="is_billable">
+              <option value="true" selected>Billable</option>
+              <option value="false">Internal / Non-billable</option>
+            </select>
+          </div>
+          <div class="sz-field" style="grid-column:1/-1;"><label for="mt-notes">Notes</label><input class="br-input" id="mt-notes" name="notes" placeholder="Color grade pass + audio mix"></div>
+          <div style="grid-column:1/-1;"><button type="submit" class="br-btn br-btn-primary">Save Time Entry</button></div>
+        </form>
+      </div>
+
+      <div class="br-card">
+        <h3 style="margin:0 0 12px;font-size:15px;">Recent Time Entries ({{ entries | length }})</h3>
+        <div class="br-table-wrap">
+          <table class="br-table">
+            <thead><tr><th>Member</th><th>Work Item</th><th>Minutes</th><th>Source</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for e in entries %}
+              <tr>
+                <td data-label="Member">{{ e.employee_name }}</td>
+                <td data-label="Work Item">
+                  {{ e.deliverable_title or e.task_title or 'Studio work' }}
+                  <div style="font-size:11px;color:var(--text-secondary);">{{ e.note }}</div>
+                </td>
+                <td data-label="Minutes" style="font-family:var(--font-mono);">{{ (e.duration_seconds // 60) ~ 'm' if e.duration_seconds is not none else 'Active' }}</td>
+                <td data-label="Source"><span class="br-badge">{{ e.source }}</span></td>
+                <td data-label="Status"><span class="br-badge {{ 'bad' if e.status == 'voided' else 'ok' }}">{{ e.status }}</span></td>
+                <td data-label="Actions">
+                  {% if e.status == 'active' and e.ended_at %}
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <button type="button" class="br-btn edit-entry-btn"
+                            data-id="{{ e.id }}"
+                            data-started="{{ e.started_at.isoformat() if e.started_at else '' }}"
+                            data-ended="{{ e.ended_at.isoformat() if e.ended_at else '' }}"
+                            data-billable="{{ 'true' if e.is_billable else 'false' }}"
+                            data-note="{{ e.note or '' }}"
+                            style="padding:3px 8px;font-size:11px;">Edit</button>
+                    <button type="button" class="br-btn void-entry-btn" data-id="{{ e.id }}" style="padding:3px 8px;font-size:11px;">Void</button>
+                  </div>
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr><td colspan="6" class="sz-empty">No time entries recorded yet.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  {% if is_superadmin() or can('time', 'approve') %}
+  <!-- Tab 2: Team -->
+  <section class="sz-panel sz-time-panel" id="time-panel-team">
+    <div class="br-card">
+      <h3 style="margin:0 0 12px;font-size:15px;">Team Live Tracking &amp; Weekly Timesheets</h3>
+      <div id="sz-time-team-box"></div>
+    </div>
+  </section>
+  {% endif %}
+
+  <!-- Tab 3: Reports -->
+  <section class="sz-panel sz-time-panel" id="time-panel-reports">
+    <div class="br-card" style="margin-bottom:14px;">
+      <form id="sz-time-report-filter" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+        <div class="sz-field"><label for="sz-time-rep-from">From</label><input class="br-input" type="date" id="sz-time-rep-from" required></div>
+        <div class="sz-field"><label for="sz-time-rep-to">To</label><input class="br-input" type="date" id="sz-time-rep-to" required></div>
+        <button type="submit" class="br-btn br-btn-primary">Run Report</button>
+        <a class="br-btn" id="sz-time-csv-link" href="/work/api/v3/time/reports?format=csv">Export CSV</a>
+      </form>
+    </div>
+    <div id="sz-time-reports-box"></div>
+  </section>
+</div>
+
+<!-- Inline Week Cell Add Modal -->
+<div class="sz-modal-backdrop" id="time-cell-modal">
+  <div class="sz-modal" style="width:min(420px,100%);">
+    <h3 id="tc-title" style="margin-top:0;font-size:15px;">Add Time</h3>
+    <form id="time-cell-form" class="sz-form-grid">
+      <input type="hidden" id="tc-date">
+      <input type="hidden" id="tc-deliv-id">
+      <input type="hidden" id="tc-task-id">
+      <div class="sz-field" style="grid-column:1/-1;"><label for="tc-minutes">Minutes *</label><input class="br-input" id="tc-minutes" type="number" min="1" max="720" value="60" required></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="tc-note">Note</label><input class="br-input" id="tc-note" placeholder="Work note"></div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="time-cell-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Edit Time Entry Modal (Void + Replace) -->
+<div class="sz-modal-backdrop" id="time-edit-modal">
+  <div class="sz-modal" style="width:min(520px,100%);">
+    <h3 style="margin-top:0;font-size:16px;">Edit Time Entry (Void &amp; Replace)</h3>
+    <p style="font-size:12px;color:var(--text-secondary);margin-top:-4px;">Editing voids the original entry and records a replacement with your reason. Entries older than last week or inside a locked payroll month require approval.</p>
+    <form id="time-edit-form" class="sz-form-grid">
+      <input type="hidden" id="te-entry-id">
+      <div class="sz-field"><label for="te-started">Start (Asia/Dhaka) *</label><input class="br-input" id="te-started" type="datetime-local" required></div>
+      <div class="sz-field"><label for="te-ended">End (Asia/Dhaka) *</label><input class="br-input" id="te-ended" type="datetime-local" required></div>
+      <div class="sz-field"><label for="te-billable">Billable</label>
+        <select class="br-select" id="te-billable">
+          <option value="true">Billable</option>
+          <option value="false">Non-billable</option>
+        </select>
+      </div>
+      <div class="sz-field"><label for="te-note">Note</label><input class="br-input" id="te-note"></div>
+      <div class="sz-field" style="grid-column:1/-1;"><label for="te-reason">Reason for edit (min 5 chars) *</label><input class="br-input" id="te-reason" minlength="5" required placeholder="Forgot to stop timer at lunch"></div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button type="button" class="br-btn" data-modal-close="time-edit-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Save Replacement</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='js/time-v3.js') }}"></script>
+{% endblock %}

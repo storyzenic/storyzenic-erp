@@ -73,34 +73,13 @@ def test_m7_m8_sequential_invoices_and_local_vat_accounting(app, client):
 
 
 def test_m4_zero_credit_retainer_blocked_and_expired_contract_skipped(app, client):
-    csrf_cli = login_as(client, "client@creatorhub.example", "Client!2026")
-    with app.app_context():
-        cl = query_one("SELECT id FROM clients WHERE primary_email = 'client@creatorhub.example'") or query_one("SELECT id FROM clients ORDER BY id LIMIT 1")
-        proj = query_one("SELECT id, contract_id FROM projects WHERE client_id = %s AND contract_id IS NOT NULL ORDER BY id LIMIT 1", (cl["id"],))
-        assert proj is not None
-        cv_orig = query_one(
-            """
-            SELECT cv.id, cv.retainer_credits_remaining
-            FROM contract_versions cv
-            JOIN contracts c ON c.id = cv.contract_id AND c.current_version = cv.version_number
-            WHERE c.id = %s
-            """,
-            (proj["contract_id"],),
-        )
-        with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE contract_versions SET retainer_credits_remaining = 0 WHERE id = %s", (cv_orig["id"],))
-
-    try:
-        r_blk = client.post(
-            "/portal/api/briefs",
-            headers={"X-CSRF-Token": csrf_cli},
-            json={"project_id": proj["id"], "title": "Over Limit Brief", "raw_footage_url": "https://drive.google.com/drive/folders/test"},
-        )
-        assert r_blk.status_code == 402
-    finally:
-        with app.app_context():
-            with db_cursor(commit=True) as cur:
-                cur.execute("UPDATE contract_versions SET retainer_credits_remaining = %s WHERE id = %s", (cv_orig["retainer_credits_remaining"], cv_orig["id"]))
+    csrf_own = login_as(client, "owner@storyzenic.com", "StoryZenic!2026")
+    assert client.get("/portal").status_code == 410
+    assert client.post(
+        "/portal/api/briefs",
+        headers={"X-CSRF-Token": csrf_own},
+        json={"project_id": 1, "title": "Retired", "raw_footage_url": "https://drive.google.com/drive/folders/test"},
+    ).status_code == 410
 
 
 def test_m5_esign_strict_decision_ip_sha256_and_contract_activation(app, client):

@@ -1,0 +1,197 @@
+{% extends "base.html" %}
+{% block title %}HR Red Flags &amp; Salary Holds — {{ app_name }}{% endblock %}
+{% block page_title %}HR Red Flags &amp; Salary Holds{% endblock %}
+{% block page_sub %}UNNOTIFIED ABSENCE DETECTION · OUTAGE HOLDS · DUAL-CONTROL MFA UNBLOCK{% endblock %}
+{% block back_url %}/people{% endblock %}
+
+{% block content %}
+<div class="sz-tabs" style="margin-bottom:14px;">
+  <a class="sz-tab {{ 'active' if not status_filter else '' }}" href="/people/red-flags">All ({{ flags | length }})</a>
+  <a class="sz-tab {{ 'active' if status_filter == 'open' else '' }}" href="/people/red-flags?status=open">Open</a>
+  <a class="sz-tab {{ 'active' if status_filter == 'held_outage' else '' }}" href="/people/red-flags?status=held_outage">Held (Outage)</a>
+  <a class="sz-tab {{ 'active' if status_filter == 'unblocked' else '' }}" href="/people/red-flags?status=unblocked">Unblocked</a>
+  <a class="sz-tab {{ 'active' if status_filter == 'voided' else '' }}" href="/people/red-flags?status=voided">Voided</a>
+  <button type="button" class="br-btn br-btn-primary" style="margin-left:auto;" id="open-manual-rf-btn">+ Manual Red Flag</button>
+</div>
+
+<div class="br-card">
+  <div class="br-table-wrap">
+    <table class="br-table">
+      <thead>
+        <tr>
+          <th scope="col">ID</th>
+          <th scope="col">Employee</th>
+          <th scope="col">Type</th>
+          <th scope="col">Work Date</th>
+          <th scope="col">Status</th>
+          <th scope="col">Employee Response</th>
+          <th scope="col">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in flags %}
+        <tr>
+          <td>#{{ f.id }}</td>
+          <td><a href="/people/{{ f.employee_id }}" style="color:var(--brand-yellow);font-weight:600;">{{ f.full_name }}</a></td>
+          <td>{{ f.flag_type }}</td>
+          <td>{{ f.work_date or '—' }}</td>
+          <td>
+            <span class="br-badge {% if f.status == 'open' %}bad{% elif f.status == 'held_outage' %}warn{% elif f.status == 'unblocked' %}ok{% endif %}">{{ f.status }}</span>
+            {% if f.late_checkin_detected_at %}<div style="font-size:11px;color:var(--br-amber);">Late check-in recorded</div>{% endif %}
+          </td>
+          <td style="max-width:260px;font-size:12px;">{{ f.employee_response or '—' }}</td>
+          <td>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              {% if f.status == 'held_outage' %}
+              <button type="button" class="br-btn br-btn-primary rf-confirm-btn" data-flag-id="{{ f.id }}">Confirm Open</button>
+              {% endif %}
+              {% if f.status == 'open' %}
+              <button type="button" class="br-btn br-btn-primary rf-unblock-open-btn" data-flag-id="{{ f.id }}" data-emp-name="{{ f.full_name }}">Unblock (MFA)</button>
+              {% endif %}
+              {% if f.status in ('open', 'held_outage') %}
+              <button type="button" class="br-btn rf-void-btn" data-flag-id="{{ f.id }}">Void</button>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="sz-empty">No red flags match this filter.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="sz-modal-backdrop" id="rf-manual-modal">
+  <div class="sz-modal">
+    <h3 style="margin-top:0;">Create Manual Red Flag</h3>
+    <form id="rf-manual-form" class="sz-form-grid">
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="rf-m-emp">Employee</label>
+        <select class="br-select" name="employee_id" id="rf-m-emp" required>
+          {% for e in employees %}<option value="{{ e.id }}">{{ e.full_name }} ({{ e.employee_code }})</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field">
+        <label for="rf-m-type">Flag Type</label>
+        <select class="br-select" name="flag_type" id="rf-m-type">
+          {% for t in manual_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field">
+        <label for="rf-m-date">Work Date</label>
+        <input class="br-input" type="date" name="work_date" id="rf-m-date">
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="rf-m-reason">Reason</label>
+        <textarea class="br-textarea" name="reason" id="rf-m-reason" rows="3" required minlength="5" placeholder="Describe HR/policy breach reason"></textarea>
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="br-btn" data-modal-close="rf-manual-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Create Flag</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="sz-modal-backdrop" id="rf-unblock-modal">
+  <div class="sz-modal">
+    <h3 style="margin-top:0;">Unblock Salary Hold <span id="rf-u-emp"></span></h3>
+    <form id="rf-unblock-form" class="sz-form-grid">
+      <input type="hidden" id="rf-u-id" name="flag_id">
+      <div class="sz-field">
+        <label for="rf-u-cat">Unblock Category</label>
+        <select class="br-select" id="rf-u-cat" name="unblock_category">
+          {% for c in categories %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field">
+        <label for="rf-u-treat">Absence Treatment</label>
+        <select class="br-select" id="rf-u-treat" name="absence_treatment">
+          {% for tr in treatments %}<option value="{{ tr }}">{{ tr }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="rf-u-pcid">Punch Correction ID (required for not_absent)</label>
+        <input class="br-input" id="rf-u-pcid" name="punch_correction_id" type="number" min="1" placeholder="Optional unless not_absent">
+      </div>
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="rf-u-reason">Unblock Reason (minimum 20 characters)</label>
+        <textarea class="br-textarea" id="rf-u-reason" name="unblock_reason" rows="3" minlength="20" required placeholder="Document evidence verified before releasing salary hold"></textarea>
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="br-btn" data-modal-close="rf-unblock-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Unblock &amp; Release Holds</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+document.getElementById('open-manual-rf-btn').addEventListener('click', function () {
+  document.getElementById('rf-manual-modal').classList.add('open');
+});
+document.getElementById('rf-manual-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var body = {};
+  new FormData(e.target).forEach(function (v, k) { if (v !== '') body[k] = v; });
+  body.employee_id = parseInt(body.employee_id, 10);
+  window.szFetch('/people/api/red-flags', { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast('Red flag created');
+      location.reload();
+    });
+});
+document.querySelectorAll('.rf-confirm-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    window.szFetch('/people/api/red-flags/' + btn.dataset.flagId + '/confirm', { method: 'POST', body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        location.reload();
+      });
+  });
+});
+document.querySelectorAll('.rf-void-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var reason = prompt('Void reason (min 10 characters):');
+    if (!reason) return;
+    window.szFetch('/people/api/red-flags/' + btn.dataset.flagId + '/void', { method: 'POST', body: JSON.stringify({ reason: reason }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+        location.reload();
+      });
+  });
+});
+document.querySelectorAll('.rf-unblock-open-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    document.getElementById('rf-u-id').value = btn.dataset.flagId;
+    document.getElementById('rf-u-emp').textContent = '— ' + (btn.dataset.empName || '');
+    document.getElementById('rf-unblock-modal').classList.add('open');
+  });
+});
+document.getElementById('rf-unblock-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var fid = document.getElementById('rf-u-id').value;
+  var body = {
+    unblock_category: document.getElementById('rf-u-cat').value,
+    absence_treatment: document.getElementById('rf-u-treat').value,
+    unblock_reason: document.getElementById('rf-u-reason').value
+  };
+  var pcid = document.getElementById('rf-u-pcid').value;
+  if (pcid) body.punch_correction_id = parseInt(pcid, 10);
+  window.szFetch('/people/api/red-flags/' + fid + '/unblock', { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) return window.szToast(res.j.error || 'Failed', 'error');
+      window.szToast('Red flag unblocked');
+      location.reload();
+    });
+});
+</script>
+{% endblock %}

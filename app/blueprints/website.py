@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from app.adapters import WebsiteBridgeAdapter
 from app.audit import log_audit, push_notification
 from app.db import db_cursor, query_all, query_one
+from app.quick_wins import quick_wins_enabled
 from app.rate_limit import hit as rate_hit
 from app.rbac import has_permission, require_module
 from app.safe_input import (
@@ -293,7 +294,10 @@ def public_site():
         else:
             abort(403)
     raw_settings = query_one("SELECT * FROM website_settings WHERE id = 1") or {}
-    db_ver = str(raw_settings.get("updated_at") or "")
+    from app.scheduling_service import configured_calendly_url
+
+    calendly_url = configured_calendly_url()
+    db_ver = f"{raw_settings.get('updated_at') or ''}|{calendly_url}"
     if not use_draft:
         cached = _SITE_CACHE.get("html")
         if cached and cached[1] == db_ver and (time.monotonic() - cached[0]) < _SITE_CACHE_TTL_SEC:
@@ -313,6 +317,7 @@ def public_site():
         creators=creators,
         services=services,
         testimonials=testimonials,
+        calendly_url=calendly_url,
         is_preview=use_draft,
         csp_nonce=g.csp_nonce if use_draft else _SITE_NONCE_PLACEHOLDER,
     )
@@ -369,7 +374,23 @@ def website_studio():
     creators = query_all("SELECT * FROM website_creators ORDER BY sort_order ASC, id ASC")
     services = query_all("SELECT * FROM website_services ORDER BY sort_order ASC, id ASC")
     testimonials = query_all("SELECT * FROM website_testimonials ORDER BY sort_order ASC, id DESC")
-    submissions = query_all("SELECT * FROM website_submissions ORDER BY id DESC LIMIT 100")
+    if quick_wins_enabled():
+        submissions = query_all(
+            """
+            SELECT ws.*,
+                   l.lead_name AS deal_name,
+                   l.stage AS deal_stage,
+                   l.primary_person_id AS person_id,
+                   cp.full_name AS person_name
+            FROM website_submissions ws
+            LEFT JOIN leads l ON l.id = ws.converted_lead_id
+            LEFT JOIN crm_people cp ON cp.id = l.primary_person_id
+            ORDER BY ws.id DESC
+            LIMIT 100
+            """
+        )
+    else:
+        submissions = query_all("SELECT * FROM website_submissions ORDER BY id DESC LIMIT 100")
     return render_template(
         "website.html",
         settings=settings,
@@ -1028,26 +1049,56 @@ def public_website_contact():
 
     raw_attr = data.get("attribution") if isinstance(data.get("attribution"), dict) else {}
     attribution = {k: clean_text(raw_attr[k], 200, keep_newlines=False) for k in CONTACT_ATTRIBUTION_KEYS if k in raw_attr and not isinstance(raw_attr[k], (dict, list))}
+    auto_intake = quick_wins_enabled()
 
     with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO website_submissions (name, email, project_type, brief, reference_url, timeline, budget, attribution_json)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING id, created_at
-            """,
-            (
-                name,
-                email,
-                _field("projectType", "project_type", limit=80),
-                brief,
-                ref,
-                _field("timeline", limit=120),
-                _field("budget", limit=120),
-                Jsonb(attribution),
-            ),
-        )
+        if auto_intake:
+            # v3 Phase 0: optional company field plus automatic intake (app/lead_intake.py) right after the insert.
+            cur.execute(
+                """
+                INSERT INTO website_submissions
+                    (name, email, project_type, brief, reference_url, timeline, budget, attribution_json, company, intake_status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                RETURNING id, created_at
+                """,
+                (
+                    name,
+                    email,
+                    _field("projectType", "project_type", limit=80),
+                    brief,
+                    ref,
+                    _field("timeline", limit=120),
+                    _field("budget", limit=120),
+                    Jsonb(attribution),
+                    _field("company", "companyName", limit=120),
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO website_submissions (name, email, project_type, brief, reference_url, timeline, budget, attribution_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, created_at
+                """,
+                (
+                    name,
+                    email,
+                    _field("projectType", "project_type", limit=80),
+                    brief,
+                    ref,
+                    _field("timeline", limit=120),
+                    _field("budget", limit=120),
+                    Jsonb(attribution),
+                ),
+            )
         sub = cur.fetchone()
+    if auto_intake:
+        from app.lead_intake import process_website_submission
+
+        try:
+            process_website_submission(int(sub["id"]))
+        except Exception:  # noqa: BLE001 - the inquiry is saved; the worker retries rows still 'pending'
+            logger.exception("Automatic website lead intake failed for submission %s; left pending for the worker", sub["id"])
     # Aggregate staff notifications: at most one per window plus a pending count, so floods cannot spam inboxes.
     if ip_limits_disabled() or rate_hit("contact:notify", 1, CONTACT_NOTIFY_WINDOW_SEC):
         pending = query_one("SELECT COUNT(*) AS c FROM website_submissions WHERE status = 'new'")
@@ -1056,4 +1107,6 @@ def public_website_contact():
         push_notification(title=title, body=brief[:160], link="/website", severity="info", role_code="bd")
     if is_form_post:
         return redirect("/site#contact", 303)
-    return _with_cors(make_response(jsonify({"ok": True, "submission_id": sub["id"]}), 201))
+    from app.scheduling_service import configured_calendly_url
+
+    return _with_cors(make_response(jsonify({"ok": True, "submission_id": sub["id"], "calendly_url": configured_calendly_url()}), 201))

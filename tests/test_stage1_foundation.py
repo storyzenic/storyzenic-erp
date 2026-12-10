@@ -31,7 +31,6 @@ def test_csrf_enforced_on_post(client):
         ("pm@storyzenic.com", "PM!2026", {"clients", "production", "capacity", "attendance", "admin"}, {"accounting", "payroll", "audit", "portal"}),
         ("editor@storyzenic.com", "Editor!2026", {"production", "attendance", "payroll"}, {"crm", "accounting", "admin", "audit", "portal"}),
         ("bd@storyzenic.com", "BD!2026", {"crm", "clients"}, {"production", "accounting", "payroll", "admin", "audit", "portal"}),
-        ("client@creatorhub.example", "Client!2026", {"portal"}, {"crm", "production", "accounting", "payroll", "admin", "audit"}),
     ],
 )
 def test_rbac_menu_isolation_all_six_roles(client, email, password, expected_keys, forbidden_keys):

@@ -30,6 +30,13 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "lead_sources": ["Website Contact", "Framer Form", "YouTube Inbound", "Referral", "Outbound LinkedIn", "Manual"],
         "followup_sla_days": 2,
         "auto_assign_mode": "round_robin",
+        "youtube_daily_quota_units": 2000,
+        "first_response_hours": 2,
+        "free_mail_domains": [
+            "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "ymail.com", "outlook.com", "hotmail.com",
+            "live.com", "msn.com", "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com",
+            "gmx.com", "gmx.net", "mail.com", "yandex.com", "zoho.com",
+        ],
     },
     "production": {
         "deliverable_stages": [
@@ -46,13 +53,23 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_turnaround_hours": {"YouTube Video": 48, "Shorts Pack": 24, "VSL": 72, "Thumbnail": 12},
         "revision_overage_lock": True,
         "sla_pause_on_client_review": True,
+        "wip_limits": {},
+        "clickup_sync_enabled": True,
         "allowed_link_domains": ["drive.google.com", "docs.google.com", "dropbox.com", "frame.io", "youtube.com", "youtu.be", "vimeo.com"],
+        "auto_timer": True,
+        "auto_assign": False,
+        "stale_hours": {"in_progress": 8, "in_review": 4},
     },
     "clients": {
         "default_payment_terms_days": 7,
         "default_rollover_rule": "none",
         "default_extra_revision_fee": 150,
         "burn_over_servicing_percent": 85,
+        "hide_editor_names_default": True,
+        "auto_send_client_ids": [],
+    },
+    "onboarding": {
+        "start_on": "deposit",
     },
     "accounting": {
         "invoice_prefix": "INV",
@@ -87,6 +104,8 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "payout_budget_ceiling_percent": 35.0,
         "payout_ceiling_blocks": False,
         "pay_cycle_cutoff_day": 25,
+        "autodraft_day": 1,
+        "autodraft_time_local": "06:00",
     },
     "attendance": {
         "weekly_holiday": "Friday",
@@ -95,6 +114,47 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "ot_threshold_hours": 9.0,
         "ot_rounding_minutes": 15,
         "duplicate_punch_merge_minutes": 2,
+        "primary_channel": "slack",
+    },
+    "hr": {
+        "office.start": "10:00",
+        "office.end": "19:00",
+        "office.weekly_holiday": "Friday",
+        "office.timezone": "Asia/Dhaka",
+        "late.grace_minutes": 15,
+        "late.streak_length": 3,
+        "late.penalty_days": "1.00",
+        "late.penalty_mode": "deduct",
+        "late.leave_breaks_streak": False,
+        "late.absence_breaks_streak": True,
+        "absence.unnotified_cutoff_local": "12:00",
+        "absence.pending_leave_counts_as_notice": True,
+        "absence.mass_absence_hold_percent": 40,
+        "absence.auto_resolve_on_late_checkin": False,
+        "overtime.start_after_local": "19:00",
+        "overtime.min_minutes": 30,
+        "overtime.rounding_minutes": 15,
+        "overtime.multiplier": "2.00",
+        "overtime.hourly_basis_hours": "8.00",
+        "overtime.wage_base": "gross_monthly",
+        "overtime.requires_approval": True,
+        "overtime.max_minutes_per_day": 240,
+        "off_day.pay_multiplier": "2.00",
+        "off_day.pay_mode": "additional",
+        "off_day.full_day_min_minutes": 360,
+        "off_day.half_day_min_minutes": 180,
+        "off_day.lunch_mode": "fixed",
+        "off_day.lunch_amount_bdt": None,
+        "off_day.lunch_reimbursement_cap_bdt": None,
+        "off_day.excess_minutes_to_overtime": True,
+        "off_day.holiday_treatment": "same_as_friday",
+        "salary.daily_rate_divisor_mode": "fixed_30",
+        "salary.daily_rate_divisor_custom": None,
+        "salary.basic_percent": None,
+        "reconcile.mode": "primary_with_door_guard",
+        "reconcile.door_guard_minutes": 20,
+        "reconcile.skew_tolerance_minutes": 10,
+        "reconcile.require_corroboration_on_office_days": False,
     },
     "helpdesk": {
         "priority_slas_hours": {"urgent": 4, "high": 12, "normal": 24, "low": 48},
@@ -102,31 +162,52 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
     "assets": {
         "categories": ["Workstation", "Camera", "Audio", "Lighting", "Storage NAS", "Display", "Software Seat"],
     },
-    "portal": {
-        "hide_editor_names_default": True,
-        "allow_brief_submissions": True,
-        "welcome_message": "Welcome to your StoryZenic Client Studio Portal.",
-    },
     "automations": {
+        "v2_enabled": True,
+        "max_chain_depth": 3,
         "max_retries": 3,
         "retry_backoff_minutes": 5,
+        # Off by default (ADR-051): an operator turns each chain on after reviewing it.
+        "playbooks_enabled": {"chain_a": False, "chain_b": False, "chain_c": False, "chain_d": False},
+    },
+    "ai": {
+        "monthly_budget_usd": 25,
+        "default_provider": "claude",
+        "enabled": True,
+    },
+    "outreach": {
+        "global_daily_cap": 150,
+        "sending_enabled": True,
+    },
+    "gamification": {
+        "auto_confirm_days": 7,
+        "enabled": False,
     },
 }
 
 
-_ADMIN_SCOPED_SETTING_MODULES = ("automations", "portal")
+_ADMIN_SCOPED_SETTING_MODULES = ("automations",)
+_PAYROLL_SCOPED_SETTING_MODULES = ("hr",)
+_PEOPLE_SCOPED_SETTING_MODULES = ("gamification",)
+_CRM_SCOPED_SETTING_MODULES = ("onboarding",)
 
 
 def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bool:
-    """Owner, or a holder of the module's own view right (admin.view for modules without an access-matrix row)."""
-    from app.rbac import ROLE_OWNER, has_permission
+    """Super Admin / owner, or a holder of the module's own view right (settings/admin.view for automations)."""
+    from app.rbac import has_permission, is_superadmin_user
 
     if not user:
         return False
-    if user.get("designation_code") == ROLE_OWNER:
+    if is_superadmin_user(user):
         return True
     if module_key in _ADMIN_SCOPED_SETTING_MODULES:
-        return has_permission(user, "admin", "view")
+        return has_permission(user, "admin", "view") or has_permission(user, "settings", "view")
+    if module_key in _PAYROLL_SCOPED_SETTING_MODULES:
+        return has_permission(user, "payroll", "view")
+    if module_key in _PEOPLE_SCOPED_SETTING_MODULES:
+        return has_permission(user, "people", "view") or has_permission(user, "settings", "view")
+    if module_key in _CRM_SCOPED_SETTING_MODULES:
+        return has_permission(user, "crm", "view") or has_permission(user, "clients", "view")
     return has_permission(user, module_key, "view")
 
 
@@ -191,8 +272,52 @@ FINANCIAL_MODULE_SETTINGS = {
     ("accounting", "gateway_fee_tolerance_percent"),
     ("accounting", "payment_channels"),
     ("payroll", "payout_ceiling_blocks"),
+    ("payroll", "autodraft_day"),
     ("production", "revision_overage_lock"),
     ("production", "allowed_link_domains"),
+    ("attendance", "primary_channel"),
+    ("hr", "office.start"),
+    ("hr", "office.end"),
+    ("hr", "office.weekly_holiday"),
+    ("hr", "office.timezone"),
+    ("hr", "late.grace_minutes"),
+    ("hr", "late.streak_length"),
+    ("hr", "late.penalty_days"),
+    ("hr", "late.penalty_mode"),
+    ("hr", "late.leave_breaks_streak"),
+    ("hr", "late.absence_breaks_streak"),
+    ("hr", "absence.unnotified_cutoff_local"),
+    ("hr", "absence.pending_leave_counts_as_notice"),
+    ("hr", "absence.mass_absence_hold_percent"),
+    ("hr", "absence.auto_resolve_on_late_checkin"),
+    ("hr", "overtime.start_after_local"),
+    ("hr", "overtime.min_minutes"),
+    ("hr", "overtime.rounding_minutes"),
+    ("hr", "overtime.multiplier"),
+    ("hr", "overtime.hourly_basis_hours"),
+    ("hr", "overtime.wage_base"),
+    ("hr", "overtime.requires_approval"),
+    ("hr", "overtime.max_minutes_per_day"),
+    ("hr", "off_day.pay_multiplier"),
+    ("hr", "off_day.pay_mode"),
+    ("hr", "off_day.full_day_min_minutes"),
+    ("hr", "off_day.half_day_min_minutes"),
+    ("hr", "off_day.lunch_mode"),
+    ("hr", "off_day.lunch_amount_bdt"),
+    ("hr", "off_day.lunch_reimbursement_cap_bdt"),
+    ("hr", "off_day.excess_minutes_to_overtime"),
+    ("hr", "off_day.holiday_treatment"),
+    ("hr", "salary.daily_rate_divisor_mode"),
+    ("hr", "salary.daily_rate_divisor_custom"),
+    ("hr", "salary.basic_percent"),
+    ("hr", "reconcile.mode"),
+    ("hr", "reconcile.door_guard_minutes"),
+    ("hr", "reconcile.skew_tolerance_minutes"),
+    ("hr", "reconcile.require_corroboration_on_office_days"),
+    ("ai", "monthly_budget_usd"),
+    ("gamification", "auto_confirm_days"),
+    ("gamification", "enabled"),
+    ("clients", "auto_send_client_ids"),
 }
 
 # Settings that may change immediately. Every MODULE_DEFAULTS key must be in exactly one of the two sets
@@ -207,6 +332,11 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("production", "sla_overdue_percent"),
     ("production", "default_turnaround_hours"),
     ("production", "sla_pause_on_client_review"),
+    ("production", "wip_limits"),
+    ("production", "clickup_sync_enabled"),
+    ("production", "auto_timer"),
+    ("production", "auto_assign"),
+    ("production", "stale_hours"),
     ("clients", "default_payment_terms_days"),
     ("clients", "default_rollover_rule"),
     ("clients", "default_extra_revision_fee"),
@@ -215,6 +345,7 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("accounting", "fx_rate_source"),
     ("accounting", "dunning_reminder_days"),
     ("payroll", "pay_cycle_cutoff_day"),
+    ("payroll", "autodraft_time_local"),
     ("attendance", "weekly_holiday"),
     ("attendance", "grace_minutes"),
     ("attendance", "half_day_hours"),
@@ -223,11 +354,20 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("attendance", "duplicate_punch_merge_minutes"),
     ("helpdesk", "priority_slas_hours"),
     ("assets", "categories"),
-    ("portal", "welcome_message"),
-    ("portal", "hide_editor_names_default"),
-    ("portal", "allow_brief_submissions"),
+    ("clients", "hide_editor_names_default"),
+    ("automations", "v2_enabled"),
+    ("automations", "max_chain_depth"),
     ("automations", "max_retries"),
     ("automations", "retry_backoff_minutes"),
+    ("crm", "youtube_daily_quota_units"),
+    ("ai", "default_provider"),
+    ("ai", "enabled"),
+    ("outreach", "global_daily_cap"),
+    ("outreach", "sending_enabled"),
+    ("crm", "first_response_hours"),
+    ("crm", "free_mail_domains"),
+    ("onboarding", "start_on"),
+    ("automations", "playbooks_enabled"),
 }
 
 
@@ -247,6 +387,8 @@ OWNER_ONLY_MODULE_SETTINGS = frozenset({
     ("accounting", "expense_approval_threshold_bdt"),
     ("accounting", "payment_channels"),
     ("payroll", "payout_ceiling_blocks"),
+    ("hr", "overtime.multiplier"),
+    ("hr", "late.penalty_mode"),
 })
 
 # Hard cap for approval thresholds: whatever is stored, code never treats a single-document threshold above this as valid.
@@ -447,7 +589,12 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("production", "default_turnaround_hours"): _v_str_num_map(50, 1, 2160),
     ("production", "revision_overage_lock"): _v_bool,
     ("production", "sla_pause_on_client_review"): _v_bool,
+    ("production", "wip_limits"): _v_str_num_map(20, 1, 200),
+    ("production", "clickup_sync_enabled"): _v_bool,
     ("production", "allowed_link_domains"): _DOMAIN_LIST,
+    ("production", "auto_timer"): _v_bool,
+    ("production", "auto_assign"): _v_bool,
+    ("production", "stale_hours"): _v_str_num_map(20, 1, 720),
     ("clients", "default_payment_terms_days"): _v_num(0, 365, True),
     ("clients", "default_rollover_rule"): _v_str(40, _SLUG_RE),
     ("clients", "default_extra_revision_fee"): _v_num(0, 10_000_000),
@@ -470,19 +617,75 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("payroll", "festival_bonus_percent"): _v_num(0, 500),
     ("payroll", "payout_budget_ceiling_percent"): _v_num(0, 100),
     ("payroll", "pay_cycle_cutoff_day"): _v_num(1, 31, True),
+    ("payroll", "autodraft_day"): _v_num(1, 28, True),
+    ("payroll", "autodraft_time_local"): _v_str(5, _HHMM_RE),
     ("attendance", "weekly_holiday"): _v_str(10, choices=_WEEKDAYS),
     ("attendance", "grace_minutes"): _v_num(0, 240, True),
     ("attendance", "half_day_hours"): _v_num(0.5, 24),
     ("attendance", "ot_threshold_hours"): _v_num(0.5, 24),
     ("attendance", "ot_rounding_minutes"): _v_num(0, 60, True),
     ("attendance", "duplicate_punch_merge_minutes"): _v_num(0, 60, True),
+    ("attendance", "primary_channel"): _v_str(32, _SLUG_RE),
+    ("hr", "office.start"): _v_str(5, _HHMM_RE),
+    ("hr", "office.end"): _v_str(5, _HHMM_RE),
+    ("hr", "office.weekly_holiday"): _v_str(10, choices=_WEEKDAYS),
+    ("hr", "office.timezone"): _v_str(40, choices=("Asia/Dhaka",)),
+    ("hr", "late.grace_minutes"): _v_num(0, 240, True),
+    ("hr", "late.streak_length"): _v_num(2, 30, True),
+    ("hr", "late.penalty_days"): _v_num(0.25, 5.0),
+    ("hr", "late.penalty_mode"): _v_str(20, choices=("deduct", "warning_only")),
+    ("hr", "late.leave_breaks_streak"): _v_bool,
+    ("hr", "late.absence_breaks_streak"): _v_bool,
+    ("hr", "absence.unnotified_cutoff_local"): _v_str(5, _HHMM_RE),
+    ("hr", "absence.pending_leave_counts_as_notice"): _v_bool,
+    ("hr", "absence.mass_absence_hold_percent"): _v_num(5, 100, True),
+    ("hr", "absence.auto_resolve_on_late_checkin"): _v_bool,
+    ("hr", "overtime.start_after_local"): _v_str(5, _HHMM_RE),
+    ("hr", "overtime.min_minutes"): _v_num(0, 480, True),
+    ("hr", "overtime.rounding_minutes"): _v_num(1, 60, True),
+    ("hr", "overtime.multiplier"): _v_num(1.0, 5.0),
+    ("hr", "overtime.hourly_basis_hours"): _v_num(1.0, 24.0),
+    ("hr", "overtime.wage_base"): _v_str(20, choices=("gross_monthly", "basic")),
+    ("hr", "overtime.requires_approval"): lambda lbl, v: True if _v_bool(lbl, v) else _fail(lbl, "must remain true."),
+    ("hr", "overtime.max_minutes_per_day"): _v_num(15, 720, True),
+    ("hr", "off_day.pay_multiplier"): _v_num(1.0, 5.0),
+    ("hr", "off_day.pay_mode"): _v_str(20, choices=("additional", "total")),
+    ("hr", "off_day.full_day_min_minutes"): _v_num(60, 720, True),
+    ("hr", "off_day.half_day_min_minutes"): _v_num(30, 720, True),
+    ("hr", "off_day.lunch_mode"): _v_str(20, choices=("fixed", "reimbursement", "none")),
+    ("hr", "off_day.lunch_amount_bdt"): lambda lbl, v: None if v is None else _v_num(0, 10000)(lbl, v),
+    ("hr", "off_day.lunch_reimbursement_cap_bdt"): lambda lbl, v: None if v is None else _v_num(0, 10000)(lbl, v),
+    ("hr", "off_day.excess_minutes_to_overtime"): _v_bool,
+    ("hr", "off_day.holiday_treatment"): _v_str(20, choices=("same_as_friday",)),
+    ("hr", "salary.daily_rate_divisor_mode"): _v_str(20, choices=("fixed_30", "calendar_days", "working_days", "custom")),
+    ("hr", "salary.daily_rate_divisor_custom"): lambda lbl, v: None if v is None else _v_num(15, 31, True)(lbl, v),
+    ("hr", "salary.basic_percent"): lambda lbl, v: None if v is None else _v_num(10, 100)(lbl, v),
+    ("hr", "reconcile.mode"): _v_str(30, choices=("primary_with_door_guard",)),
+    ("hr", "reconcile.door_guard_minutes"): _v_num(1, 240, True),
+    ("hr", "reconcile.skew_tolerance_minutes"): _v_num(0, 120, True),
+    ("hr", "reconcile.require_corroboration_on_office_days"): _v_bool,
     ("helpdesk", "priority_slas_hours"): _v_str_num_map(4, 1, 2160, _PRIORITY_KEYS),
     ("assets", "categories"): _v_list(50, lambda lbl, v: _v_str(60)(lbl, v)),
-    ("portal", "hide_editor_names_default"): _v_bool,
-    ("portal", "allow_brief_submissions"): _v_bool,
-    ("portal", "welcome_message"): _v_str(500, allow_empty=True),
+    ("clients", "hide_editor_names_default"): _v_bool,
+    ("clients", "auto_send_client_ids"): _v_list(500, lambda lbl, v: _v_num(1, 10_000_000, True)(lbl, v)),
+    ("onboarding", "start_on"): _v_str(20, choices=("signature", "deposit")),
+    ("automations", "v2_enabled"): _v_bool,
+    ("automations", "max_chain_depth"): _v_num(1, 3, True),
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
+    ("automations", "playbooks_enabled"): lambda lbl, v: _v_object_fields(
+        {k: _v_bool for k in ("chain_a", "chain_b", "chain_c", "chain_d")}
+    )(lbl, v),
+    ("crm", "youtube_daily_quota_units"): _v_num(0, 1_000_000, True),
+    ("crm", "first_response_hours"): _v_num(0.25, 72),
+    ("crm", "free_mail_domains"): _DOMAIN_LIST,
+    ("ai", "monthly_budget_usd"): _v_num(0, 10_000),
+    ("ai", "default_provider"): _v_str(20, choices=("claude", "gemini", "grok")),
+    ("ai", "enabled"): _v_bool,
+    ("outreach", "global_daily_cap"): _v_num(1, 5_000, True),
+    ("outreach", "sending_enabled"): _v_bool,
+    ("gamification", "auto_confirm_days"): _v_num(0, 90, True),
+    ("gamification", "enabled"): _v_bool,
 }
 
 
@@ -737,27 +940,34 @@ def upsert_custom_field(
     field_type: str = "text",
     options_json: list[str] | None = None,
     is_required: bool = False,
+    ref_entity_kind: str | None = None,
 ) -> dict[str, Any]:
     opts = validate_custom_field_definition(label, field_key, options_json)
+    if field_type == "record_ref":
+        if ref_entity_kind not in ("organization", "person", "lead"):
+            raise ValueError("record_ref custom field requires ref_entity_kind in ('organization', 'person', 'lead').")
+    else:
+        ref_entity_kind = None
     with db_cursor(commit=True) as cur:
         cur.execute(
-            "SELECT label, field_type, options_json, is_required, is_active FROM custom_field_definitions WHERE entity_type = %s AND field_key = %s FOR UPDATE",
+            "SELECT label, field_type, options_json, is_required, is_active, ref_entity_kind FROM custom_field_definitions WHERE entity_type = %s AND field_key = %s FOR UPDATE",
             (entity_type, field_key),
         )
         old = cur.fetchone()
         cur.execute(
             """
-            INSERT INTO custom_field_definitions (entity_type, field_key, label, field_type, options_json, is_required)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO custom_field_definitions (entity_type, field_key, label, field_type, options_json, is_required, ref_entity_kind)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (entity_type, field_key) DO UPDATE SET
                 label = EXCLUDED.label,
                 field_type = EXCLUDED.field_type,
                 options_json = EXCLUDED.options_json,
                 is_required = EXCLUDED.is_required,
+                ref_entity_kind = EXCLUDED.ref_entity_kind,
                 is_active = TRUE
             RETURNING *
             """,
-            (entity_type, field_key, label, field_type, Jsonb(opts), bool(is_required)),
+            (entity_type, field_key, label, field_type, Jsonb(opts), bool(is_required), ref_entity_kind),
         )
         row = cur.fetchone()
         log_audit(
@@ -765,7 +975,7 @@ def upsert_custom_field(
             "custom_field_definition",
             f"{entity_type}.{field_key}",
             old_data=dict(old) if old else None,
-            new_data={"label": label, "field_type": field_type, "options": opts, "is_required": bool(is_required)},
+            new_data={"label": label, "field_type": field_type, "options": opts, "is_required": bool(is_required), "ref_entity_kind": ref_entity_kind},
             cur=cur,
         )
         return row
@@ -800,7 +1010,15 @@ def get_custom_values(entity_type: str, entity_id: int) -> dict[str, str]:
 
 
 CUSTOM_VALUE_MAX_LEN = 2000
-VALID_CUSTOM_FIELD_ENTITIES = ("lead", "client", "contract", "project", "deliverable", "asset", "ticket")
+VALID_CUSTOM_FIELD_ENTITIES = (
+    "lead", "client", "contract", "project", "deliverable", "asset", "ticket",
+    "organization", "person", "internal_task", "employee",
+)
+_RECORD_REF_QUERIES = {
+    "organization": "SELECT id FROM organizations WHERE id = %s AND merged_into_id IS NULL",
+    "person": "SELECT id FROM crm_people WHERE id = %s AND merged_into_id IS NULL",
+    "lead": "SELECT id FROM leads WHERE id = %s",
+}
 
 
 def validate_custom_values(entity_type: str, values: dict[str, Any], existing: dict[str, str] | None = None) -> dict[str, str]:
@@ -855,6 +1073,26 @@ def validate_custom_values(entity_type: str, values: dict[str, Any], existing: d
             if val.lower() not in ("true", "false", "1", "0", "yes", "no"):
                 raise ValueError(f"Custom field '{fdef['label']}' must be a boolean.")
             val = "true" if val.lower() in ("true", "1", "yes") else "false"
+        elif ftype == "user":
+            try:
+                uid = int(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"Custom field '{fdef['label']}' must reference a valid active user id.") from None
+            if not query_one("SELECT id FROM users WHERE id = %s AND status = 'active'", (uid,)):
+                raise ValueError(f"Custom field '{fdef['label']}' references unknown or inactive user #{uid}.")
+            val = str(uid)
+        elif ftype == "record_ref":
+            ref_kind = (fdef.get("ref_entity_kind") or "").strip()
+            ref_sql = _RECORD_REF_QUERIES.get(ref_kind)
+            if not ref_sql:
+                raise ValueError(f"Custom field '{fdef['label']}' has unsupported ref_entity_kind.")
+            try:
+                rid = int(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"Custom field '{fdef['label']}' must reference a valid {ref_kind} id.") from None
+            if not query_one(ref_sql, (rid,)):
+                raise ValueError(f"Custom field '{fdef['label']}' references unknown {ref_kind} #{rid}.")
+            val = str(rid)
         cleaned[key] = val
 
     # Preserve any explicitly passed keys only if defined (ignore unknown junk)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import base64
+import hmac
 import hashlib
 import ipaddress
 import json
@@ -10,6 +11,8 @@ import logging
 import os
 import re
 import secrets
+import time
+from typing import Any
 from urllib.parse import urlencode
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, url_for
@@ -34,13 +37,14 @@ from app.adapters import (
     webhook_secret_for,
 )
 from app.audit import log_audit
-from app.auth import verify_reauth_password
-from app.crypto_vault import CredentialDecryptionError, decrypt_credentials_strict
+from app.calendar_sync import handle_google_calendar_push
+from app.auth import require_recent_auth, verify_reauth_password
+from app.crypto_vault import CredentialDecryptionError, decrypt_credentials, decrypt_credentials_strict, encrypt_credentials, encrypt_sensitive_field
 from app.db import db_cursor, query_all, query_one
 from app.mcp_server import MCP_READ_ONLY_TOOLS, MCP_TOOLS, generate_mcp_token
 from app.plugin_registry import ALLOWLISTED_HANDLERS, execute_plugin
 from app.rate_limit import hit as rate_hit
-from app.rbac import ROLE_OWNER, require_module
+from app.rbac import require_module
 from app.safe_input import (
     as_dict,
     bounded_int,
@@ -49,8 +53,9 @@ from app.safe_input import (
     json_body,
     register_input_error_handlers,
 )
+from app.scheduling_service import calendly_webhooks_enabled, handle_calendly_webhook
 from app.site_urls import is_production, public_site_host, public_site_url
-from app.utils import today_dhaka, utc_now
+from app.utils import get_json_object, today_dhaka, utc_now
 
 logger = logging.getLogger("storyzenic.integrations")
 
@@ -121,6 +126,17 @@ def integrations_home():
         ORDER BY t.id DESC
         """
     )
+    app_base = str(current_app.config.get("APP_BASE_URL") or "").strip().rstrip("/")
+    if not app_base:
+        app_base = request.url_root.rstrip("/")
+    calendly_conn = next((c for c in connections if c.get("provider") == "calendly"), None)
+    clickup_conn = next((c for c in connections if c.get("provider") == "clickup"), None)
+    clickup_bindings = query_all(
+        "SELECT id, clickup_list_id, project_id, direction, conflict_policy, is_enabled, last_full_sync_at, created_at FROM clickup_list_bindings ORDER BY id DESC"
+    )
+    from app.clickup_import import list_import_overview
+
+    clickup_import = list_import_overview(limit=15)
     return render_template(
         "integrations.html",
         connections=connections,
@@ -135,6 +151,12 @@ def integrations_home():
         mcp_read_only_tools=sorted(MCP_READ_ONLY_TOOLS),
         mcp_tool_count=len(MCP_TOOLS),
         default_dns_domain=public_site_host(),
+        calendly_conn=calendly_conn,
+        calendly_webhook_url=f"{app_base}/api/v1/webhooks/calendly",
+        calendly_webhooks_enabled=calendly_webhooks_enabled(),
+        clickup_conn=clickup_conn,
+        clickup_bindings=clickup_bindings,
+        clickup_import=clickup_import,
     )
 
 
@@ -317,7 +339,9 @@ def api_save_connection(provider: str):
     existing_live = existing is not None and not bool(existing["sandbox_mode"])
     kill_switch = (not want_enabled) and not new_secrets and config_json == ((existing.get("config_json") or {}) if existing else {})
     if going_live or (existing_live and not want_sandbox and not kill_switch):
-        if g.current_user["designation_code"] != ROLE_OWNER:
+        from app.rbac import is_superadmin_user
+
+        if not is_superadmin_user(g.current_user):
             return jsonify({"error": "Only the owner can switch to or modify a live (non-sandbox) integration"}), 403
         reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
         if reauth == "limited":
@@ -332,6 +356,10 @@ def api_save_connection(provider: str):
         new_secrets=new_secrets,
         user_id=g.current_user["id"],
     )
+    if provider == "calendly":
+        from app.blueprints.website import _invalidate_site_cache
+
+        _invalidate_site_cache()
     # Never log secret values in audit_log
     log_audit(
         "integration_updated",
@@ -381,7 +409,9 @@ def api_test_connection(provider: str):
         health = run_connection_health_check(provider, dry_run=True)
         return jsonify({"ok": True, "health": health, "adapter_result": _test_preview(provider, cfg)})
 
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    from app.rbac import is_superadmin_user
+
+    if not is_superadmin_user(g.current_user):
         return jsonify({"error": "Only the owner can run a live integration test"}), 403
     reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
     if reauth == "limited":
@@ -445,8 +475,10 @@ def _hash_link_code(code: str) -> str:
 def api_link_telegram_user():
     """Create a PENDING Telegram link; it becomes active only after a one-time code is redeemed (D-28)."""
     data = json_body()
+    from app.rbac import is_superadmin_user
+
     uid = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    if not is_superadmin_user(g.current_user):
         uid = g.current_user["id"]  # non-owners may only bind their own Telegram identity
     tg_id = clean_text(data.get("telegram_user_id"), 32, keep_newlines=False)
     if not tg_id or not re.fullmatch(r"-?[0-9]{3,20}|[A-Za-z0-9_-]{3,32}", tg_id):
@@ -596,14 +628,22 @@ def api_create_mcp_token():
     label = clean_text(data.get("label"), 120, keep_newlines=False)
     if not label:
         return jsonify({"error": "Token label is required"}), 400
+    from app.rbac import is_superadmin_user
+
     user_id = bounded_int(data.get("user_id"), 1, 2**31 - 1, default=g.current_user["id"])
-    if g.current_user["designation_code"] != ROLE_OWNER:
+    if not is_superadmin_user(g.current_user):
         user_id = g.current_user["id"]  # non-owners may only mint tokens for themselves
     target = query_one(
-        "SELECT u.id, d.code AS designation_code FROM users u JOIN designations d ON d.id = u.designation_id WHERE u.id = %s AND u.status = 'active'",
+        """
+        SELECT u.id, u.status, r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa
+        FROM users u
+        JOIN designations d ON d.id = u.designation_id
+        LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.id = %s AND u.status = 'active' AND d.code <> 'client'
+        """,
         (user_id,),
     )
-    if not target or target["designation_code"] == "client":
+    if not target:
         return jsonify({"error": "user_id must be an active staff user"}), 400
 
     raw_tools = data.get("allowed_tools")
@@ -629,7 +669,7 @@ def api_create_mcp_token():
             except ValueError:
                 return jsonify({"error": f"Invalid CIDR range: {clean_text(c, 64, keep_newlines=False)}"}), 400
 
-    if target["designation_code"] in PRIVILEGED_MCP_ROLES:
+    if is_superadmin_user(target) or bool(target.get("role_requires_mfa")) or target.get("role_code") in ("super_admin", "cfo_acc_hr"):
         reauth = verify_reauth_password(g.current_user, data.get("current_password") or "")
         if reauth == "limited":
             return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
@@ -846,10 +886,12 @@ def webhook_slack_interactive():
     if slack_uid:
         actor = query_one(
             """
-            SELECT u.id, u.full_name, u.designation_id, u.client_id, d.code AS designation_code, sl.team_id AS link_team_id
+            SELECT u.id, u.full_name, u.designation_id, u.role_id, u.client_id, u.status, u.totp_enabled,
+                   r.code AS role_code, r.is_superadmin, r.requires_mfa AS role_requires_mfa,
+                   r.archived_at AS role_archived_at, sl.team_id AS link_team_id
             FROM slack_user_links sl
             JOIN users u ON u.id = sl.user_id
-            JOIN designations d ON d.id = u.designation_id
+            LEFT JOIN roles r ON r.id = u.role_id
             WHERE sl.slack_user_id = %s AND sl.is_active = TRUE AND u.status = 'active'
             """,
             (slack_uid,),
@@ -887,11 +929,13 @@ def webhook_slack_interactive():
     if action in ("sla_status", "/sz-sla"):
         if not has_permission(actor, "production", "view"):
             return jsonify({"error": "Forbidden: missing production.view permission"}), 403
-        if actor["designation_code"] == "editor":
-            emp = query_one("SELECT id FROM employees WHERE user_id = %s", (actor["id"],))
+        from app.rbac import editor_scope_employee_id
+
+        scope_emp = editor_scope_employee_id(actor)
+        if scope_emp is not None:
             rows = query_all(
                 "SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' AND assigned_editor_id = %s LIMIT 8",
-                (emp["id"] if emp else -1,),
+                (scope_emp,),
             )
         else:
             rows = query_all("SELECT id, title, stage, sla_status FROM deliverables WHERE sla_status IN ('at_risk', 'overdue') AND stage <> 'final_delivery' LIMIT 8")
@@ -978,3 +1022,636 @@ def api_dry_run_workflow_bridge():
     record_integration_event(bridge, "workflow_bridge.dry_run", {"sample_deliverable": deliv["title"] if deliv else "none", "checks": checks}, status="sent" if verified else "failed")
     log_audit("workflow_bridge_dry_run", "integration", 0, new_data={"bridge": bridge, "checks": checks})
     return jsonify({"ok": True, "bridge": bridge, "status": "verified" if verified else "not_ready", "checks": checks, "sample_deliverable": deliv["title"] if deliv else None})
+
+
+@integrations_bp.route("/integrations/slack/events", methods=["POST"])
+@integrations_bp.route("/api/v1/webhooks/slack/events", methods=["POST"])
+def webhook_slack_events():
+    """Slack Events API & attendance slash endpoint (HMAC-v0, 300s replay, retries, retract)."""
+    from app.attendance_engine import ingest_slack_attendance_events
+
+    payload, status = ingest_slack_attendance_events(request)
+    return jsonify(payload), status
+
+
+@integrations_bp.route("/api/v1/webhooks/telegram", methods=["POST"])
+def webhook_telegram_events():
+    """Telegram Bot API webhook for attendance commands (/in, /out, /leave, /wfh)."""
+    from app.attendance_engine import get_adapter
+    from app.i18n import t
+
+    chan = query_one("SELECT * FROM attendance_channels WHERE channel_key = 'telegram'")
+    if not chan:
+        return jsonify({"error": "Telegram channel not configured"}), 404
+    adapter = get_adapter("telegram")
+    ok, err = adapter.verify(request, chan)
+    if not ok:
+        return jsonify({"error": err}), 401
+    if not chan["is_enabled"] or chan["role"] == "disabled":
+        return jsonify({"ok": True, "ignored": "channel_disabled"}), 200
+    events = adapter.parse(request, chan)
+    if not events:
+        return jsonify({"ok": True, "ignored": "non_attendance"}), 200
+
+    recorded = 0
+    with db_cursor(commit=True) as cur:
+        for ev in events:
+            cur.execute(
+                """
+                INSERT INTO attendance_raw_events (
+                    channel_id, external_event_id, external_subject, external_tenant,
+                    event_kind, occurred_at_utc, clock_source, raw_text, payload_sha256, source_ip
+                )
+                VALUES (%s, %s, %s, '', %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (channel_id, external_event_id) DO NOTHING
+                RETURNING id, occurred_at_utc
+                """,
+                (chan["id"], ev["external_event_id"], ev["external_subject"], ev["event_kind"], ev["occurred_at_utc"], ev["clock_source"], ev["raw_text"], ev["payload_sha256"], ev.get("source_ip")),
+            )
+            ins = cur.fetchone()
+            if not ins:
+                continue
+            recorded += 1
+            work_date = ins["occurred_at_utc"].date()
+            cur.execute(
+                """
+                SELECT i.employee_id, e.preferred_language
+                FROM attendance_channel_identities i
+                JOIN employees e ON e.id = i.employee_id
+                WHERE i.channel_id = %s AND i.is_active = TRUE AND i.external_subject = %s
+                LIMIT 1
+                """,
+                (chan["id"], ev["external_subject"]),
+            )
+            ident = cur.fetchone()
+            lang = ident["preferred_language"] if ident else "en"
+            if ident and ev["event_kind"] in ("check_in", "check_out"):
+                cur.execute(
+                    "INSERT INTO attendance_recompute_queue (employee_id, work_date) VALUES (%s, %s) ON CONFLICT (employee_id, work_date) DO UPDATE SET queued_at = NOW(), attempts = 0",
+                    (ident["employee_id"], work_date),
+                )
+            elif ident and ev["event_kind"] == "leave_notice":
+                cur.execute(
+                    """
+                    INSERT INTO leave_requests (employee_id, leave_date, leave_type, reason, status, notified_at, notified_via, source_event_id)
+                    SELECT %s, %s, 'casual', %s, 'pending', %s, 'telegram', %s
+                    WHERE NOT EXISTS (SELECT 1 FROM leave_requests WHERE employee_id = %s AND leave_date = %s AND status IN ('pending', 'approved'))
+                    """,
+                    (ident["employee_id"], work_date, ev["raw_text"], ev["occurred_at_utc"], ins["id"], ident["employee_id"], work_date),
+                )
+            msg = t("att.checked_in" if ev["event_kind"] == "check_in" else "att.checked_out", lang, time=ins["occurred_at_utc"].strftime("%H:%M"), channel="Telegram") if ident else t("att.unlinked", lang, channel="Telegram")
+            cur.execute(
+                """
+                INSERT INTO integration_events (provider, event_type, status, idempotency_key, payload_json)
+                VALUES ('telegram', 'telegram.attendance_reply', 'queued', %s, %s)
+                ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+                """,
+                (f"tg-att:{ins['id']}", Jsonb({"telegram_user_id": ev["external_subject"], "text": msg})),
+            )
+    return jsonify({"ok": True, "recorded": recorded}), 200
+
+
+@integrations_bp.route("/api/v1/webhooks/clickup/<int:binding_id>", methods=["POST"])
+def webhook_clickup_events(binding_id: int):
+    """ClickUp two-way sync inbound webhook (HMAC X-Signature verified, 400 on failure)."""
+    from app.clickup_sync import handle_clickup_webhook
+
+    raw_body = request.get_data() or b""
+    payload, code = handle_clickup_webhook(
+        binding_id,
+        raw_body,
+        request.headers.get("X-Signature"),
+        source_ip=request.remote_addr or "unknown",
+    )
+    return jsonify(payload), code
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings", methods=["GET"])
+@require_module("integrations", "view")
+def api_list_clickup_bindings():
+    rows = query_all("SELECT id, clickup_list_id, project_id, status_map_json, field_map_json, direction, conflict_policy, webhook_id, is_enabled, last_full_sync_at, created_at FROM clickup_list_bindings ORDER BY id DESC")
+    return jsonify({"ok": True, "bindings": rows})
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings", methods=["POST"])
+@require_module("integrations", "manage_settings")
+@require_recent_auth
+def api_create_clickup_binding():
+    data = json_body()
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    if not list_id:
+        return jsonify({"error": "clickup_list_id required"}), 400
+    proj_id = bounded_int(data["project_id"], 1, 10_000_000) if data.get("project_id") else None
+    status_map = data.get("status_map_json") or {}
+    field_map = data.get("field_map_json") or {}
+    direction = (data.get("direction") or "two_way").strip()
+    if direction not in ("pull_only", "push_only", "two_way"):
+        return jsonify({"error": "Invalid direction"}), 400
+    policy = (data.get("conflict_policy") or "erp_wins").strip()
+    if policy not in ("erp_wins", "clickup_wins", "manual"):
+        return jsonify({"error": "Invalid conflict_policy"}), 400
+    raw_secret = (data.get("webhook_secret") or secrets.token_urlsafe(24)).strip()
+    enc_secret = encrypt_sensitive_field(raw_secret, force=True)
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO clickup_list_bindings
+                (clickup_list_id, project_id, status_map_json, field_map_json, direction, conflict_policy, webhook_id, webhook_secret_encrypted, is_enabled, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, clickup_list_id, project_id, direction, conflict_policy, is_enabled, created_at
+            """,
+            (list_id, proj_id, Jsonb(status_map), Jsonb(field_map), direction, policy, clean_text(data.get("webhook_id") or "", 80), enc_secret, bool(data.get("is_enabled", True)), g.current_user["id"]),
+        )
+        b = cur.fetchone()
+    log_audit("clickup_binding_created", "clickup_list_binding", b["id"], new_data={"clickup_list_id": list_id, "project_id": proj_id})
+    return jsonify({"ok": True, "binding": b, "webhook_secret": raw_secret}), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/bindings/<int:binding_id>", methods=["PATCH"])
+@require_module("integrations", "manage_settings")
+@require_recent_auth
+def api_update_clickup_binding(binding_id: int):
+    existing = query_one("SELECT id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+    if not existing:
+        return jsonify({"error": "Binding not found"}), 404
+    data = json_body()
+    direction = data.get("direction")
+    if direction is not None and direction not in ("pull_only", "push_only", "two_way"):
+        return jsonify({"error": "Invalid direction"}), 400
+    policy = data.get("conflict_policy")
+    if policy is not None and policy not in ("erp_wins", "clickup_wins", "manual"):
+        return jsonify({"error": "Invalid conflict_policy"}), 400
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE clickup_list_bindings
+               SET status_map_json = COALESCE(%s, status_map_json),
+                   field_map_json = COALESCE(%s, field_map_json),
+                   direction = COALESCE(%s, direction),
+                   conflict_policy = COALESCE(%s, conflict_policy),
+                   is_enabled = COALESCE(%s, is_enabled)
+             WHERE id = %s
+            RETURNING id, clickup_list_id, project_id, direction, conflict_policy, is_enabled
+            """,
+            (
+                Jsonb(data["status_map_json"]) if "status_map_json" in data else None,
+                Jsonb(data["field_map_json"]) if "field_map_json" in data else None,
+                direction,
+                policy,
+                bool(data["is_enabled"]) if "is_enabled" in data else None,
+                binding_id,
+            ),
+        )
+        b = cur.fetchone()
+    log_audit("clickup_binding_updated", "clickup_list_binding", binding_id, new_data={"is_enabled": b["is_enabled"]})
+    return jsonify({"ok": True, "binding": b})
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: ClickUp Importer & Retirement (Steps A-F)
+# ---------------------------------------------------------------------------
+@integrations_bp.route("/integrations/api/clickup/import/runs", methods=["GET"])
+@require_module("integrations", "view")
+def api_clickup_import_runs():
+    from app.clickup_import import list_import_overview
+
+    limit = bounded_int(request.args.get("limit"), 1, 100, default=20)
+    return jsonify({"ok": True, **list_import_overview(limit=limit)})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/runs/<int:run_id>", methods=["GET"])
+@require_module("integrations", "view")
+def api_clickup_import_run_detail(run_id: int):
+    run = query_one("SELECT * FROM clickup_import_runs WHERE id = %s", (run_id,))
+    if not run:
+        return jsonify({"error": "Import run not found"}), 404
+    issues = query_all("SELECT * FROM clickup_import_issues WHERE run_id = %s ORDER BY id", (run_id,))
+    return jsonify({"ok": True, "run": run, "issues": issues})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/inventory", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_inventory():
+    from app.clickup_import import ClickUpRateLimitError, get_clickup_client, run_inventory
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode. Enable live ClickUp credentials in Integrations Hub first."}), 409
+    ws_id = clean_text(data.get("workspace_id"), 60, keep_newlines=False) or None
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    try:
+        res = run_inventory(client, workspace_id=ws_id, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    except ClickUpRateLimitError as exc:
+        return jsonify({"ok": False, "error": str(exc), "retry_after": exc.retry_after}), 429
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/mapping", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_mapping():
+    from app.clickup_import import build_mapping_proposal
+
+    data = get_json_object()
+    inv_run_id = bounded_int(data.get("inventory_run_id"), 1, 10_000_000, default=None) if data.get("inventory_run_id") else None
+    if inv_run_id is not None:
+        row = query_one("SELECT id, binding_id, mapping_json FROM clickup_import_runs WHERE id = %s AND phase = 'A'", (inv_run_id,))
+    else:
+        row = query_one("SELECT id, binding_id, mapping_json FROM clickup_import_runs WHERE phase = 'A' ORDER BY id DESC LIMIT 1")
+    if not row:
+        return jsonify({"error": "Run Step A (Inventory) before generating a mapping"}), 400
+    inventory = (row.get("mapping_json") or {}).get("inventory") or {}
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=row.get("binding_id")) if data.get("binding_id") else row.get("binding_id")
+    default_pid = bounded_int(data.get("default_project_id"), 1, 10_000_000, default=None) if data.get("default_project_id") else None
+    default_wt = clean_text(data.get("default_work_type_key") or "long_form", 40, keep_newlines=False)
+    res = build_mapping_proposal(
+        inventory,
+        binding_id=binding_id,
+        actor_user_id=g.current_user["id"],
+        default_project_id=default_pid,
+        default_work_type_key=default_wt,
+    )
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/runs/<int:run_id>/approve-mapping", methods=["POST"])
+@require_module("integrations", "manage_settings")
+def api_clickup_import_approve_mapping(run_id: int):
+    from app.clickup_import import approve_mapping
+
+    data = get_json_object()
+    res = approve_mapping(run_id, data, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        code = 404 if res.get("code") == "not_found" else 400
+        return jsonify(res), code
+    return jsonify(res)
+
+
+@integrations_bp.route("/integrations/api/clickup/import/dry-run", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_dry_run():
+    from app.clickup_import import ClickUpRateLimitError, get_clickup_client, run_dry_run
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    if not list_id and binding_id:
+        b = query_one("SELECT clickup_list_id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+        list_id = b["clickup_list_id"] if b else ""
+    if not list_id:
+        return jsonify({"error": "clickup_list_id or binding_id is required"}), 400
+    map_run_id = bounded_int(data.get("mapping_run_id"), 1, 10_000_000, default=None) if data.get("mapping_run_id") else None
+    mapping = as_dict(data.get("mapping"))
+    if not mapping:
+        m_row = query_one("SELECT mapping_json FROM clickup_import_runs WHERE id = %s", (map_run_id,)) if map_run_id else query_one("SELECT mapping_json FROM clickup_import_runs WHERE phase = 'B' ORDER BY id DESC LIMIT 1")
+        mapping = (m_row or {}).get("mapping_json") or {}
+    try:
+        res = run_dry_run(client, list_id, mapping, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    except ClickUpRateLimitError as exc:
+        return jsonify({"ok": False, "error": str(exc), "retry_after": exc.retry_after}), 429
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/run", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_run():
+    from app.clickup_import import get_clickup_client, run_import
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    run_id = bounded_int(data.get("run_id"), 1, 10_000_000, default=None) if data.get("run_id") else None
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    if run_id and not binding_id:
+        r_row = query_one("SELECT binding_id FROM clickup_import_runs WHERE id = %s", (run_id,))
+        binding_id = r_row.get("binding_id") if r_row else None
+    if not list_id and binding_id:
+        b = query_one("SELECT clickup_list_id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+        list_id = b["clickup_list_id"] if b else ""
+    if not list_id:
+        return jsonify({"error": "clickup_list_id or binding_id is required"}), 400
+    mapping = as_dict(data.get("mapping"))
+    if not mapping and not run_id:
+        m_row = query_one("SELECT mapping_json FROM clickup_import_runs WHERE phase = 'B' ORDER BY id DESC LIMIT 1")
+        mapping = (m_row or {}).get("mapping_json") or {}
+    res = run_import(client, list_id, mapping or None, run_id=run_id, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    if res.get("paused_rate_limit"):
+        return jsonify(res), 429
+    if not res.get("ok"):
+        return jsonify(res), 404 if res.get("code") == "not_found" else 400
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/drift-report", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_drift_report():
+    from app.clickup_import import get_clickup_client, run_clickup_drift_report
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    res = run_clickup_drift_report(client, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    return jsonify({"ok": True, **res})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/cutover", methods=["POST"])
+@require_module("integrations", "manage_settings")
+def api_clickup_import_cutover():
+    from app.clickup_import import get_clickup_client, run_cutover
+
+    data = get_json_object()
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=0)
+    if not binding_id:
+        return jsonify({"error": "binding_id is required"}), 400
+    client = get_clickup_client()
+    res = run_cutover(client, binding_id, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        if res.get("paused_rate_limit"):
+            return jsonify(res), 429
+        return jsonify(res), 404 if res.get("code") == "not_found" else 400
+    return jsonify(res)
+
+
+@integrations_bp.route("/integrations/api/clickup/import/issues/<int:issue_id>/resolve", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_resolve_issue(issue_id: int):
+    from app.clickup_import import resolve_import_issue
+
+    res = resolve_import_issue(issue_id, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        return jsonify(res), 404
+    return jsonify(res)
+
+
+def _validate_webhook_schema(body: Any, schema: dict[str, Any]) -> str | None:
+    if not isinstance(body, dict):
+        return "JSON payload must be an object"
+    if not schema:
+        return None
+    if schema.get("type") and schema["type"] != "object":
+        return "Schema root type mismatch"
+    for req_key in schema.get("required") or []:
+        if req_key not in body:
+            return f"Missing required property '{req_key}'"
+    props = schema.get("properties") or {}
+    for k, rule in props.items():
+        if k not in body or not isinstance(rule, dict):
+            continue
+        val = body[k]
+        tname = rule.get("type")
+        if tname == "string" and not isinstance(val, str):
+            return f"Property '{k}' must be string"
+        if tname == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            return f"Property '{k}' must be integer"
+        if tname == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+            return f"Property '{k}' must be number"
+        if tname == "boolean" and not isinstance(val, bool):
+            return f"Property '{k}' must be boolean"
+        if "maxLength" in rule and isinstance(val, str) and len(val) > int(rule["maxLength"]):
+            return f"Property '{k}' exceeds maxLength {rule['maxLength']}"
+        if "enum" in rule and val not in rule["enum"]:
+            return f"Property '{k}' not in enum"
+    return None
+
+
+@integrations_bp.route("/api/v1/webhooks/in/<slug>", methods=["POST"])
+def webhook_generic_inbound(slug: str):
+    """Generic HMAC-SHA256 inbound webhook endpoint firing webhook.received (Section 4.3.5)."""
+    ep = query_one("SELECT * FROM inbound_webhook_endpoints WHERE slug = %s AND is_enabled = TRUE", (slug,))
+    if not ep:
+        return jsonify({"error": "Webhook endpoint not found or disabled"}), 404
+
+    raw_body = request.get_data() or b""
+    content_len = request.content_length if request.content_length is not None else len(raw_body)
+    if content_len > int(ep["max_body_bytes"]) or len(raw_body) > int(ep["max_body_bytes"]):
+        return jsonify({"error": "Payload exceeds max_body_bytes"}), 413
+
+    cidrs = ep.get("allowed_cidrs") or []
+    if cidrs:
+        remote_ip_str = (request.remote_addr or "").strip()
+        try:
+            addr = ipaddress.ip_address(remote_ip_str)
+            allowed = any(addr in ipaddress.ip_network(str(c), strict=False) for c in cidrs)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            return jsonify({"error": "Source IP outside allowed_cidrs"}), 403
+
+    ts_raw = request.headers.get("X-SZ-Timestamp", "").strip()
+    try:
+        ts_val = int(ts_raw)
+    except ValueError:
+        return jsonify({"error": "Missing or invalid X-SZ-Timestamp"}), 401
+    if abs(int(time.time()) - ts_val) > int(ep["replay_window_seconds"]):
+        return jsonify({"error": "Timestamp outside replay window"}), 401
+
+    sig_hdr = request.headers.get("X-SZ-Signature", "").strip()
+    if not sig_hdr.startswith("v1="):
+        return jsonify({"error": "Missing or malformed X-SZ-Signature"}), 401
+    provided_hex = sig_hdr[3:].lower()
+    sec_map = decrypt_credentials(ep["secret_encrypted"])
+    candidate_secrets = []
+    if sec_map.get("current"):
+        candidate_secrets.append(sec_map["current"])
+    if sec_map.get("previous") and sec_map.get("previous_expires_at"):
+        try:
+            exp = datetime_from_iso(sec_map["previous_expires_at"])
+            if exp >= utc_now():
+                candidate_secrets.append(sec_map["previous"])
+        except ValueError:
+            logger.debug("Invalid previous_expires_at on inbound webhook %s", slug)
+    signed_msg = f"{ts_val}.".encode("utf-8") + raw_body
+    sig_valid = any(
+        hmac.compare_digest(hmac.new(sec.encode("utf-8"), signed_msg, hashlib.sha256).hexdigest().lower(), provided_hex)
+        for sec in candidate_secrets
+    )
+    if not sig_valid:
+        return jsonify({"error": "Invalid HMAC signature"}), 401
+
+    event_id = clean_text(request.headers.get("X-SZ-Event-Id") or "", 120, keep_newlines=False)
+    if not event_id:
+        return jsonify({"error": "X-SZ-Event-Id header required"}), 400
+    idem_key = f"in:{slug}:{event_id}"
+
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return jsonify({"error": "Invalid JSON body"}), 422
+    schema_err = _validate_webhook_schema(body, ep.get("payload_schema_json") or {})
+    if schema_err:
+        return jsonify({"error": schema_err}), 422
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
+            VALUES ('inbound_webhook', %s, 'webhook.received', %s)
+            ON CONFLICT (provider, idempotency_key) DO NOTHING
+            RETURNING id
+            """,
+            (idem_key, Jsonb({"slug": slug})),
+        )
+        if not cur.fetchone():
+            return jsonify({"ok": True, "duplicate": True}), 200
+        cur.execute("UPDATE inbound_webhook_endpoints SET last_received_at = NOW() WHERE id = %s", (ep["id"],))
+
+    from app.automation_engine import trigger_automations
+    run_ids = trigger_automations(
+        "webhook.received",
+        {"endpoint_slug": slug, "body": body},
+        idempotency_key_base=idem_key,
+    )
+    return jsonify({"ok": True, "event_id": event_id, "automation_runs": run_ids}), 202
+
+
+def datetime_from_iso(raw: str):
+    from datetime import datetime
+    return datetime.fromisoformat(raw)
+
+
+@integrations_bp.route("/integrations/api/inbound-webhooks", methods=["GET", "POST"])
+@require_module("admin", "manage_settings")
+@require_recent_auth
+def api_manage_inbound_webhooks():
+    if request.method == "GET":
+        rows = query_all("SELECT id, slug, label, replay_window_seconds, max_body_bytes, payload_schema_json, is_enabled, last_received_at, rotated_at, created_at FROM inbound_webhook_endpoints ORDER BY id DESC")
+        return jsonify({"ok": True, "endpoints": rows})
+    data = json_body()
+    label = clean_text(data.get("label"), 120, keep_newlines=False)
+    slug = (data.get("slug") or f"wh-{secrets.token_hex(8)}").strip().lower()
+    if not re.fullmatch(r"^[a-z0-9-]{16,64}$", slug) or not label:
+        return jsonify({"error": "Valid label and 16-64 char slug required"}), 400
+    raw_secret = secrets.token_urlsafe(32)
+    enc = encrypt_credentials({"current": raw_secret})
+    replay_win = bounded_int(data.get("replay_window_seconds", 300), 30, 900)
+    max_bytes = bounded_int(data.get("max_body_bytes", 65536), 1024, 262144)
+    cidrs = data.get("allowed_cidrs") or []
+    schema = data.get("payload_schema_json") or {}
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO inbound_webhook_endpoints
+                (slug, label, secret_encrypted, replay_window_seconds, allowed_cidrs, max_body_bytes, payload_schema_json, is_enabled, created_by)
+            VALUES (%s, %s, %s, %s, %s::cidr[], %s, %s, %s, %s)
+            RETURNING id, slug, label, replay_window_seconds, max_body_bytes, is_enabled, created_at
+            """,
+            (slug, label, enc, replay_win, cidrs, max_bytes, Jsonb(schema), bool(data.get("is_enabled", True)), g.current_user["id"]),
+        )
+        ep = cur.fetchone()
+    log_audit("inbound_webhook_created", "inbound_webhook_endpoint", ep["id"], new_data={"slug": slug})
+    return jsonify({"ok": True, "endpoint": ep, "secret": raw_secret}), 201
+
+
+@integrations_bp.route("/integrations/api/inbound-webhooks/<int:ep_id>/rotate", methods=["POST"])
+@require_module("admin", "manage_settings")
+@require_recent_auth
+def api_rotate_inbound_webhook(ep_id: int):
+    ep = query_one("SELECT * FROM inbound_webhook_endpoints WHERE id = %s", (ep_id,))
+    if not ep:
+        return jsonify({"error": "Endpoint not found"}), 404
+    cur_map = decrypt_credentials(ep["secret_encrypted"])
+    old_sec = cur_map.get("current", "")
+    new_sec = secrets.token_urlsafe(32)
+    exp = (utc_now() + timedelta(hours=24)).isoformat()
+    enc = encrypt_credentials({"current": new_sec, "previous": old_sec, "previous_expires_at": exp})
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE inbound_webhook_endpoints SET secret_encrypted = %s, rotated_at = NOW() WHERE id = %s", (enc, ep_id))
+    log_audit("inbound_webhook_rotated", "inbound_webhook_endpoint", ep_id)
+    return jsonify({"ok": True, "secret": new_sec, "previous_valid_until": exp})
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Calendly & Google Calendar Inbound Webhooks + Calendly Connect
+# ---------------------------------------------------------------------------
+
+
+@integrations_bp.route("/api/v1/webhooks/calendly", methods=["POST"])
+def api_webhook_calendly():
+    if not calendly_webhooks_enabled():
+        return jsonify({"ok": False, "error": "Calendly webhooks are disabled"}), 404
+    raw_body = request.get_data(cache=False, as_text=False) or b""
+    sig_header = request.headers.get("Calendly-Webhook-Signature", "")
+    result, status = handle_calendly_webhook(raw_body, sig_header)
+    return jsonify(result), status
+
+
+@integrations_bp.route("/api/v1/webhooks/google-calendar", methods=["POST"])
+def api_webhook_google_calendar():
+    result, status = handle_google_calendar_push(request.headers)
+    return jsonify(result), status
+
+
+@integrations_bp.route("/integrations/api/calendly/connect", methods=["POST"])
+@require_module("integrations", "edit")
+def api_calendly_connect():
+    data = get_json_object()
+    raw_cfg = as_dict(data.get("config_json") or {
+        "scheduling_url": data.get("scheduling_url") or "",
+        "organization_uri": data.get("organization_uri") or "",
+        "webhook_scope": data.get("webhook_scope") or "organization",
+    })
+    raw_sec = as_dict(data.get("secrets") or {
+        "personal_access_token": data.get("personal_access_token") or "",
+        "webhook_signing_key": data.get("webhook_signing_key") or "",
+    })
+    app_base = str(current_app.config.get("APP_BASE_URL") or "").strip().rstrip("/") or request.url_root.rstrip("/")
+    webhook_url = f"{app_base}/api/v1/webhooks/calendly"
+    raw_cfg["webhook_uri"] = webhook_url
+    config_json, new_secrets = sanitize_connection_payload("calendly", raw_cfg, raw_sec, strict=True)
+
+    existing = get_connection_raw("calendly")
+    want_sandbox = bool(data.get("sandbox_mode", True))
+    want_enabled = bool(data.get("is_enabled", True))
+    going_live = (not want_sandbox) and (existing is None or bool(existing["sandbox_mode"]))
+    existing_live = existing is not None and not bool(existing["sandbox_mode"])
+    if going_live or (existing_live and not want_sandbox):
+        from app.rbac import is_superadmin_user
+
+        if not is_superadmin_user(g.current_user):
+            return jsonify({"error": "Only the owner can switch Calendly to live mode"}), 403
+        reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
+        if reauth == "limited":
+            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+        if reauth != "ok":
+            return jsonify({"error": "confirm_password is required to enable or modify live mode"}), 403
+
+    saved = upsert_connection(
+        provider="calendly",
+        is_enabled=want_enabled,
+        sandbox_mode=want_sandbox,
+        config_json=config_json,
+        new_secrets=new_secrets,
+        user_id=g.current_user["id"],
+    )
+    from app.blueprints.website import _invalidate_site_cache
+
+    _invalidate_site_cache()
+
+    simulated = want_sandbox or bool(current_app.config.get("TESTING"))
+    log_audit(
+        "calendly_connected",
+        "integration",
+        "calendly",
+        actor_id=g.current_user["id"],
+        new_data={"is_enabled": saved["is_enabled"], "sandbox_mode": saved["sandbox_mode"], "webhook_url": webhook_url, "simulated": simulated},
+    )
+    record_integration_event(
+        "calendly",
+        "calendly.webhook_connected",
+        {"webhook_url": webhook_url, "simulated": simulated},
+        status="simulated" if simulated else "sent",
+    )
+    return jsonify({
+        "ok": True,
+        "connection": saved,
+        "webhook_url": webhook_url,
+        "webhooks_enabled": calendly_webhooks_enabled(),
+        "simulated": simulated,
+    })

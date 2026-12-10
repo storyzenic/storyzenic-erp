@@ -5,11 +5,18 @@
 {% block back_url %}/{% endblock %}
 
 {% block content %}
-<div style="display:grid;grid-template-columns:minmax(230px,260px) minmax(0,1fr);gap:16px;align-items:start;">
-  <aside class="br-card" style="position:sticky;top:76px;display:flex;flex-direction:column;gap:5px;">
+<div{% if quick_wins_v3 %} class="sz-settings-shell"{% else %} style="display:grid;grid-template-columns:minmax(230px,260px) minmax(0,1fr);gap:16px;align-items:start;"{% endif %}>
+  <aside class="br-card{% if quick_wins_v3 %} sz-settings-nav{% endif %}"{% if not quick_wins_v3 %} style="position:sticky;top:76px;display:flex;flex-direction:column;gap:5px;"{% endif %}>
     <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.1em;padding:4px 8px 6px;">Configuration</div>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'org' else '' }}" data-stab="org">Organization &amp; Branding</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'modules' else '' }}" data-stab="modules">Module Configurations ({{ module_configs | length }})</button>
+    <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'hr-policy' else '' }}" data-stab="hr-policy">HR Policy &amp; Channels</button>
+    {% if quick_wins_v3 and can('crm', 'manage_settings') %}
+    <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'assignment-rules' else '' }}" data-stab="assignment-rules">Lead Assignment Rules</button>
+    {% endif %}
+    {% if is_board_v3 and can('production', 'manage_settings') %}
+    <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'work-config' else '' }}" data-stab="work-config">Work Statuses &amp; Types</button>
+    {% endif %}
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'custom-fields' else '' }}" data-stab="custom-fields">Custom Fields Studio ({{ custom_fields | length }})</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'security' else '' }}" data-stab="security">Access Control &amp; Security</button>
     <button type="button" class="br-nav-item sz-set-nav {{ 'current' if active_tab == 'system' else '' }}" data-stab="system">Backup, Export &amp; Health</button>
@@ -81,6 +88,108 @@
       </div>
     </section>
 
+    <!-- HR Policy & Attendance Channels -->
+    <section class="br-card sz-set-panel {{ 'active' if active_tab == 'hr-policy' else '' }}" id="stab-hr-policy" style="display:{{ 'block' if active_tab == 'hr-policy' else 'none' }};">
+      <div style="margin-bottom:14px;">
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Effective-Dated HR Policy &amp; Channels</span>
+        <h2 style="margin:6px 0 0;font-size:18px;">HR Policy Versioning &amp; Simulation</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Active since {{ hr_policy_current.effective_from }} · SHA256 <code>{{ hr_policy_current.policy_sha256[:12] }}</code></div>
+      </div>
+      {% if quick_wins_v3 and can('payroll', 'view') %}
+      <div class="sz-rule-card" id="hr-rule-values-card" style="margin-bottom:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <strong>HR Rule Values</strong>
+          <span class="br-badge">Dual-Control (202 Approval)</span>
+        </div>
+        <div class="sz-v3-current" id="hr-rule-values-current">
+          Late grace: <strong>{{ hr_policy_current.policy.late.grace_minutes }} min</strong> ·
+          Friday lunch: <strong>{{ (hr_policy_current.policy.off_day.lunch_amount_bdt ~ ' BDT') if hr_policy_current.policy.off_day.lunch_amount_bdt is not none else 'Not set' }}</strong> ·
+          Effective from: <code>{{ hr_policy_current.effective_from }}</code>
+        </div>
+        {% if can('payroll', 'manage_settings') %}
+        <form id="hr-rule-values-form" class="sz-v3-form" novalidate>
+          <div id="hr-rv-banner" class="sz-edit-field wide"></div>
+          <div class="sz-edit-field">
+            <label for="hr-rv-grace">Late grace, minutes (15-20)</label>
+            <input class="br-input" id="hr-rv-grace" name="late_grace_minutes" type="number" min="15" max="20" step="1"
+                   value="{{ hr_policy_current.policy.late.grace_minutes }}" aria-describedby="hr-rv-grace-err">
+            <div class="sz-edit-err" id="hr-rv-grace-err" aria-live="polite"></div>
+          </div>
+          <div class="sz-edit-field">
+            <label for="hr-rv-lunch">Friday lunch, BDT</label>
+            <input class="br-input" id="hr-rv-lunch" name="friday_lunch_bdt" type="number" min="0" max="10000" step="0.01"
+                   value="{{ hr_policy_current.policy.off_day.lunch_amount_bdt if hr_policy_current.policy.off_day.lunch_amount_bdt is not none else '' }}"
+                   placeholder="Not set" aria-describedby="hr-rv-lunch-err">
+            <div class="sz-edit-err" id="hr-rv-lunch-err" aria-live="polite"></div>
+          </div>
+          <div class="sz-edit-field">
+            <label for="hr-rv-eff">Effective from</label>
+            <input class="br-input" id="hr-rv-eff" name="effective_from" type="date" value="{{ today_dhaka_iso }}" aria-describedby="hr-rv-eff-err">
+            <div class="sz-edit-err" id="hr-rv-eff-err" aria-live="polite"></div>
+          </div>
+          <div class="sz-edit-field wide">
+            <label for="hr-rv-reason">Reason for change</label>
+            <input class="br-input" id="hr-rv-reason" name="reason" type="text" minlength="5" maxlength="500" required
+                   placeholder="Reason for HR rule change (min 5 characters)" aria-describedby="hr-rv-reason-err">
+            <div class="sz-edit-err" id="hr-rv-reason-err" aria-live="polite"></div>
+          </div>
+          <div class="sz-edit-actions wide" style="grid-column:1/-1;">
+            <button type="submit" class="br-btn br-btn-primary">Submit HR Rule Values</button>
+          </div>
+        </form>
+        <div class="sz-v3-pending" id="hr-rule-values-pending">
+          {% if hr_pending_approvals %}
+          <strong style="font-size:12.5px;">Pending HR Policy Approvals ({{ hr_pending_approvals | length }})</strong>
+          {% for p in hr_pending_approvals %}
+          <div class="sz-edit-banner warn">
+            Approval #{{ p.approval_id }} · Effective {{ p.effective_from or 'today' }}
+            {% if p.diff %} · {{ p.diff | length }} change(s){% endif %}
+            · <a href="/admin">Review in Approvals</a>
+          </div>
+          {% endfor %}
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
+      <form id="hr-policy-form" class="sz-form-grid" style="margin-bottom:16px;">
+        <div class="sz-field"><label for="hrp-eff">Effective From</label><input class="br-input" id="hrp-eff" type="date" name="effective_from" required></div>
+        <div class="sz-field"><label for="hrp-sim-mo">Simulate Month (YYYY-MM)</label><input class="br-input" id="hrp-sim-mo" name="simulation_month" placeholder="2026-11"></div>
+        <div class="sz-field"><label for="hrp-grace">Late Grace Minutes</label><input class="br-input" id="hrp-grace" type="number" value="{{ hr_policy_current.policy.late.grace_minutes }}"></div>
+        <div class="sz-field"><label for="hrp-streak">Late Streak Length</label><input class="br-input" id="hrp-streak" type="number" value="{{ hr_policy_current.policy.late.streak_length }}"></div>
+        <div class="sz-field"><label for="hrp-pmode">Late Penalty Mode</label>
+          <select class="br-select" id="hrp-pmode">
+            <option value="deduct" {{ 'selected' if hr_policy_current.policy.late.penalty_mode == 'deduct' }}>deduct (Needs Owner Approval)</option>
+            <option value="warning_only" {{ 'selected' if hr_policy_current.policy.late.penalty_mode == 'warning_only' }}>warning_only (Needs Owner Approval)</option>
+          </select>
+        </div>
+        <div class="sz-field"><label for="hrp-otmult">OT Multiplier</label><input class="br-input" id="hrp-otmult" value="{{ hr_policy_current.policy.overtime.multiplier }}"></div>
+        <div class="sz-field"><label for="hrp-lunch">Friday Fixed Lunch BDT</label><input class="br-input" id="hrp-lunch" value="{{ hr_policy_current.policy.off_day.lunch_amount_bdt or '' }}" placeholder="Null until set"></div>
+        <div class="sz-field"><label for="hrp-div">Salary Daily Divisor</label>
+          <select class="br-select" id="hrp-div">
+            <option value="fixed_30" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'fixed_30' }}>fixed_30</option>
+            <option value="calendar_days" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'calendar_days' }}>calendar_days</option>
+            <option value="working_days" {{ 'selected' if hr_policy_current.policy.salary.daily_rate_divisor_mode == 'working_days' }}>working_days</option>
+          </select>
+        </div>
+        <div class="sz-field" style="grid-column:1/-1;"><label for="hrp-reason">Change Reason</label><input class="br-input" id="hrp-reason" name="reason" minlength="5" required placeholder="Reason for policy version update"></div>
+        <div style="grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" class="br-btn" id="hrp-simulate-btn">Simulate on Past Month</button>
+          <button type="submit" class="br-btn br-btn-primary">Submit Policy Version for Approval</button>
+        </div>
+      </form>
+      <pre id="hrp-sim-output" style="display:none;background:var(--bg-canvas);padding:10px;border-radius:var(--r-sm);font-size:12px;overflow:auto;"></pre>
+      <h3>Attendance Channels</h3>
+      <table class="br-table">
+        <thead><tr><th scope="col">Key</th><th scope="col">Role</th><th scope="col">Health</th><th scope="col">Enabled</th></tr></thead>
+        <tbody>
+          {% for ch in attendance_channels %}
+          <tr><td>{{ ch.channel_key }}</td><td>{{ ch.role }}</td><td>{{ ch.health_status }}</td><td>{{ 'Yes' if ch.is_enabled else 'No' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+
     <!-- Custom Fields Studio -->
     <section class="br-card sz-set-panel {{ 'active' if active_tab == 'custom-fields' else '' }}" id="stab-custom-fields" style="display:{{ 'block' if active_tab == 'custom-fields' else 'none' }};">
       <div style="margin-bottom:14px;">
@@ -90,8 +199,8 @@
       <form id="cf-create-form" class="sz-form-grid" style="margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border-subtle);">
         <div class="sz-field"><label>Entity Type</label>
           <select class="br-select" name="entity_type">
-            <option value="lead">Lead (CRM)</option><option value="client">Client</option><option value="contract">Contract</option>
-            <option value="project">Project</option><option value="deliverable">Deliverable</option><option value="asset">Hardware Asset</option><option value="ticket">Helpdesk Ticket</option>
+            <option value="lead">Lead (CRM)</option><option value="organization">Organization (CRM)</option><option value="person">Person (CRM)</option><option value="client">Client</option><option value="contract">Contract</option>
+            <option value="project">Project</option><option value="deliverable">Deliverable</option><option value="internal_task">Internal Task</option><option value="employee">Employee</option><option value="asset">Hardware Asset</option><option value="ticket">Helpdesk Ticket</option>
           </select>
         </div>
         <div class="sz-field"><label>Field Label *</label><input class="br-input" name="label" required placeholder="Channel Niche / Resolution" aria-label="Channel Niche / Resolution"></div>
@@ -99,6 +208,12 @@
           <select class="br-select" name="field_type">
             <option value="text">Text</option><option value="number">Number</option><option value="select">Dropdown Select</option>
             <option value="date">Date</option><option value="url">External URL</option><option value="boolean">Yes / No Checkbox</option>
+            <option value="user">User Picker</option><option value="record_ref">Record Reference</option>
+          </select>
+        </div>
+        <div class="sz-field"><label>Reference Target (for record_ref)</label>
+          <select class="br-select" name="ref_entity_kind">
+            <option value="">None</option><option value="organization">Organization</option><option value="person">Person</option><option value="lead">Lead</option>
           </select>
         </div>
         <div class="sz-field"><label>Select Options (comma-separated)</label><input class="br-input" name="options_csv" placeholder="4K, 1080p, Vertical" aria-label="4K, 1080p, Vertical"></div>
@@ -177,6 +292,84 @@
         <a class="br-btn" href="/calendar/export.ics">Download Master Calendar (.ics)</a>
       </div>
     </section>
+
+    {% if quick_wins_v3 and can('crm', 'manage_settings') %}
+    <!-- CRM Lead Assignment Rules -->
+    <section class="br-card sz-set-panel {{ 'active' if active_tab == 'assignment-rules' else '' }}" id="stab-assignment-rules" style="display:{{ 'block' if active_tab == 'assignment-rules' else 'none' }};">
+      <div style="margin-bottom:14px;">
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>CRM Lead Routing</span>
+        <h2 style="margin:6px 0 0;font-size:18px;">Lead Assignment Rules</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Configure round-robin or load-balanced assignment for incoming website leads.</div>
+      </div>
+      <div id="crm-assignment-rules-root"
+           data-roles="{{ v3_roles | tojson | forceescape }}"
+           data-users="{{ v3_staff_users | tojson | forceescape }}">
+        <div class="sz-edit-note">Loading assignment rules...</div>
+      </div>
+    </section>
+    {% endif %}
+    {% if is_board_v3 and can('production', 'manage_settings') %}
+    <!-- Work Statuses, Work Types & Subtask Types -->
+    <section class="br-card sz-set-panel {{ 'active' if active_tab == 'work-config' else '' }}" id="stab-work-config" style="display:{{ 'block' if active_tab == 'work-config' else 'none' }};">
+      <div style="margin-bottom:14px;">
+        <span class="sz-eyebrow"><span class="sz-eyebrow-dot"></span>Board v3 Configuration</span>
+        <h2 style="margin:6px 0 0;font-size:18px;">Work Statuses, Work Types &amp; Subtask Types</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Customize status labels &amp; theme colors, or edit work/subtask type defaults (point edits queue a dual-control 202 approval).</div>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">10 Board Statuses</h3>
+      <div class="br-table-wrap" style="margin-bottom:16px;">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Dark Hex</th><th>Light Hex</th><th>Order</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for ws in (work_statuses or []) %}
+            <tr data-ws-key="{{ ws.key }}">
+              <td><code>{{ ws.key }}</code></td>
+              <td><input class="br-input ws-label" value="{{ ws.label }}" aria-label="Label for {{ ws.key }}"></td>
+              <td><input class="br-input ws-dark" value="{{ ws.color_dark }}" style="width:96px;font-family:var(--font-mono);" aria-label="Dark color for {{ ws.key }}"></td>
+              <td><input class="br-input ws-light" value="{{ ws.color_light }}" style="width:96px;font-family:var(--font-mono);" aria-label="Light color for {{ ws.key }}"></td>
+              <td><input class="br-input ws-order" type="number" value="{{ ws.sort_order }}" style="width:72px;" aria-label="Sort order for {{ ws.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary ws-save-btn" data-ws-save="{{ ws.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">Work Types</h3>
+      <div class="br-table-wrap" style="margin-bottom:16px;">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Est (min)</th><th>SLA (hrs)</th><th>Points (202)</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for wt in (work_types or []) %}
+            <tr data-wt-key="{{ wt.key }}">
+              <td><code>{{ wt.key }}</code></td>
+              <td><input class="br-input wt-label" value="{{ wt.label }}" aria-label="Label for {{ wt.key }}"></td>
+              <td><input class="br-input wt-est" type="number" min="0" value="{{ wt.default_estimate_minutes if wt.default_estimate_minutes is not none else '' }}" style="width:88px;" aria-label="Estimate minutes for {{ wt.key }}"></td>
+              <td><input class="br-input wt-sla" type="number" min="1" value="{{ wt.default_sla_hours if wt.default_sla_hours is not none else '' }}" style="width:80px;" aria-label="SLA hours for {{ wt.key }}"></td>
+              <td><input class="br-input wt-pts" type="number" step="0.01" min="0" value="{{ wt.points }}" style="width:84px;" aria-label="Points for {{ wt.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary wt-save-btn" data-wt-save="{{ wt.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <h3 style="font-size:14px;margin:10px 0 8px;">Subtask Types</h3>
+      <div class="br-table-wrap">
+        <table class="br-table">
+          <thead><tr><th>Key</th><th>Label</th><th>Points (202)</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for st in (subtask_types or []) %}
+            <tr data-st-key="{{ st.key }}">
+              <td><code>{{ st.key }}</code></td>
+              <td><input class="br-input st-label" value="{{ st.label }}" aria-label="Label for {{ st.key }}"></td>
+              <td><input class="br-input st-pts" type="number" step="0.01" min="0" value="{{ st.points }}" style="width:84px;" aria-label="Points for {{ st.key }}"></td>
+              <td><button type="button" class="br-btn br-btn-primary st-save-btn" data-st-save="{{ st.key }}">Save</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
   </div>
 </div>
 {% endblock %}
@@ -234,6 +427,7 @@ document.getElementById('cf-create-form').addEventListener('submit', function (e
       entity_type: f.entity_type.value,
       label: f.label.value,
       field_type: f.field_type.value,
+      ref_entity_kind: f.ref_entity_kind ? f.ref_entity_kind.value : '',
       options_json: opts,
       is_required: f.is_required.checked
     })
@@ -254,5 +448,112 @@ document.addEventListener('submit', function (ev) {
   var f = ev.target.closest('form[data-action="save-mod-cfg"]');
   if (f) saveModCfg(ev, f.dataset.module);
 });
+(function () {
+  var hrForm = document.getElementById('hr-policy-form');
+  var simBtn = document.getElementById('hrp-simulate-btn');
+  if (!hrForm || !simBtn) return;
+  var basePolicy = {{ hr_policy_current.policy | tojson }};
+  function collectDraftPolicy() {
+    var p = JSON.parse(JSON.stringify(basePolicy));
+    p.late.grace_minutes = parseInt(document.getElementById('hrp-grace').value, 10);
+    p.late.streak_length = parseInt(document.getElementById('hrp-streak').value, 10);
+    p.late.penalty_mode = document.getElementById('hrp-pmode').value;
+    p.overtime.multiplier = document.getElementById('hrp-otmult').value;
+    var lv = document.getElementById('hrp-lunch').value.trim();
+    p.off_day.lunch_amount_bdt = lv ? lv : null;
+    p.salary.daily_rate_divisor_mode = document.getElementById('hrp-div').value;
+    return p;
+  }
+  simBtn.addEventListener('click', function () {
+    var mo = document.getElementById('hrp-sim-mo').value.trim();
+    if (!mo) return window.szToast('Enter YYYY-MM month to simulate', 'warn');
+    window.szFetch('/settings/api/hr/policy-versions/simulate', {
+      method: 'POST',
+      body: JSON.stringify({ month_key: mo, policy_json: collectDraftPolicy(), effective_from: document.getElementById('hrp-eff').value || null })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Simulation failed', 'error');
+        var out = document.getElementById('hrp-sim-output');
+        out.style.display = 'block';
+        out.textContent = JSON.stringify(res.j.simulation, null, 2);
+      });
+  });
+  hrForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    window.szFetch('/settings/api/hr/policy-versions', {
+      method: 'POST',
+      body: JSON.stringify({
+        effective_from: document.getElementById('hrp-eff').value,
+        simulation_month: document.getElementById('hrp-sim-mo').value.trim() || null,
+        reason: document.getElementById('hrp-reason').value,
+        policy_json: collectDraftPolicy()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast(res.j.error || 'Submit failed', 'error');
+        window.szToast('HR Policy approval #' + res.j.approval_id + ' queued');
+      });
+  });
+})();
+{% if is_board_v3 and can('production', 'manage_settings') %}
+document.addEventListener('click', function (ev) {
+  var wsBtn = ev.target.closest('[data-ws-save]');
+  if (wsBtn) {
+    var k = wsBtn.dataset.wsSave;
+    var row = wsBtn.closest('tr');
+    window.szFetch('/settings/api/work-statuses/' + encodeURIComponent(k), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: row.querySelector('.ws-label').value.trim(),
+        color_dark: row.querySelector('.ws-dark').value.trim(),
+        color_light: row.querySelector('.ws-light').value.trim(),
+        sort_order: Number(row.querySelector('.ws-order').value || 0)
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast('Status updated');
+      });
+    return;
+  }
+  var wtBtn = ev.target.closest('[data-wt-save]');
+  if (wtBtn) {
+    var wk = wtBtn.dataset.wtSave;
+    var wrow = wtBtn.closest('tr');
+    var estV = wrow.querySelector('.wt-est').value.trim();
+    var slaV = wrow.querySelector('.wt-sla').value.trim();
+    window.szFetch('/settings/api/work-types/' + encodeURIComponent(wk), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: wrow.querySelector('.wt-label').value.trim(),
+        default_estimate_minutes: estV === '' ? null : Number(estV),
+        default_sla_hours: slaV === '' ? null : Number(slaV),
+        points: wrow.querySelector('.wt-pts').value.trim()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast(res.status === 202 ? 'Work type saved; points change queued for approval' : 'Work type saved');
+      });
+    return;
+  }
+  var stBtn = ev.target.closest('[data-st-save]');
+  if (stBtn) {
+    var sk = stBtn.dataset.stSave;
+    var srow = stBtn.closest('tr');
+    window.szFetch('/settings/api/subtask-types/' + encodeURIComponent(sk), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: srow.querySelector('.st-label').value.trim(),
+        points: srow.querySelector('.st-pts').value.trim()
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) return window.szToast((res.j && res.j.error) || 'Failed', 'error');
+        window.szToast(res.status === 202 ? 'Subtask type saved; points change queued for approval' : 'Subtask type saved');
+      });
+  }
+});
+{% endif %}
 </script>
 {% endblock %}

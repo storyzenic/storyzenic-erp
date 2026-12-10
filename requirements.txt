@@ -7,6 +7,8 @@ python-dotenv==1.2.4
 werkzeug==3.1.9
 cryptography==51.0.1
 fpdf2==2.9.0
+pillow==13.0.0
+uharfbuzz==0.57.0
 markdown==3.11.4
 bleach==6.4.0
 MarkupSafe==3.0.4

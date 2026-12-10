@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}People Directory — {{ app_name }}{% endblock %}
+{% block page_title %}PEOPLE DIRECTORY{% endblock %}
+{% block page_sub %}TEAM · DEPARTMENTS · SKILLS · PROFILES{% endblock %}
+{% block back_url %}/{% endblock %}
+
+{% block content %}
+<div class="sz-toolbar" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+  <form method="get" action="/people" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <label for="people-search" class="sz-sr-only">Search people</label>
+    <input class="br-input" id="people-search" name="q" value="{{ q_filter }}" placeholder="Search name, code…" style="min-width:220px;">
+    <label for="people-dept" class="sz-sr-only">Department</label>
+    <select class="br-select" id="people-dept" name="department_id">
+      <option value="">All Departments</option>
+      {% for d in departments %}
+      <option value="{{ d.id }}" {% if dept_filter == d.id %}selected{% endif %}>{{ d.name }}</option>
+      {% endfor %}
+    </select>
+    <button class="br-btn" type="submit">Filter</button>
+  </form>
+  {% if can_manage_depts %}
+  <button class="br-btn br-btn-primary" type="button" data-modal-open="dept-modal">+ Department</button>
+  {% endif %}
+</div>
+
+<div class="sz-grid-3" style="gap:14px;">
+  {% for e in employees %}
+  <a href="/people/{{ e.id }}" class="br-card" style="text-decoration:none;color:inherit;display:flex;align-items:center;gap:14px;padding:16px;">
+    {% if e.avatar_sha256 %}
+    <img src="/people/avatars/{{ e.avatar_sha256 }}.webp" alt="{{ e.display_name or e.full_name }}" width="48" height="48" style="border-radius:50%;object-fit:cover;border:1px solid var(--border-subtle);flex-shrink:0;">
+    {% else %}
+    <div style="width:48px;height:48px;border-radius:50%;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:grid;place-items:center;font-weight:700;color:var(--brand-yellow);flex-shrink:0;">
+      {{ (e.display_name or e.full_name)[:2].upper() }}
+    </div>
+    {% endif %}
+    <div style="min-width:0;flex:1;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <strong style="font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ e.display_name or e.full_name }}</strong>
+        <span class="br-badge">{{ e.employee_code }}</span>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">{{ e.role_label or 'Team Member' }} · {{ e.dept_name }}</div>
+      <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">{{ e.employment_type }} · {{ e.attendance_mode }}{% if e.workstation_label %} · {{ e.workstation_label }}{% endif %}</div>
+    </div>
+  </a>
+  {% else %}
+  <div class="br-card sz-empty" style="grid-column:1/-1;">No matching team members found in your scope.</div>
+  {% endfor %}
+</div>
+
+{% if can_manage_depts %}
+<div class="sz-modal-backdrop" id="dept-modal">
+  <div class="sz-modal">
+    <div class="sz-modal-hdr">
+      <h3>Create Department</h3>
+      <button type="button" class="br-btn" data-modal-close="dept-modal">Close</button>
+    </div>
+    <form id="dept-form" class="sz-form-grid">
+      <div class="sz-field" style="grid-column:1/-1;">
+        <label for="dept-name">Department Name</label>
+        <input class="br-input" id="dept-name" name="name" required minlength="2" maxlength="60">
+      </div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="br-btn" data-modal-close="dept-modal">Cancel</button>
+        <button type="submit" class="br-btn br-btn-primary">Create</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script nonce="{{ csp_nonce }}">
+document.addEventListener('DOMContentLoaded', function () {
+  var df = document.getElementById('dept-form');
+  if (df) {
+    df.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var name = document.getElementById('dept-name').value.trim();
+      window.szFetch('/people/api/departments', {
+        method: 'POST',
+        body: JSON.stringify({ name: name })
+      }).then(function (r) {
+        if (r.ok) location.reload();
+        else r.json().then(function (d) { window.szToast(d.error || 'Failed', 'error'); });
+      });
+    });
+  }
+});
+</script>
+{% endblock %}

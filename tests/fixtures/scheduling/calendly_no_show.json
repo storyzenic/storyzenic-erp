@@ -1,0 +1,12 @@
+{
+  "event": "invitee_no_show.created",
+  "created_at": "2026-10-22T11:40:00.000000Z",
+  "payload": {
+    "uri": "https://api.calendly.com/invitee_no_shows/ns-1002",
+    "invitee": "https://api.calendly.com/scheduled_events/evt-cal-1002/invitees/inv-1002",
+    "email": "maya@northstarstudios.io",
+    "scheduled_event": {
+      "uri": "https://api.calendly.com/scheduled_events/evt-cal-1002"
+    }
+  }
+}

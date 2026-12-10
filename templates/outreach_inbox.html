@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}{% if is_crm_v3 %}Replies — {{ app_name }}{% else %}Outreach Unibox — {{ app_name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_crm_v3 %}REPLIES{% else %}OUTREACH UNIBOX{% endif %}{% endblock %}
+{% block page_sub %}UNIFIED EMAIL THREADS · NEEDS REPLY FIRST{% endblock %}
+{% block back_url %}/outreach{% endblock %}
+
+{% block content %}
+<style nonce="{{ csp_nonce }}">
+.sz-unibox-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { .sz-unibox-grid { grid-template-columns: 1fr; } }
+</style>
+
+<div id="sz-c3-inbox-root" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+  <form method="get" action="/outreach/inbox" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <select name="category" class="br-input" aria-label="Filter thread category">
+      <option value="">All categories</option>
+      {% for cat in ('interested', 'objection', 'ooo', 'unsubscribe', 'bounce', 'other') %}
+      <option value="{{ cat }}" {{ 'selected' if category == cat }}>{{ cat|upper }}</option>
+      {% endfor %}
+    </select>
+    <label style="display:flex;align-items:center;gap:5px;font-size:12px;">
+      <input type="checkbox" name="all" value="1" {{ 'checked' if view_all }}> Show all mailboxes
+    </label>
+    <button type="submit" class="br-btn">Filter</button>
+    <a href="/outreach" class="br-btn">{{ 'Sequences & Queue' if is_crm_v3 else 'Draft Queue' }}</a>
+  </form>
+</div>
+
+<div class="sz-unibox-grid">
+  <div class="br-card" style="display:flex;flex-direction:column;gap:8px;">
+    {% for th in threads %}
+    <a href="/outreach/inbox?thread_id={{ th.id }}{{ '&all=1' if view_all }}" style="display:block;padding:8px 10px;border-radius:8px;border:1px solid {{ 'var(--accent)' if selected_thread and th.id == selected_thread.id else 'var(--border)' }};background:var(--surface-2);text-decoration:none;color:var(--text-primary);">
+      <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+        <strong style="font-size:13px;">{{ th.subject or '(no subject)' }}</strong>
+        {% if th.needs_reply %}<span class="br-badge warn">Needs reply</span>{% endif %}
+      </div>
+      <div style="font-size:11px;color:var(--text-secondary);margin-top:3px;">
+        {{ th.person_name or th.lead_name or th.mailbox_email }}
+        {% if th.category %} · <span class="br-badge">{{ th.category }}</span>{% endif %}
+      </div>
+      {% if th.last_snippet %}
+      <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ th.last_snippet }}</div>
+      {% endif %}
+    </a>
+    {% else %}
+    <p style="margin:0;color:var(--text-secondary);font-size:13px;">No threads found.</p>
+    {% endfor %}
+  </div>
+
+  <div class="br-card">
+    {% if selected_thread %}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+      <div>
+        <h2 style="margin:0;font-size:16px;">{{ selected_thread.subject or '(no subject)' }}</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Category: {{ selected_thread.category or 'uncategorized' }} ({{ selected_thread.category_source or 'none' }})</div>
+      </div>
+      {% if can('outreach', 'edit') %}
+      <div style="display:flex;gap:6px;align-items:center;">
+        <label for="cat-select" style="font-size:12px;">Categorize:</label>
+        <select id="cat-select" class="br-input">
+          {% for cat in ('interested', 'objection', 'ooo', 'unsubscribe', 'bounce', 'other') %}
+          <option value="{{ cat }}" {{ 'selected' if selected_thread.category == cat }}>{{ cat }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" class="br-btn" id="save-cat-btn">Apply</button>
+      </div>
+      {% endif %}
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+      {% for m in messages %}
+      <div style="padding:10px;border-radius:8px;background:var(--surface-2);">
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary);margin-bottom:4px;">
+          <strong>{{ m.direction|upper }} · {{ m.from_email }}</strong>
+          <span style="font-family:var(--font-mono);">{{ m.sent_at.strftime('%Y-%m-%d %H:%M') if m.sent_at else '' }}</span>
+        </div>
+        <div style="font-size:13px;white-space:pre-wrap;">{{ m.body_text or m.snippet }}</div>
+      </div>
+      {% endfor %}
+    </div>
+
+    {% if can('outreach', 'create') %}
+    <form id="thread-reply-form" style="display:flex;flex-direction:column;gap:8px;">
+      <label for="reply-body-in" style="font-size:12px;">Draft Reply (creates pending_review draft)</label>
+      <textarea id="reply-body-in" rows="4" class="br-input" required placeholder="Write your reply..."></textarea>
+      <div>
+        <button type="submit" class="br-btn br-btn-primary">Create Reply Draft for Review</button>
+      </div>
+    </form>
+    {% endif %}
+    {% else %}
+    <p style="margin:0;color:var(--text-secondary);font-size:13px;">Select a thread to view messages or draft a reply.</p>
+    {% endif %}
+  </div>
+</div>
+
+{% if selected_thread %}
+<script nonce="{{ csp_nonce }}">
+var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+var csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : '';
+var catBtn = document.getElementById('save-cat-btn');
+if (catBtn) {
+  catBtn.addEventListener('click', function () {
+    fetch('/outreach/api/threads/{{ selected_thread.id }}/categorize', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({category: document.getElementById('cat-select').value})
+    }).then(function (r) { if (r.ok) window.location.reload(); });
+  });
+}
+var rf = document.getElementById('thread-reply-form');
+if (rf) {
+  rf.addEventListener('submit', function (e) {
+    e.preventDefault();
+    fetch('/outreach/api/threads/{{ selected_thread.id }}/reply', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken},
+      body: JSON.stringify({body_text: document.getElementById('reply-body-in').value})
+    }).then(function (r) { if (r.ok) window.location.href = '/outreach'; });
+  });
+}
+</script>
+{% endif %}
+{% endblock %}
