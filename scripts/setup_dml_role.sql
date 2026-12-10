@@ -48,8 +48,9 @@ SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_ro
 -- whose `last_assigned_user_id` the worker and the website intake update, Phase 1 052-054 tables `work_statuses`,
 -- `status_transition_rules`, `tags`, `deliverable_tags`, `internal_task_tags`, `work_types`, `subtask_types`,
 -- `timesheet_weeks`, `employee_capacity`, `capacity_overrides`, Phase 2 055 tables `point_awards`,
--- `point_award_events`, `point_disputes`, `incentive_schemes`, `incentive_tiers`, and Phase 3 056 tables `meetings`,
--- `webhook_receipts` [pruned after 90 days by worker; non-financial], `calendar_watch_channels`). Tables guarded by
+-- `point_award_events`, `point_disputes`, `incentive_schemes`, `incentive_tiers`, Phase 3 056 tables `meetings`,
+-- `webhook_receipts` [pruned after 90 days by worker; non-financial], `calendar_watch_channels`, and Phase 4 057
+-- tables `clickup_import_runs`, `clickup_import_issues`). Tables guarded by `trg_%_no_delete` (including
 -- `trg_%_no_delete` (including `time_entries` from 048, `timesheet_weeks` from 054, and `point_awards` /
 -- `point_award_events` / `point_disputes` from 055) have DELETE/TRUNCATE revoked below.
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', :'app_role') \gexec

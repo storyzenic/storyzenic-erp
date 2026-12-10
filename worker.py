@@ -25,6 +25,7 @@ from app.approvals import expire_stale_approvals
 from app.audit import push_notification
 from app.automation_engine import process_pending_automation_runs, run_automation_time_triggers, trigger_automations
 from app.blueprints.attendance import DeviceBusyError, _business_tz, _get_employee_shift, _shift_local_bounds, business_today, recompute_attendance_day
+from app.clickup_import import run_clickup_drift_report
 from app.clickup_sync import run_clickup_reconcile
 from app.crm_service import run_lead_scoring, run_youtube_metrics_refresh, scan_crm_dedupe_candidates
 from app.db import db_cursor, get_pool, query_all, query_one
@@ -911,6 +912,7 @@ def run_once() -> "TickResult | bool":
         auto_q = step("automation_outbox", process_pending_automation_runs)
         int_outbox = step("integration_outbox", process_queued_integration_events)
         cu_rec = step("clickup_reconcile", run_clickup_reconcile)
+        cu_drift = step("clickup_drift_report", run_clickup_drift_report)
         g_roll = step("goal_rollups", run_goal_rollups)
         l_score = step("lead_scoring", run_lead_scoring)
         crm_dedupe = step("crm_dedupe_scan", scan_crm_dedupe_candidates)
@@ -931,8 +933,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, auto_time=%s, cu_rec=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, auto_time, cu_rec, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, auto_time=%s, cu_rec=%s, cu_drift=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, auto_time, cu_rec, cu_drift, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

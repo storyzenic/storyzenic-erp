@@ -172,29 +172,34 @@ def test_worker_running_timer_nudges_19_and_21_dhaka(app):
 
     with app.app_context():
         from app.db import db_cursor, query_all
+        from app.utils import today_dhaka
         from app.work_service import DHAKA, run_running_timer_nudges, start_timer
 
+        today_d = today_dhaka()
         with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE time_entries SET ended_at = NOW(), status = 'voided', voided_reason = 'cleanup' WHERE employee_id = %s AND ended_at IS NULL", (ed_emp,))
+            cur.execute("UPDATE time_entries SET ended_at = started_at + INTERVAL '1 hour', status = 'voided', voided_reason = 'cleanup' WHERE employee_id = %s AND ended_at IS NULL", (ed_emp,))
             cur.execute("DELETE FROM notifications WHERE user_id = %s AND link LIKE '%%nudge=%%'", (ed_uid,))
         t = start_timer(ed_emp, ed_uid, deliverable_id=d1, note="evening cut")
         with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE time_entries SET started_at = %s WHERE id = %s", (datetime(2026, 12, 9, 10, 0, tzinfo=DHAKA), t["id"]))
+            cur.execute(
+                "UPDATE time_entries SET started_at = %s WHERE id = %s",
+                (datetime(today_d.year, today_d.month, today_d.day, 10, 0, tzinfo=DHAKA), t["id"]),
+            )
 
         # 18:30 Dhaka -> 0 nudges
-        assert run_running_timer_nudges(datetime(2026, 12, 9, 18, 30, tzinfo=DHAKA)) == 0
+        assert run_running_timer_nudges(datetime(today_d.year, today_d.month, today_d.day, 18, 30, tzinfo=DHAKA)) == 0
         # 19:05 Dhaka -> 1 nudge, idempotent on second run
-        assert run_running_timer_nudges(datetime(2026, 12, 9, 19, 5, tzinfo=DHAKA)) >= 1
-        assert run_running_timer_nudges(datetime(2026, 12, 9, 19, 15, tzinfo=DHAKA)) == 0
+        assert run_running_timer_nudges(datetime(today_d.year, today_d.month, today_d.day, 19, 5, tzinfo=DHAKA)) >= 1
+        assert run_running_timer_nudges(datetime(today_d.year, today_d.month, today_d.day, 19, 15, tzinfo=DHAKA)) == 0
         # 21:05 Dhaka -> 1 more nudge, idempotent on second run
-        assert run_running_timer_nudges(datetime(2026, 12, 9, 21, 5, tzinfo=DHAKA)) >= 1
-        assert run_running_timer_nudges(datetime(2026, 12, 9, 21, 15, tzinfo=DHAKA)) == 0
+        assert run_running_timer_nudges(datetime(today_d.year, today_d.month, today_d.day, 21, 5, tzinfo=DHAKA)) >= 1
+        assert run_running_timer_nudges(datetime(today_d.year, today_d.month, today_d.day, 21, 15, tzinfo=DHAKA)) == 0
 
-        notifs = query_all("SELECT body, link FROM notifications WHERE user_id = %s AND link LIKE %s ORDER BY id", (ed_uid, f"/time?timer={t['id']}&nudge=2026-12-09-%"))
+        notifs = query_all("SELECT body, link FROM notifications WHERE user_id = %s AND link LIKE %s ORDER BY id", (ed_uid, f"/time?timer={t['id']}&nudge={today_d.isoformat()}-%"))
         assert len(notifs) == 2
         assert "overtime" in notifs[0]["body"].lower()
         with db_cursor(commit=True) as cur:
-            cur.execute("UPDATE time_entries SET ended_at = NOW(), status = 'voided', voided_reason = 'test cleanup' WHERE id = %s AND ended_at IS NULL", (t["id"],))
+            cur.execute("UPDATE time_entries SET ended_at = started_at + INTERVAL '1 hour', status = 'voided', voided_reason = 'test cleanup' WHERE id = %s AND ended_at IS NULL", (t["id"],))
 
 
 def test_time_week_team_reports_edit_void_replace_and_timesheets(app, client):

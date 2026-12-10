@@ -130,6 +130,13 @@ def integrations_home():
     if not app_base:
         app_base = request.url_root.rstrip("/")
     calendly_conn = next((c for c in connections if c.get("provider") == "calendly"), None)
+    clickup_conn = next((c for c in connections if c.get("provider") == "clickup"), None)
+    clickup_bindings = query_all(
+        "SELECT id, clickup_list_id, project_id, direction, conflict_policy, is_enabled, last_full_sync_at, created_at FROM clickup_list_bindings ORDER BY id DESC"
+    )
+    from app.clickup_import import list_import_overview
+
+    clickup_import = list_import_overview(limit=15)
     return render_template(
         "integrations.html",
         connections=connections,
@@ -147,6 +154,9 @@ def integrations_home():
         calendly_conn=calendly_conn,
         calendly_webhook_url=f"{app_base}/api/v1/webhooks/calendly",
         calendly_webhooks_enabled=calendly_webhooks_enabled(),
+        clickup_conn=clickup_conn,
+        clickup_bindings=clickup_bindings,
+        clickup_import=clickup_import,
     )
 
 
@@ -1195,6 +1205,189 @@ def api_update_clickup_binding(binding_id: int):
         b = cur.fetchone()
     log_audit("clickup_binding_updated", "clickup_list_binding", binding_id, new_data={"is_enabled": b["is_enabled"]})
     return jsonify({"ok": True, "binding": b})
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: ClickUp Importer & Retirement (Steps A-F)
+# ---------------------------------------------------------------------------
+@integrations_bp.route("/integrations/api/clickup/import/runs", methods=["GET"])
+@require_module("integrations", "view")
+def api_clickup_import_runs():
+    from app.clickup_import import list_import_overview
+
+    limit = bounded_int(request.args.get("limit"), 1, 100, default=20)
+    return jsonify({"ok": True, **list_import_overview(limit=limit)})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/runs/<int:run_id>", methods=["GET"])
+@require_module("integrations", "view")
+def api_clickup_import_run_detail(run_id: int):
+    run = query_one("SELECT * FROM clickup_import_runs WHERE id = %s", (run_id,))
+    if not run:
+        return jsonify({"error": "Import run not found"}), 404
+    issues = query_all("SELECT * FROM clickup_import_issues WHERE run_id = %s ORDER BY id", (run_id,))
+    return jsonify({"ok": True, "run": run, "issues": issues})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/inventory", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_inventory():
+    from app.clickup_import import ClickUpRateLimitError, get_clickup_client, run_inventory
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode. Enable live ClickUp credentials in Integrations Hub first."}), 409
+    ws_id = clean_text(data.get("workspace_id"), 60, keep_newlines=False) or None
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    try:
+        res = run_inventory(client, workspace_id=ws_id, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    except ClickUpRateLimitError as exc:
+        return jsonify({"ok": False, "error": str(exc), "retry_after": exc.retry_after}), 429
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/mapping", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_mapping():
+    from app.clickup_import import build_mapping_proposal
+
+    data = get_json_object()
+    inv_run_id = bounded_int(data.get("inventory_run_id"), 1, 10_000_000, default=None) if data.get("inventory_run_id") else None
+    if inv_run_id is not None:
+        row = query_one("SELECT id, binding_id, mapping_json FROM clickup_import_runs WHERE id = %s AND phase = 'A'", (inv_run_id,))
+    else:
+        row = query_one("SELECT id, binding_id, mapping_json FROM clickup_import_runs WHERE phase = 'A' ORDER BY id DESC LIMIT 1")
+    if not row:
+        return jsonify({"error": "Run Step A (Inventory) before generating a mapping"}), 400
+    inventory = (row.get("mapping_json") or {}).get("inventory") or {}
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=row.get("binding_id")) if data.get("binding_id") else row.get("binding_id")
+    default_pid = bounded_int(data.get("default_project_id"), 1, 10_000_000, default=None) if data.get("default_project_id") else None
+    default_wt = clean_text(data.get("default_work_type_key") or "long_form", 40, keep_newlines=False)
+    res = build_mapping_proposal(
+        inventory,
+        binding_id=binding_id,
+        actor_user_id=g.current_user["id"],
+        default_project_id=default_pid,
+        default_work_type_key=default_wt,
+    )
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/runs/<int:run_id>/approve-mapping", methods=["POST"])
+@require_module("integrations", "manage_settings")
+def api_clickup_import_approve_mapping(run_id: int):
+    from app.clickup_import import approve_mapping
+
+    data = get_json_object()
+    res = approve_mapping(run_id, data, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        code = 404 if res.get("code") == "not_found" else 400
+        return jsonify(res), code
+    return jsonify(res)
+
+
+@integrations_bp.route("/integrations/api/clickup/import/dry-run", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_dry_run():
+    from app.clickup_import import ClickUpRateLimitError, get_clickup_client, run_dry_run
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    if not list_id and binding_id:
+        b = query_one("SELECT clickup_list_id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+        list_id = b["clickup_list_id"] if b else ""
+    if not list_id:
+        return jsonify({"error": "clickup_list_id or binding_id is required"}), 400
+    map_run_id = bounded_int(data.get("mapping_run_id"), 1, 10_000_000, default=None) if data.get("mapping_run_id") else None
+    mapping = as_dict(data.get("mapping"))
+    if not mapping:
+        m_row = query_one("SELECT mapping_json FROM clickup_import_runs WHERE id = %s", (map_run_id,)) if map_run_id else query_one("SELECT mapping_json FROM clickup_import_runs WHERE phase = 'B' ORDER BY id DESC LIMIT 1")
+        mapping = (m_row or {}).get("mapping_json") or {}
+    try:
+        res = run_dry_run(client, list_id, mapping, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    except ClickUpRateLimitError as exc:
+        return jsonify({"ok": False, "error": str(exc), "retry_after": exc.retry_after}), 429
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/run", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_run():
+    from app.clickup_import import get_clickup_client, run_import
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    run_id = bounded_int(data.get("run_id"), 1, 10_000_000, default=None) if data.get("run_id") else None
+    list_id = clean_text(data.get("clickup_list_id"), 40, keep_newlines=False)
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    if run_id and not binding_id:
+        r_row = query_one("SELECT binding_id FROM clickup_import_runs WHERE id = %s", (run_id,))
+        binding_id = r_row.get("binding_id") if r_row else None
+    if not list_id and binding_id:
+        b = query_one("SELECT clickup_list_id FROM clickup_list_bindings WHERE id = %s", (binding_id,))
+        list_id = b["clickup_list_id"] if b else ""
+    if not list_id:
+        return jsonify({"error": "clickup_list_id or binding_id is required"}), 400
+    mapping = as_dict(data.get("mapping"))
+    if not mapping and not run_id:
+        m_row = query_one("SELECT mapping_json FROM clickup_import_runs WHERE phase = 'B' ORDER BY id DESC LIMIT 1")
+        mapping = (m_row or {}).get("mapping_json") or {}
+    res = run_import(client, list_id, mapping or None, run_id=run_id, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    if res.get("paused_rate_limit"):
+        return jsonify(res), 429
+    if not res.get("ok"):
+        return jsonify(res), 404 if res.get("code") == "not_found" else 400
+    return jsonify(res), 201
+
+
+@integrations_bp.route("/integrations/api/clickup/import/drift-report", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_drift_report():
+    from app.clickup_import import get_clickup_client, run_clickup_drift_report
+
+    data = get_json_object()
+    client = get_clickup_client()
+    if client is None:
+        return jsonify({"ok": False, "error": "ClickUp adapter is disabled or in sandbox mode."}), 409
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=None) if data.get("binding_id") else None
+    res = run_clickup_drift_report(client, binding_id=binding_id, actor_user_id=g.current_user["id"])
+    return jsonify({"ok": True, **res})
+
+
+@integrations_bp.route("/integrations/api/clickup/import/cutover", methods=["POST"])
+@require_module("integrations", "manage_settings")
+def api_clickup_import_cutover():
+    from app.clickup_import import get_clickup_client, run_cutover
+
+    data = get_json_object()
+    binding_id = bounded_int(data.get("binding_id"), 1, 10_000_000, default=0)
+    if not binding_id:
+        return jsonify({"error": "binding_id is required"}), 400
+    client = get_clickup_client()
+    res = run_cutover(client, binding_id, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        if res.get("paused_rate_limit"):
+            return jsonify(res), 429
+        return jsonify(res), 404 if res.get("code") == "not_found" else 400
+    return jsonify(res)
+
+
+@integrations_bp.route("/integrations/api/clickup/import/issues/<int:issue_id>/resolve", methods=["POST"])
+@require_module("integrations", "edit")
+def api_clickup_import_resolve_issue(issue_id: int):
+    from app.clickup_import import resolve_import_issue
+
+    res = resolve_import_issue(issue_id, actor_user_id=g.current_user["id"])
+    if not res.get("ok"):
+        return jsonify(res), 404
+    return jsonify(res)
 
 
 def _validate_webhook_schema(body: Any, schema: dict[str, Any]) -> str | None:

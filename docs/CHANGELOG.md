@@ -3,6 +3,16 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 4: ClickUp Importer, Parallel Drift Monitor & Retirement (Steps A-F)
+
+Migration `057_clickup_import.sql`; decision `ADR-048`. The ClickUp external adapter remains disabled/sandboxed by default with zero external HTTP calls unless explicitly enabled with live encrypted credentials.
+
+### Added
+- **Schema (`057_clickup_import.sql`, `scripts/setup_dml_role.sql`, `docs/MIGRATION_GUIDE.md`):** Extended `external_object_links.entity_kind` CHECK with `'subtask'`, `'checklist_item'`, `'comment'`, and `'time_entry'`; created `clickup_import_runs` (`status`, `phase` `A`–`F`, `cursor_json`, `counts_json`, `mapping_json`) and `clickup_import_issues` with `NOT VALID` -> `VALIDATE` constraints.
+- **Importer, Pacer & Drift Report (`app/clickup_import.py`, `worker.py`):** Implemented Steps A–F (`run_inventory`, `build_mapping_proposal`/`approve_mapping`, `run_dry_run`, resumable idempotent `run_import` with `include_closed=true`, subtasks, checklists, 25/page comments, time entries, `is_valid_external_link` links-only attachments, `"imported from ClickUp"` activity rows, `cursor_json` resume after HTTP 429, and `ClickUpRatePacer` strictly `< 80` req/min), worker `clickup_drift_report` (`run_clickup_drift_report`) notifying My Inbox on status mismatches and missing tasks, and `run_cutover` (final delta + binding retirement + 5-day zero-drift readiness check).
+- **Endpoints & UI (`app/blueprints/integrations.py`, `templates/integrations.html`):** Added RBAC + CSRF protected `/integrations/api/clickup/import/*` endpoints (`inventory`, `mapping`, `runs/<id>/approve-mapping`, `dry-run`, `run`, `drift-report`, `cutover`, `issues/<id>/resolve`, `runs`) and CSP-clean ClickUp Retirement panel in Integrations Hub (`script-src-attr 'none'`).
+- **Offline Fixtures, Tests & SOPs (`tests/fixtures/clickup/`, `tests/test_v3_phase4_*.py`, `docs/sop/{en,bn}/13-clickup-import-retirement.md`):** Recorded offline ClickUp fixtures, migration + DML role tests, end-to-end Steps A–F / 429 resume / pacing / drift / CSP tests, and dual-language EN/BN ClickUp import and retirement SOPs.
+
 ## [Unreleased] - ERP v3 Phase 3: Calendly webhooks, Google Calendar two-way sync, Meetings & Get-a-call (behind `CALENDLY_WEBHOOKS`, default `off`)
 
 Migration `056_scheduling.sql`; decision `ADR-047`. With `CALENDLY_WEBHOOKS=off` (default), `/api/v1/webhooks/calendly` returns `404` and external adapters perform zero outbound HTTP calls.
