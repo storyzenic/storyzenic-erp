@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from app.audit import log_audit
 from app.db import db_cursor, query_all, query_one
 from app.gamification import (
-    get_employee_confirmed_uncounted_incentive,
+    get_employee_month_points_for_payroll,
     is_gamification_payroll_enabled,
     mark_awards_counted_in_run,
 )
@@ -360,7 +360,9 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
         )
         od_rows = cur.fetchall()
 
-        points_incentive = get_employee_confirmed_uncounted_incentive(cur, eid, month_end) if is_gamification_payroll_enabled() else None
+        month_points = get_employee_month_points_for_payroll(cur, eid, month_key) if is_gamification_payroll_enabled() else None
+        points_incentive = month_points["incentive"] if month_points else None
+        points_award_ids: list[int] = month_points["award_ids"] if month_points else []
 
         needs_salary_rate = bool(ot_rows or od_rows or accrued_penalties or reversal_penalties)
         if prof is None:
@@ -406,6 +408,7 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
             "ot": [[o["id"], o["approved_minutes"], str(o["multiplier"])] for o in ot_rows],
             "od": [[o["id"], str(o["day_fraction"]), o["verification"], str(o["lunch_amount_bdt"])] for o in od_rows],
             "pi": [[i["id"], i["source_type"], str(i["amount_bdt"])] for i in pay_items],
+            "pts_ids": points_award_ids,
             "pts_inc": {
                 "award_ids": points_incentive["award_ids"],
                 "total_points": str(points_incentive["total_points"]),
@@ -628,6 +631,7 @@ def compute_month_plan(cur: Any, month_key: str) -> dict[str, Any]:
             "ot_rows": ot_rows,
             "od_rows": od_rows,
             "points_incentive": points_incentive,
+            "points_award_ids": points_award_ids,
         })
 
     if not emp_bundles and not any(w.get("blocking") for w in warnings):
@@ -939,7 +943,10 @@ def finalize_verified_run(
                 """,
                 (actor_id, run_id, bundle["employee"]["id"]),
             )
-            mark_awards_counted_in_run(cur, pinc["award_ids"], run_id, run["month_key"], actor_id)
+        # Stamp every considered award of the month, sub-tier included, so points never roll over (D5, ADR-051).
+        considered_ids = bundle.get("points_award_ids") or (pinc["award_ids"] if pinc else [])
+        if considered_ids:
+            mark_awards_counted_in_run(cur, considered_ids, run_id, run["month_key"], actor_id)
     hook(3)
 
     # Step 4: Insert immutable payslips rows

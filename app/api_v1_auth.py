@@ -112,7 +112,10 @@ def sign_access_token(
     device_id: str = "",
     mfa_verified: bool = False,
     ttl_seconds: int | None = None,
+    auth_ts: int | None = None,
 ) -> tuple[str, int]:
+    """Sign an access token. `auth` is the time of the password (+MFA) login that started the token family:
+    a refresh renews `iat` but never `auth`, so step-up recency cannot be refreshed (ADR-051)."""
     now_ts = int(time.time())
     ttl = ttl_seconds if ttl_seconds is not None else _access_ttl_seconds()
     claims = {
@@ -121,6 +124,7 @@ def sign_access_token(
         "sv": int(session_version),
         "did": device_id,
         "mfa": bool(mfa_verified),
+        "auth": int(auth_ts if auth_ts is not None else now_ts),
         "iat": now_ts,
         "exp": now_ts + ttl,
         "jti": secrets.token_hex(12),
@@ -198,12 +202,19 @@ def verify_api_v1_access_token(raw_token: str) -> tuple[dict[str, Any] | None, d
 
 
 def bearer_step_up_ok(user: dict[str, Any], max_age_minutes: float) -> bool:
-    """Check step-up recency and MFA proof for a Bearer-authenticated request."""
+    """Check step-up recency and MFA proof for a Bearer-authenticated request.
+
+    Recency is measured from the original login (`auth` claim), never from a refreshed `iat`, so a refresh token
+    alone cannot satisfy step-up; the caller must sign in again with password (+ TOTP) (ADR-051).
+    """
     claims = getattr(g, "api_v1_token_claims", None)
     if not isinstance(claims, dict):
         return False
-    iat = int(claims.get("iat") or 0)
-    if (int(time.time()) - iat) > int(max_age_minutes * 60):
+    try:
+        auth_ts = int(claims.get("auth") or 0)
+    except (TypeError, ValueError):
+        return False
+    if auth_ts <= 0 or (int(time.time()) - auth_ts) > int(max_age_minutes * 60):
         return False
     if user.get("totp_enabled") and not claims.get("mfa"):
         return False
@@ -398,13 +409,18 @@ def issue_api_v1_tokens(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
                 """,
                 (user["id"], device_id, platform, device_name, push_enc or "", now_utc),
             )
+        cur.execute("SELECT session_version FROM users WHERE id = %s", (user["id"],))
+        issued_sv = int((cur.fetchone() or {}).get("session_version") or 1)
         cur.execute(
             """
-            INSERT INTO api_refresh_tokens (user_id, device_id, token_hash, expires_at, last_used_at)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO api_refresh_tokens (
+                user_id, device_id, token_hash, expires_at, last_used_at,
+                session_version, mfa_verified, auth_at, family_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (user["id"], device_id, refresh_hash, refresh_exp, now_utc),
+            (user["id"], device_id, refresh_hash, refresh_exp, now_utc, issued_sv, mfa_verified, now_utc, secrets.token_hex(16)),
         )
         tok_row = cur.fetchone()
         log_audit(
@@ -419,9 +435,10 @@ def issue_api_v1_tokens(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
 
     access_token, ttl = sign_access_token(
         user["id"],
-        int(user.get("session_version") or 1),
+        issued_sv,
         device_id=device_id,
         mfa_verified=mfa_verified,
+        auth_ts=int(now_utc.timestamp()),
     )
     return {
         "ok": True,
@@ -456,7 +473,8 @@ def refresh_api_v1_tokens(raw_refresh: str) -> tuple[dict[str, Any], int]:
         cur.execute(
             """
             SELECT rt.*, u.email, u.full_name, u.status AS user_status, u.force_pw_change,
-                   u.session_version, u.totp_enabled, r.code AS role_code, r.archived_at AS role_archived_at
+                   u.session_version AS current_session_version, u.totp_enabled,
+                   r.code AS role_code, r.archived_at AS role_archived_at
             FROM api_refresh_tokens rt
             JOIN users u ON u.id = rt.user_id
             LEFT JOIN roles r ON r.id = u.role_id
@@ -466,10 +484,33 @@ def refresh_api_v1_tokens(raw_refresh: str) -> tuple[dict[str, Any], int]:
             (tok_hash,),
         )
         rt = cur.fetchone()
-        if not rt or rt.get("revoked_at") is not None or rt["expires_at"] <= now_utc:
-            return {"error": {"code": "invalid_refresh_token", "message": "Refresh token is invalid, expired, or revoked.", "fields": {}}}, 401
+        invalid = {"error": {"code": "invalid_refresh_token", "message": "Refresh token is invalid, expired, or revoked.", "fields": {}}}
+        if not rt:
+            return invalid, 401
+        if rt.get("revoked_at") is not None:
+            if rt.get("replaced_by_id") is not None and rt.get("family_id"):
+                # A rotated token came back: someone holds a copy. End the whole family (ADR-051).
+                cur.execute(
+                    "UPDATE api_refresh_tokens SET revoked_at = %s WHERE family_id = %s AND revoked_at IS NULL",
+                    (now_utc, rt["family_id"]),
+                )
+                log_audit(
+                    "api_v1_refresh_reuse_detected",
+                    "api_refresh_token",
+                    rt["id"],
+                    actor_id=rt["user_id"],
+                    actor_email=rt["email"],
+                    new_data={"family_revoked": cur.rowcount or 0, "device_id": rt.get("device_id") or ""},
+                    cur=cur,
+                )
+            return invalid, 401
+        if rt["expires_at"] <= now_utc:
+            return invalid, 401
         if rt["user_status"] != "active" or rt.get("force_pw_change") or rt.get("role_archived_at") is not None:
             return {"error": {"code": "user_inactive", "message": "Account is not eligible for token refresh.", "fields": {}}}, 401
+        if rt.get("session_version") is None or int(rt["session_version"]) != int(rt.get("current_session_version") or 1):
+            cur.execute("UPDATE api_refresh_tokens SET revoked_at = %s WHERE id = %s", (now_utc, rt["id"]))
+            return {"error": {"code": "session_revoked", "message": "Sign in again: the account's sessions were revoked.", "fields": {}}}, 401
 
         dev_id = str(rt.get("device_id") or "").strip()
         if dev_id:
@@ -479,16 +520,24 @@ def refresh_api_v1_tokens(raw_refresh: str) -> tuple[dict[str, Any], int]:
                 return {"error": {"code": "device_revoked", "message": "Device has been revoked.", "fields": {}}}, 401
             cur.execute("UPDATE api_devices SET last_seen_at = %s WHERE id = %s", (now_utc, dev["id"]))
 
-        cur.execute("UPDATE api_refresh_tokens SET revoked_at = %s, last_used_at = %s WHERE id = %s", (now_utc, now_utc, rt["id"]))
+        auth_at = rt.get("auth_at") or rt.get("created_at") or now_utc
+        family_id = rt.get("family_id") or secrets.token_hex(16)
         cur.execute(
             """
-            INSERT INTO api_refresh_tokens (user_id, device_id, token_hash, expires_at, last_used_at)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO api_refresh_tokens (
+                user_id, device_id, token_hash, expires_at, last_used_at,
+                session_version, mfa_verified, auth_at, family_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (rt["user_id"], dev_id, new_hash, new_exp, now_utc),
+            (rt["user_id"], dev_id, new_hash, new_exp, now_utc, int(rt["session_version"]), bool(rt.get("mfa_verified")), auth_at, family_id),
         )
         new_row = cur.fetchone()
+        cur.execute(
+            "UPDATE api_refresh_tokens SET revoked_at = %s, last_used_at = %s, replaced_by_id = %s WHERE id = %s",
+            (now_utc, now_utc, new_row["id"], rt["id"]),
+        )
         log_audit(
             "api_v1_token_refreshed",
             "api_refresh_token",
@@ -501,9 +550,10 @@ def refresh_api_v1_tokens(raw_refresh: str) -> tuple[dict[str, Any], int]:
 
     access_token, ttl = sign_access_token(
         rt["user_id"],
-        int(rt.get("session_version") or 1),
+        int(rt["session_version"]),
         device_id=dev_id,
-        mfa_verified=bool(rt.get("totp_enabled")),
+        mfa_verified=bool(rt.get("mfa_verified")),
+        auth_ts=int(auth_at.timestamp()),
     )
     return {
         "ok": True,

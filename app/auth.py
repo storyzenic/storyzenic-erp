@@ -286,6 +286,9 @@ def revoke_user_sessions(cur, user_id: int, keep_current: bool = False) -> None:
         )
     else:
         cur.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
+    # Every session_version bump (password change, MFA change or reset, role change, admin reset) also ends all
+    # /api/v1 refresh tokens: the web session kept by keep_current is never an API token (ADR-051).
+    cur.execute("UPDATE api_refresh_tokens SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
 
 
 def _required_mfa_designations() -> set[str]:

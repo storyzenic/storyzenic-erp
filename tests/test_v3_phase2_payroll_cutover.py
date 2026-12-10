@@ -109,10 +109,11 @@ def test_rakib_march_worked_example_payroll_on_vs_shadow_pdf_and_void(app, clien
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
-                INSERT INTO point_awards (employee_id, source_kind, source_id, work_type_key, points, state, delivered_at, confirmed_at)
+                INSERT INTO point_awards (employee_id, source_kind, source_id, work_type_key, points, state, delivered_at, confirmed_at,
+                                          created_engine_mode, confirmed_engine_mode)
                 VALUES
-                    (%s, 'adjustment', 910001, 'adjustment', 42.00, 'confirmed', '2034-03-15T10:00:00Z', '2034-03-20T10:00:00Z'),
-                    (%s, 'adjustment', 910002, 'adjustment', 6.00,  'confirmed', '2034-03-31T10:00:00Z', '2034-04-02T10:00:00Z')
+                    (%s, 'adjustment', 910001, 'adjustment', 42.00, 'confirmed', '2034-03-15T10:00:00Z', '2034-03-20T10:00:00Z', 'on', 'on'),
+                    (%s, 'adjustment', 910002, 'adjustment', 6.00,  'confirmed', '2034-03-31T10:00:00Z', '2034-04-02T10:00:00Z', 'on', 'on')
                 """,
                 (ed1_id, ed1_id),
             )

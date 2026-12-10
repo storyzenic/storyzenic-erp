@@ -3,6 +3,20 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Audit Remediation (High findings)
+
+Migrations `059_points_engine_mode.sql`, `060_api_token_hardening.sql`; decision `ADR-051`.
+
+### Security
+- **Payroll points (H1):** the points incentive counts only one payroll month, stamps sub-tier awards so they never roll over, and never pays awards created or confirmed while `GAMIFICATION_ENGINE=shadow`. Leaderboard and profile totals match payroll in `on` mode.
+- **`/api/v1` refresh (H2):** refresh tokens are bound to `session_version` and revoked by every session revocation; a replayed rotated token revokes its family and is audited; the `mfa` claim comes only from the original login.
+- **Bearer step-up (H3):** approval decisions over Bearer need a fresh login; a refreshed token no longer counts as recent authentication.
+- **CEO report (H4):** the finance block is removed server-side for callers without `accounting.view`.
+
+### Upgrade notes
+- Native clients holding refresh tokens issued before 060 must sign in again.
+- Points earned before 059, or in shadow mode, are never paid. This is the owner decision recorded in ADR-051.
+
 ## [Unreleased] - ERP v3 Phase 6: Mobile 375px Polish, Static-Only PWA Shell & `/api/v1` Native Readiness
 
 Migration `058_ux_api.sql`; decision `ADR-050`. Preserves v2/v3 feature-flag parity while enabling 375 px mobile ergonomics, installable static-shell PWA, and `/api/v1/*` JSON endpoints.

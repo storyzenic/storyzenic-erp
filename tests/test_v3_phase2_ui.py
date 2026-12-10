@@ -25,11 +25,12 @@ def test_leaderboard_strips_bdt_and_fault_counts_for_non_payroll_viewers(app, cl
         ed2_id = conn.execute("SELECT id FROM employees WHERE employee_code = 'SZ-005'").fetchone()[0]
         conn.execute(
             """
-            INSERT INTO point_awards (employee_id, source_kind, source_id, work_type_key, points, state, delivered_at, confirmed_at)
+            INSERT INTO point_awards (employee_id, source_kind, source_id, work_type_key, points, state, delivered_at, confirmed_at,
+                                      created_engine_mode, confirmed_engine_mode)
             VALUES
-                (%s, 'adjustment', 920001, 'adjustment', 45.00, 'confirmed', '2034-05-05T10:00:00Z', '2034-05-05T10:00:00Z'),
-                (%s, 'adjustment', 920002, 'adjustment', 85.00, 'confirmed', '2034-05-06T10:00:00Z', '2034-05-06T10:00:00Z'),
-                (%s, 'adjustment', 920003, 'adjustment', 6.00,  'forfeited', '2034-05-07T10:00:00Z', NULL)
+                (%s, 'adjustment', 920001, 'adjustment', 45.00, 'confirmed', '2034-05-05T10:00:00Z', '2034-05-05T10:00:00Z', 'on', 'on'),
+                (%s, 'adjustment', 920002, 'adjustment', 85.00, 'confirmed', '2034-05-06T10:00:00Z', '2034-05-06T10:00:00Z', 'on', 'on'),
+                (%s, 'adjustment', 920003, 'adjustment', 6.00,  'forfeited', '2034-05-07T10:00:00Z', NULL, 'on', NULL)
             """,
             (ed1_id, ed2_id, ed2_id),
         )

@@ -426,7 +426,7 @@ def compute_overview_summary(user: dict, currency: str = "BDT") -> dict:
         for dl in no_next:
             needs_you.append({"kind": "deal", "title": f"Set next step: {dl['lead_name']}", "meta": f"Stage: {dl['stage']}", "href": "/crm/pipeline", "severity": "warn"})
 
-    weekly_ceo_report = get_latest_weekly_ceo_report() if show_bi else None
+    weekly_ceo_report = redact_ceo_report_for(user, get_latest_weekly_ceo_report()) if show_bi else None
 
     return {
         "currency": currency,
@@ -465,6 +465,17 @@ def overview_api_v3_summary():
     return jsonify({"ok": True, **jsonable(data)})
 
 
+def redact_ceo_report_for(user: dict | None, report: dict | None) -> dict | None:
+    """Drop the finance block server-side unless the caller holds accounting.view (ADR-049, ADR-051)."""
+    from app.permissions import decide
+
+    if not report:
+        return report
+    if user and (is_superadmin_user(user) or decide(user, "accounting", "view").allowed):
+        return report
+    return {k: v for k, v in report.items() if k != "finance"}
+
+
 @bi_bp.route("/overview/api/v3/ceo-report", methods=["GET", "POST"])
 @require_module("overview", "view")
 def overview_api_v3_ceo_report():
@@ -475,9 +486,9 @@ def overview_api_v3_ceo_report():
         return jsonify({"error": "Forbidden: requires bi.view"}), 403
     if request.method == "POST" or request.args.get("refresh") in ("1", "true"):
         rep = generate_weekly_ceo_report(actor_id=g.current_user["id"])
-        return jsonify({"ok": True, "report": rep})
+        return jsonify({"ok": True, "report": redact_ceo_report_for(g.current_user, rep)})
     rep = get_latest_weekly_ceo_report() or generate_weekly_ceo_report(actor_id=g.current_user["id"])
-    return jsonify({"ok": True, "report": rep})
+    return jsonify({"ok": True, "report": redact_ceo_report_for(g.current_user, rep)})
 
 
 @bi_bp.route("/overview")

@@ -37,6 +37,11 @@ def is_gamification_payroll_enabled() -> bool:
     return gamification_mode() == "on"
 
 
+def payable_points_only() -> bool:
+    """True when only awards created AND confirmed in 'on' mode count (shadow awards are dry-run, ADR-051)."""
+    return gamification_mode() == "on"
+
+
 def format_points(val: Decimal | int | float | str | None) -> str:
     """Format points cleanly: '62' for whole numbers, '62.5' / '62.25' when fractional."""
     try:
@@ -178,13 +183,13 @@ def _create_provisional_award(
         """
         INSERT INTO point_awards (
             employee_id, source_kind, source_id, deliverable_id, work_type_key,
-            points, state, delivered_at
+            points, state, delivered_at, created_engine_mode
         )
-        VALUES (%s, %s, %s, %s, %s, %s, 'provisional', %s)
+        VALUES (%s, %s, %s, %s, %s, %s, 'provisional', %s, %s)
         ON CONFLICT DO NOTHING
         RETURNING *
         """,
-        (employee_id, source_kind, source_id, deliverable_id, work_type_key, pts, delivered_at),
+        (employee_id, source_kind, source_id, deliverable_id, work_type_key, pts, delivered_at, gamification_mode()),
     )
     aw = cur.fetchone()
     if not aw:
@@ -476,10 +481,11 @@ def on_deliverable_completed(
         cur.execute(
             """
             UPDATE point_awards
-            SET state = 'confirmed', confirmed_at = COALESCE(confirmed_at, %s), updated_at = NOW()
+            SET state = 'confirmed', confirmed_at = COALESCE(confirmed_at, %s), confirmed_engine_mode = %s,
+                updated_at = NOW()
             WHERE id = %s AND state = 'provisional'
             """,
-            (ts, aid),
+            (ts, gamification_mode(), aid),
         )
         _insert_award_event(
             cur,
@@ -522,10 +528,11 @@ def run_gamification_auto_confirm() -> dict[str, int]:
             cur.execute(
                 """
                 UPDATE point_awards
-                SET state = 'confirmed', confirmed_at = COALESCE(confirmed_at, NOW()), updated_at = NOW()
+                SET state = 'confirmed', confirmed_at = COALESCE(confirmed_at, NOW()), confirmed_engine_mode = %s,
+                    updated_at = NOW()
                 WHERE id = %s AND state = 'provisional'
                 """,
-                (aid,),
+                (gamification_mode(), aid),
             )
             _insert_award_event(
                 cur,
@@ -568,12 +575,12 @@ def apply_approved_points_adjustment(cur: Any, approval: dict[str, Any], approve
         """
         INSERT INTO point_awards (
             employee_id, source_kind, source_id, deliverable_id, work_type_key,
-            points, state, delivered_at, confirmed_at
+            points, state, delivered_at, confirmed_at, created_engine_mode, confirmed_engine_mode
         )
-        VALUES (%s, 'adjustment', %s, NULL, 'adjustment', %s, 'confirmed', %s, %s)
+        VALUES (%s, 'adjustment', %s, NULL, 'adjustment', %s, 'confirmed', %s, %s, %s, %s)
         RETURNING id
         """,
-        (emp_id, int(approval["id"]), pts, conf_at, conf_at),
+        (emp_id, int(approval["id"]), pts, conf_at, conf_at, gamification_mode(), gamification_mode()),
     )
     aw_id = int(cur.fetchone()["id"])
     _insert_award_event(
@@ -839,10 +846,11 @@ def decide_points_dispute(dispute_id: int, decision: str, actor_user_id: int, no
                     UPDATE point_awards
                     SET state = %s,
                         confirmed_at = CASE WHEN %s = 'confirmed' THEN COALESCE(confirmed_at, NOW()) ELSE confirmed_at END,
+                        confirmed_engine_mode = CASE WHEN %s = 'confirmed' THEN %s ELSE confirmed_engine_mode END,
                         updated_at = NOW()
                     WHERE id = %s AND state = 'forfeited'
                     """,
-                    (target_state, target_state, aid),
+                    (target_state, target_state, target_state, gamification_mode(), aid),
                 )
                 _insert_award_event(
                     cur,
@@ -904,13 +912,19 @@ def decide_points_dispute(dispute_id: int, decision: str, actor_user_id: int, no
     return {"dispute": updated, "reinstated_award_ids": reinstated_ids}
 
 
-def get_employee_confirmed_uncounted_incentive(
+def get_employee_month_points_for_payroll(
     cur: Any,
     employee_id: int,
-    month_end: date,
+    month_key: str,
 ) -> dict[str, Any] | None:
-    """Compute uncounted confirmed points and tier payout for payroll month ending `month_end` (§4.3, §4.4)."""
-    cutoff_utc = datetime.combine(month_end + timedelta(days=1), time(0, 0), tzinfo=DHAKA_TZ).astimezone(UTC_TZ)
+    """Payable confirmed, uncounted points for exactly one payroll month (D5, ADR-051).
+
+    Only awards confirmed inside `month_key` (Asia/Dhaka) count, and only awards created AND confirmed while
+    GAMIFICATION_ENGINE was 'on' (shadow awards are dry-run and never pay). Every considered award is returned in
+    `award_ids` even when the total is below the first tier, so payroll stamps it and it can never roll over.
+    `incentive` is the payable tier block, or None when no tier with a positive amount is reached.
+    """
+    m_start, m_end, start_utc, end_utc = month_utc_bounds(month_key)
     cur.execute(
         """
         SELECT id, points, confirmed_at
@@ -918,30 +932,39 @@ def get_employee_confirmed_uncounted_incentive(
         WHERE employee_id = %s
           AND state = 'confirmed'
           AND counted_in_run_id IS NULL
-          AND confirmed_at IS NOT NULL
+          AND created_engine_mode = 'on'
+          AND confirmed_engine_mode = 'on'
+          AND confirmed_at >= %s
           AND confirmed_at < %s
         ORDER BY id
         """,
-        (employee_id, cutoff_utc),
+        (employee_id, start_utc, end_utc),
     )
     awards = cur.fetchall()
     if not awards:
         return None
     total_pts = _q2(sum((_q2(a["points"]) for a in awards), Decimal("0.00")))
+    out: dict[str, Any] = {
+        "employee_id": employee_id,
+        "month_key": month_key,
+        "total_points": total_pts,
+        "award_ids": [int(a["id"]) for a in awards],
+        "incentive": None,
+    }
     if total_pts <= Decimal("0.00"):
-        return None
+        return out
 
-    scheme, tiers = resolve_employee_scheme(cur, employee_id, month_end)
+    scheme, tiers = resolve_employee_scheme(cur, employee_id, m_end)
     reached, _, _ = compute_tier_for_points(tiers, total_pts)
     if not reached:
-        return None
+        return out
     amt_bdt = _q2(reached["amount_bdt"])
     if amt_bdt <= Decimal("0.00"):
-        return None
+        return out
 
     pts_s = format_points(total_pts)
     tier_min_s = format_points(reached["min_points"])
-    return {
+    out["incentive"] = {
         "employee_id": employee_id,
         "scheme_id": int(scheme["id"]) if scheme else None,
         "scheme_name": scheme["name"] if scheme else "Default",
@@ -950,10 +973,11 @@ def get_employee_confirmed_uncounted_incentive(
         "tier_min_points": _q2(reached["min_points"]),
         "total_points": total_pts,
         "amount_bdt": amt_bdt,
-        "award_ids": [int(a["id"]) for a in awards],
+        "award_ids": out["award_ids"],
         "pay_item_desc": f"Performance incentive: {pts_s} points, tier {tier_min_s}",
         "payslip_desc": f"Performance incentive ({pts_s} pts)",
     }
+    return out
 
 
 def mark_awards_counted_in_run(
@@ -1090,6 +1114,7 @@ def get_leaderboard(month_key: str, viewer: dict[str, Any] | None) -> dict[str, 
             SELECT employee_id,
                    COALESCE(SUM(points) FILTER (
                        WHERE state = 'confirmed' AND confirmed_at >= %s AND confirmed_at < %s
+                         AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))
                    ), 0) AS confirmed_pts,
                    COALESCE(SUM(points) FILTER (
                        WHERE state = 'provisional' AND delivered_at >= %s AND delivered_at < %s
@@ -1103,7 +1128,7 @@ def get_leaderboard(month_key: str, viewer: dict[str, Any] | None) -> dict[str, 
             FROM point_awards
             GROUP BY employee_id
             """,
-            (start_utc, end_utc, start_utc, end_utc, start_utc, end_utc),
+            (start_utc, end_utc, not payable_points_only(), start_utc, end_utc, start_utc, end_utc),
         )
         agg_map = {int(r["employee_id"]): r for r in cur.fetchall()}
 
@@ -1211,12 +1236,15 @@ def get_employee_points_profile(employee_id: int, viewer: dict[str, Any] | None,
         scheme, tiers = resolve_employee_scheme(cur, employee_id, m_end)
         cur.execute(
             """
-            SELECT COALESCE(SUM(points) FILTER (WHERE state = 'confirmed' AND confirmed_at >= %s AND confirmed_at < %s), 0) AS conf,
+            SELECT COALESCE(SUM(points) FILTER (
+                       WHERE state = 'confirmed' AND confirmed_at >= %s AND confirmed_at < %s
+                         AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))
+                   ), 0) AS conf,
                    COALESCE(SUM(points) FILTER (WHERE state = 'provisional' AND delivered_at >= %s AND delivered_at < %s), 0) AS prov
             FROM point_awards
             WHERE employee_id = %s
             """,
-            (start_utc, end_utc, start_utc, end_utc, employee_id),
+            (start_utc, end_utc, not payable_points_only(), start_utc, end_utc, employee_id),
         )
         cur_agg = cur.fetchone() or {}
         conf_pts = _q2(cur_agg.get("conf") or 0)
@@ -1254,8 +1282,9 @@ def get_employee_points_profile(employee_id: int, viewer: dict[str, Any] | None,
                 FROM point_awards
                 WHERE employee_id = %s AND state = 'confirmed'
                   AND confirmed_at >= %s AND confirmed_at < %s
+                  AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))
                 """,
-                (employee_id, h_s_utc, h_e_utc),
+                (employee_id, h_s_utc, h_e_utc, not payable_points_only()),
             )
             h_pts = _q2((cur.fetchone() or {}).get("pts") or 0)
             _, h_tiers = resolve_employee_scheme(cur, employee_id, h_end)
