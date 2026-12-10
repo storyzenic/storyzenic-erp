@@ -64,6 +64,7 @@ MFA_ALLOWED_PATHS = (
     "/api/theme",
     "/api/nav",
     "/healthz",
+    "/sw.js",
 )
 _DUMMY_SCRYPT_HASH = generate_password_hash("storyzenic-constant-time-timing-guard", method="scrypt")
 

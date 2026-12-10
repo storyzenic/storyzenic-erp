@@ -28,6 +28,19 @@ def _ctx(app) -> dict[str, int]:
         }
 
 
+def _clear_leave_today(app, editor_emp_id: int) -> None:
+    """Auto-timer skips employees on approved leave today; another suite's leave must not leak into these tests."""
+    with app.app_context():
+        from app.db import db_cursor
+        from app.utils import today_dhaka
+
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                "DELETE FROM leave_requests WHERE employee_id = %s AND leave_date = %s AND status = 'approved'",
+                (editor_emp_id, today_dhaka()),
+            )
+
+
 def _make_deliv(app, editor_emp_id: int, status: str = "to_do") -> int:
     with app.app_context():
         from app.db import db_cursor, query_one
@@ -54,6 +67,7 @@ def test_auto_timer_start_stop_one_running_and_pm_nudge(app, client, monkeypatch
     ed_emp = ctx["editor_emp_id"]
     ed_uid = ctx["editor_user_id"]
 
+    _clear_leave_today(app, ed_emp)
     # Clean any running timers for editor
     with app.app_context():
         from app.db import db_cursor
@@ -123,6 +137,7 @@ def test_auto_timer_skips_employee_on_leave_and_stops_on_checkout(app, client, m
     monkeypatch.setenv("BOARD_STATUS_MODEL", "v3")
     ctx = _ctx(app)
     ed_emp = ctx["editor_emp_id"]
+    _clear_leave_today(app, ed_emp)
     d1 = _make_deliv(app, ed_emp, status="to_do")
     d2 = _make_deliv(app, ed_emp, status="to_do")
 

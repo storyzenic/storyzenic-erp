@@ -265,6 +265,27 @@ def in_scope(user: dict[str, Any], module_key: str, scope: str, record: dict[str
     return True
 
 
+def scope_employee_ids(user: dict[str, Any] | None, module_key: str, action: str = "view") -> list[int] | None:
+    """Employee ids the user may see for an employee-keyed module (people, attendance, payroll).
+
+    None means every employee (scope "all"); an empty list means none. Use it as a bound array parameter:
+    `(%s::int[] IS NULL OR employee_id = ANY(%s::int[]))`, so no SQL text is built from the scope.
+    """
+    if module_key not in ("people", "attendance", "payroll"):
+        raise ValueError(f"scope_employee_ids does not support module {module_key!r}")
+    if not user:
+        return []
+    dec = decide(user, module_key, action)
+    if not dec.allowed:
+        return []
+    if dec.scope == "all":
+        return None
+    if dec.scope == "own":
+        emp_id = _user_employee_id(user)
+        return [int(emp_id)] if emp_id else []
+    return [int(e) for e in (_team_employee_ids(user) or [])]
+
+
 def scope_sql(user: dict[str, Any] | None, module_key: str, action: str = "view", alias: str = "t") -> tuple[str, tuple]:
     """Return a literal SQL predicate and bound parameters enforcing the user's data_scope."""
     alias = sql_identifier(alias)

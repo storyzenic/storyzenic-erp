@@ -25,7 +25,7 @@ var STATIC_EXT_RE = /\.(?:css|js|woff2?|ttf|svg|png|jpe?g|webp|ico|webmanifest)$
 function isStaticShellAsset(url) {
   if (!url || url.origin !== self.location.origin) return false;
   var p = url.pathname;
-  if (p === '/static/sw.js') return false;
+  if (p === '/sw.js' || p === '/static/sw.js') return false;
   if (p.indexOf('/api/') !== -1 || p.indexOf('/api') === 0) return false;
   if (p.indexOf('/static/') !== 0) return false;
   return STATIC_EXT_RE.test(p);

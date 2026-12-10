@@ -116,6 +116,9 @@ def test_clickup_adapter_disabled_by_default(app):
 
 def test_clickup_steps_a_through_f_end_to_end(app):
     bundle = _load_bundle()
+    # An https link on a host outside production.allowed_link_domains is rejected like any asset link (ADR-051, M4).
+    task_101 = next(t for t in bundle["tasks_by_list"]["cu-list-p4"] if t["id"] == "cu-task-101")
+    task_101["attachments"].append({"id": "att-bad-3", "title": "Unlisted Host", "url": "https://files.unlisted-host.example/cut.mp4"})
     transport = FixtureClickUpTransport(bundle)
     client = ClickUpClient(transport, pacer=_fast_pacer())
 
@@ -187,7 +190,7 @@ def test_clickup_steps_a_through_f_end_to_end(app):
         assert dry_res["counts"]["total_subtasks"] == 2
         assert dry_res["counts"]["tasks_without_client_count"] == 1  # cu-task-103 has no prefix/default
         assert "unmatched.freelancer@external.example" in dry_res["counts"]["unmatched_people"]
-        assert dry_res["counts"]["invalid_attachments_count"] == 2
+        assert dry_res["counts"]["invalid_attachments_count"] == 3
         assert query_one("SELECT COUNT(*) AS c FROM deliverables")["c"] == before_delivs
 
         # Step D: Simulated 429 mid-import -> saves cursor_json -> resume completes cleanly
@@ -239,7 +242,7 @@ def test_clickup_steps_a_through_f_end_to_end(app):
         links_101 = query_all("SELECT * FROM asset_links WHERE deliverable_id = %s", (d101["id"],))
         assert [r["url"] for r in links_101] == ["https://drive.google.com/drive/folders/holy136raw"]
         rejected_issues = query_all("SELECT * FROM clickup_import_issues WHERE run_id = %s AND kind = 'invalid_attachment'", (run_id_d,))
-        assert len(rejected_issues) == 2
+        assert len(rejected_issues) == 3
 
         # History rows marked "imported from ClickUp"
         hist_stages = query_all("SELECT note FROM deliverable_stages WHERE deliverable_id = %s", (d101["id"],))

@@ -10,7 +10,7 @@ from flask import Blueprint, Response, abort, g, jsonify, render_template, reque
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
-from app.approvals import PendingApprovalConflict, create_approval_request, request_fingerprint
+from app.approvals import PendingApprovalConflict, create_approval_request, employee_user_id, request_fingerprint
 from app.audit import log_audit
 from app.auth import require_recent_auth
 from app.crypto_vault import decrypt_sensitive_field, encrypt_sensitive_field
@@ -924,6 +924,10 @@ def api_request_points_adjustment():
         return jsonify({"error": "Valid employee_id is required"}), 400
     if not query_one("SELECT id FROM employees WHERE id = %s AND status = 'active'", (emp_id,)):
         return jsonify({"error": "Active employee not found"}), 404
+    with db_cursor() as cur:
+        beneficiary_uid = employee_user_id(cur, emp_id)
+    if beneficiary_uid == user["id"]:
+        return jsonify({"error": "You cannot request a points adjustment for your own employee record", "code": "self_request"}), 403
 
     try:
         pts = Decimal(str(data.get("points"))).quantize(Decimal("0.01"))

@@ -3,9 +3,9 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
-## [Unreleased] - ERP v3 Audit Remediation (High findings)
+## [Unreleased] - ERP v3 Audit Remediation (High, Medium and Low findings)
 
-Migrations `059_points_engine_mode.sql`, `060_api_token_hardening.sql`; decision `ADR-051`.
+Migrations `059_points_engine_mode.sql`, `060_api_token_hardening.sql`, `061_incentive_scheme_history.sql`; decision `ADR-051`.
 
 ### Security
 - **Payroll points (H1):** the points incentive counts only one payroll month, stamps sub-tier awards so they never roll over, and never pays awards created or confirmed while `GAMIFICATION_ENGINE=shadow`. Leaderboard and profile totals match payroll in `on` mode.
@@ -13,7 +13,18 @@ Migrations `059_points_engine_mode.sql`, `060_api_token_hardening.sql`; decision
 - **Bearer step-up (H3):** approval decisions over Bearer need a fresh login; a refreshed token no longer counts as recent authentication.
 - **CEO report (H4):** the finance block is removed server-side for callers without `accounting.view`.
 
+### Fixed
+- **Playbooks (M1):** chains A to D are off by default; an operator enables each one in Settings.
+- **CEO report (M2):** `GET` never stores, pushes or emails; `POST` needs CSRF and `bi.edit`, and the Generate button only shows to holders.
+- **Client auto-send (M3):** the email goes out after the database commit and is recorded in `audit_log`.
+- **ClickUp importer (M4):** attachment links must be on `production.allowed_link_domains`.
+- **Incentive schemes (M5):** re-approval supersedes the old scheme and keeps its tiers; tiers and schemes cannot be deleted.
+- **Points adjustments (M6):** self-requests are refused at request and at apply time.
+- **Low:** Avg Days to Pay shows on the organization page; leaderboard hides other people's scheme names; Q&A attendance counts respect scope; the service worker controls app pages from `/sw.js`; ADR-046 names `sz.point_dispute_reinstate`.
+
 ### Upgrade notes
+- Playbooks stay off after upgrade unless `automations.playbooks_enabled` was already stored; review it in Settings.
+- Run `scripts/setup_dml_role.sql` again after 061.
 - Native clients holding refresh tokens issued before 060 must sign in again.
 - Points earned before 059, or in shadow mode, are never paid. This is the owner decision recorded in ADR-051.
 

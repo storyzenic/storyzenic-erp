@@ -465,6 +465,12 @@ def overview_api_v3_summary():
     return jsonify({"ok": True, **jsonable(data)})
 
 
+def can_refresh_ceo_report(user: dict | None) -> bool:
+    from app.permissions import decide
+
+    return bool(user) and (is_superadmin_user(user) or decide(user, "bi", "edit").allowed)
+
+
 def redact_ceo_report_for(user: dict | None, report: dict | None) -> dict | None:
     """Drop the finance block server-side unless the caller holds accounting.view (ADR-049, ADR-051)."""
     from app.permissions import decide
@@ -480,15 +486,22 @@ def redact_ceo_report_for(user: dict | None, report: dict | None) -> dict | None
 @require_module("overview", "view")
 def overview_api_v3_ceo_report():
     from app.permissions import decide
-    from app.playbooks_v3 import generate_weekly_ceo_report, get_latest_weekly_ceo_report
+    from app.playbooks_v3 import build_weekly_ceo_report, generate_weekly_ceo_report, get_latest_weekly_ceo_report
 
     if not (decide(g.current_user, "bi", "view").allowed or is_superadmin_user(g.current_user)):
         return jsonify({"error": "Forbidden: requires bi.view"}), 403
-    if request.method == "POST" or request.args.get("refresh") in ("1", "true"):
+    if request.method == "POST":
+        # Stores, pushes and emails the report: an explicit CSRF-protected action for bi.edit holders only.
+        if not can_refresh_ceo_report(g.current_user):
+            return jsonify({"error": "Forbidden: requires bi.edit"}), 403
         rep = generate_weekly_ceo_report(actor_id=g.current_user["id"])
         return jsonify({"ok": True, "report": redact_ceo_report_for(g.current_user, rep)})
-    rep = get_latest_weekly_ceo_report() or generate_weekly_ceo_report(actor_id=g.current_user["id"])
-    return jsonify({"ok": True, "report": redact_ceo_report_for(g.current_user, rep)})
+    # GET never writes or sends: the latest stored report, else a read-only preview.
+    rep = get_latest_weekly_ceo_report()
+    preview = rep is None
+    if preview:
+        rep = build_weekly_ceo_report()
+    return jsonify({"ok": True, "preview": preview, "report": redact_ceo_report_for(g.current_user, rep)})
 
 
 @bi_bp.route("/overview")
@@ -497,4 +510,4 @@ def executive_overview():
     """Executive Overview Cockpit (Section 5.6.1 / v3 §5.5). Money tiles hide without accounting.view."""
     _, currency = _bi_params()
     summary = compute_overview_summary(g.current_user, currency=currency)
-    return render_template("overview.html", **summary)
+    return render_template("overview.html", can_refresh_ceo_report=can_refresh_ceo_report(g.current_user), **summary)

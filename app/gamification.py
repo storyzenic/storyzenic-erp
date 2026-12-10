@@ -556,13 +556,16 @@ def run_gamification_auto_confirm() -> dict[str, int]:
 
 def apply_approved_points_adjustment(cur: Any, approval: dict[str, Any], approver_id: int) -> int:
     """Create a confirmed adjustment point_award from an approved dual-control request (R10)."""
-    from app.approvals import forbid_beneficiary_approval
+    from app.approvals import DualControlViolation, employee_user_id, forbid_beneficiary_approval
 
     payload = approval.get("payload_json") or {}
     emp_id = int(payload.get("employee_id") or approval.get("entity_id") or 0)
     if emp_id <= 0:
         raise ValueError("Missing employee_id in points_adjustment payload")
     forbid_beneficiary_approval(cur, emp_id, approver_id, "a points adjustment")
+    creator_id = approval.get("creator_id")
+    if creator_id is not None and employee_user_id(cur, emp_id) == int(creator_id):
+        raise DualControlViolation("Dual-control violation: a points adjustment cannot be requested for your own employee record")
 
     pts = _q2(payload.get("points"))
     if pts == Decimal("0.00"):
@@ -619,32 +622,38 @@ def apply_approved_incentive_scheme_change(cur: Any, approval: dict[str, Any], a
     if not isinstance(tiers, list) or not tiers:
         raise ValueError("Incentive scheme change must contain at least one tier")
 
+    # Pay history is never edited (ADR-051, M5): a re-approval for the same scope and date supersedes the live
+    # scheme and inserts a new one with its own tiers. Tiers are immutable and neither table allows DELETE.
     cur.execute(
         """
         SELECT id FROM incentive_schemes
-        WHERE COALESCE(employee_id, 0) = COALESCE(%s, 0) AND effective_from = %s
+        WHERE COALESCE(employee_id, 0) = COALESCE(%s, 0) AND effective_from = %s AND superseded_at IS NULL
         LIMIT 1
+        FOR UPDATE
         """,
         (emp_id, eff),
     )
     existing = cur.fetchone()
     if existing:
-        scheme_id = int(existing["id"])
         cur.execute(
-            "UPDATE incentive_schemes SET name = %s, is_active = TRUE, updated_at = NOW() WHERE id = %s",
-            (name, scheme_id),
+            "UPDATE incentive_schemes SET is_active = FALSE, superseded_at = NOW(), updated_at = NOW() WHERE id = %s",
+            (int(existing["id"]),),
         )
-        cur.execute("DELETE FROM incentive_tiers WHERE scheme_id = %s", (scheme_id,))
-    else:
+    cur.execute(
+        """
+        INSERT INTO incentive_schemes (name, employee_id, effective_from, is_active, created_by)
+        VALUES (%s, %s, %s, TRUE, %s)
+        RETURNING id
+        """,
+        (name, emp_id, eff, approval.get("creator_id")),
+    )
+    scheme_id = int(cur.fetchone()["id"])
+    if existing:
+        # One-time successor link; the guard allows only this change on a superseded row.
         cur.execute(
-            """
-            INSERT INTO incentive_schemes (name, employee_id, effective_from, is_active, created_by)
-            VALUES (%s, %s, %s, TRUE, %s)
-            RETURNING id
-            """,
-            (name, emp_id, eff, approval.get("creator_id")),
+            "UPDATE incentive_schemes SET superseded_by_id = %s WHERE id = %s AND superseded_by_id IS NULL",
+            (scheme_id, int(existing["id"])),
         )
-        scheme_id = int(cur.fetchone()["id"])
 
     for t_row in tiers:
         cur.execute(
@@ -1188,10 +1197,11 @@ def get_leaderboard(month_key: str, viewer: dict[str, Any] | None) -> dict[str, 
                 "next_tier_label": next_tier["label"] if next_tier else None,
                 "points_to_next_tier": float(pts_to_next) if pts_to_next is not None else None,
                 "distance_text": next_text,
-                "scheme_name": scheme["name"] if scheme else "Default",
-                "is_custom_scheme": bool(scheme and scheme.get("employee_id") is not None),
             }
             if can_see_money:
+                # A custom scheme is personal pay terms: only the employee and payroll.view:all see it (ADR-051).
+                row["scheme_name"] = scheme["name"] if scheme else "Default"
+                row["is_custom_scheme"] = bool(scheme and scheme.get("employee_id") is not None)
                 row["amount_bdt"] = float(_q2(reached["amount_bdt"])) if reached else 0.0
                 row["next_tier_amount_bdt"] = float(_q2(next_tier["amount_bdt"])) if next_tier else None
             if view_faults:

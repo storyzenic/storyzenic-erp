@@ -17,8 +17,9 @@ from app.audit import log_audit, push_notification
 from app.board_v3 import legacy_stage_for_status
 from app.crypto_vault import decrypt_credentials
 from app.db import db_cursor, query_all, query_one
+from app.safe_input import validate_asset_link
 from app.settings_engine import get_custom_fields, get_setting
-from app.utils import is_valid_external_link, utc_now
+from app.utils import utc_now
 
 logger = logging.getLogger("storyzenic.clickup_import")
 
@@ -909,7 +910,7 @@ def run_dry_run(
 
         for att in t.get("attachments") or []:
             url = str((att or {}).get("url") or (att or {}).get("url_w_query") or "").strip()
-            if url and not is_valid_external_link(url):
+            if url and not validate_asset_link(url):
                 invalid_attachments.append({"remote_id": tid, "url": url[:200]})
                 issues_to_log.append((tid, "invalid_attachment", f"Rejected unsafe attachment URL on {tid}"))
 
@@ -1122,7 +1123,8 @@ def _import_task_metadata(
         url = str(att.get("url") or att.get("url_w_query") or "").strip()
         if not url:
             continue
-        if not is_valid_external_link(url):
+        # https, public and on production.allowed_link_domains, like every other asset link (ADR-051)
+        if not validate_asset_link(url):
             counts["attachments_rejected"] += 1
             _insert_issue(cur, run_id, tid, "invalid_attachment", f"Rejected unsafe attachment link: {url[:200]}")
             continue

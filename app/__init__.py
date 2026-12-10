@@ -15,7 +15,7 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg import errors as pg_errors
 from werkzeug.middleware.proxy_fix import ProxyFix
-from flask import Flask, abort, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 
 from app.approvals import PendingApprovalConflict
 from app.auth import (
@@ -275,7 +275,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                     abort(403, description="Invalid or missing CSRF token")
 
         if g.current_user and g.current_user.get("force_pw_change"):
-            allowed_pw_paths = ("/change-password", "/api/auth/change-password", "/logout", "/api/theme", "/healthz")
+            allowed_pw_paths = ("/change-password", "/api/auth/change-password", "/logout", "/api/theme", "/healthz", "/sw.js")
             if request.path not in allowed_pw_paths and not request.path.startswith("/static/"):
                 if is_v1_envelope:
                     from app.api_v1_auth import api_v1_error
@@ -378,6 +378,17 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     def _wants_v1_error() -> bool:
         return request.path.startswith("/api/v1/") and not _csrf_exempt(request.path)
+
+    @app.route("/sw.js")
+    def service_worker():
+        """Serve the static-shell service worker from the root so its scope covers app pages (ADR-051).
+
+        It still caches only /static/ assets and never /api/* or HTML; no-cache lets browsers pick up new versions.
+        """
+        resp = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript", max_age=0)
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Service-Worker-Allowed"] = "/"
+        return resp
 
     @app.route("/healthz")
     def healthz():

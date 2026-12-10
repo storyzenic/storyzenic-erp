@@ -53,7 +53,8 @@ SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'app_ro
 -- tables `clickup_import_runs`, `clickup_import_issues`, and Phase 6 058 tables `user_preferences`, `api_devices`,
 -- `api_refresh_tokens`, `api_idempotency_keys`). Tables guarded by `trg_%_no_delete` (including
 -- `trg_%_no_delete` (including `time_entries` from 048, `timesheet_weeks` from 054, and `point_awards` /
--- `point_award_events` / `point_disputes` from 055) have DELETE/TRUNCATE revoked below.
+-- `point_award_events` / `point_disputes` from 055, `incentive_schemes` / `incentive_tiers` from 061) have
+-- DELETE/TRUNCATE revoked below.
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', :'app_role') \gexec
 SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'app_role') \gexec

@@ -72,8 +72,8 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 43 | `app/mcp_server.py:458` | `_run_mcp_tool` (`list_leads`) | `where` from `lead_visibility_clause(user, "l")` | `params` (user id), `limit`/`offset` from `bounded_int` | Literal alias; limits are clamped integers (<= 50) |
 | 44 | `app/mcp_server.py:489` | `_run_mcp_tool` (`get_production_board`) | `where` joined from `"d.assigned_editor_id = %s"` and `"d.stage = %s"` | employee id, stage, limit, offset bound | Clauses are literals; `stage` is additionally checked against `STAGE_KEYS` and bound, not interpolated |
 | 45 | `app/mcp_server.py:505` | `_run_mcp_tool` (`get_sla_risks`) | `editor_clause` | employee id bound, limit/offset clamped | `""` or the literal `"AND d.assigned_editor_id = %s"` |
-| 46 | `app/permissions.py:294` | `scope_sql` (production team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
-| 47 | `app/permissions.py:303` | `scope_sql` (time team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 46 | `app/permissions.py:315` | `scope_sql` (production team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
+| 47 | `app/permissions.py:324` | `scope_sql` (time team) | `{alias}` | `team_eids`, `uid` bound | Alias validated by `sql_identifier()`; ids bound via `%s` |
 | 48 | `app/blueprints/attendance.py:1020` | `attendance_home` (late explanations) | `sc_ad_sql` from `scope_sql(user, "attendance", "view", alias="le")` | scoped employee/team ids bound | Alias `"le"` literal; `scope_sql` emits only literal `TRUE`, `FALSE`, `le.employee_id = %s`, or `le.employee_id = ANY(%s)` |
 | 49 | `app/blueprints/attendance.py:1032` | `attendance_home` (overtime queue) | `sc_oc_sql` from `scope_sql(user, "attendance", "view", alias="oc")` | scoped employee/team ids bound | Same as #48 with literal alias `"oc"` |
 | 50 | `app/blueprints/attendance.py:1044` | `attendance_home` (off-day awards) | `sc_oa_sql` from `scope_sql(user, "attendance", "view", alias="oa")` | scoped employee/team ids bound | Same as #48 with literal alias `"oa"` |
@@ -108,7 +108,7 @@ Legend for "Dynamic part": what is interpolated into the SQL text. "Values" says
 | 79 | `app/crm_service.py:1736` | `_collect_record_activity_stream` (meetings) | `' OR '.join(m_clauses)` | `lead_ids`, `person_ids`, `org_id` bound via `%s` | `m_clauses` contains only static literal entity predicates |
 | 80 | `app/crm_service.py:2263` | `list_contacts_v3` (people) | `where_extra` | `like` (`%q%`) and `lim` bound via `%s` | `where_extra` is `"TRUE"` or static literal `ILIKE %s` predicates joined by `' AND '` |
 | 81 | `app/crm_service.py:2294` | `list_contacts_v3` (deals) | `vis_sql`, `where_extra` | `vis_params`, filter params (`like`, `stage`, `owner_id`, `lifecycle`), `lim` bound | `vis_sql` from `lead_visibility_clause`; `where_extra` from static literal filters only |
-| 82 | `app/playbooks_v3.py:1754` | `generate_weekly_ceo_report` (finance) | `open_ar_bdt_sql('i')` | `today_d - 7d`, `today_d` bound | Literal alias `'i'`, constant fragment |
+| 82 | `app/playbooks_v3.py:1783` | `build_weekly_ceo_report` (finance) | `open_ar_bdt_sql('i')` | `today_d - 7d`, `today_d` bound | Literal alias `'i'`, constant fragment |
 ## B. Other dynamic or run-time-chosen statements (not flagged by `S608`)
 These execute a variable or compose the statement another way, so the rule does not see them. All were read.
 

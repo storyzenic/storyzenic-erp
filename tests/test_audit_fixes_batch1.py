@@ -131,13 +131,13 @@ def test_leave_requests_and_targeted_shift_swap_no_500(app, client):
         json={"leave_date": "not-a-date", "leave_type": "casual"},
     ).status_code == 400
 
-    # All 4 adopted leave types persist cleanly
+    # All 4 adopted leave types persist cleanly (fixed far-future dates: never "today" for other suites)
     leave_ids = []
     for idx, lt in enumerate(("casual", "sick", "annual", "unpaid"), start=10):
         res = client.post(
             "/leave-calendar/api/leaves",
             headers={"X-CSRF-Token": csrf_ed},
-            json={"leave_date": f"2026-12-{idx:02d}", "leave_type": lt, "reason": f"Test {lt}"},
+            json={"leave_date": f"2034-12-{idx:02d}", "leave_type": lt, "reason": f"Test {lt}"},
         )
         assert res.status_code == 201, res.get_data(as_text=True)
         leave_ids.append(res.get_json()["leave_request"]["id"])

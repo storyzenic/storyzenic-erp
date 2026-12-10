@@ -14,6 +14,28 @@ def _h(csrf: str) -> dict[str, str]:
     return {"X-CSRF-Token": csrf}
 
 
+ALL_CHAINS_ON = {"chain_a": True, "chain_b": True, "chain_c": True, "chain_d": True}
+
+
+@pytest.fixture(autouse=True)
+def _playbooks_on(monkeypatch):
+    """Chains ship disabled (ADR-051); these tests exercise them with every chain switched on.
+
+    Patched at read time (get_setting resolves through get_module_settings) so no stored setting leaks to other tests.
+    """
+    import app.settings_engine as se
+
+    real = se.get_module_settings
+
+    def _with_chains_on(module_key: str):
+        cfg = real(module_key)
+        if module_key == "automations":
+            cfg["playbooks_enabled"] = dict(ALL_CHAINS_ON)
+        return cfg
+
+    monkeypatch.setattr(se, "get_module_settings", _with_chains_on)
+
+
 def _uid(email: str) -> int:
     from app.db import query_one
 
@@ -283,6 +305,10 @@ def test_chain_b_assignment_and_once_per_window_nudges(app, monkeypatch):
             cur.execute("SELECT id FROM employees WHERE user_id = %s", (ed_uid,))
             emp_id = int(cur.fetchone()["id"])
             cur.execute("UPDATE employees SET skill_tags = ARRAY['long_form']::text[] WHERE id = %s", (emp_id,))
+            # The suggester skips people on approved leave today: keep another suite's leave out of this test.
+            from app.utils import today_dhaka
+
+            cur.execute("DELETE FROM leave_requests WHERE employee_id = %s AND leave_date = %s AND status = 'approved'", (emp_id, today_dhaka()))
             cur.execute("INSERT INTO clients (company_name, billing_currency) VALUES ('ChainB Client', 'USD') RETURNING id")
             cid = int(cur.fetchone()["id"])
             cur.execute("INSERT INTO projects (client_id, title, pm_id, status) VALUES (%s, 'ChainB Project', %s, 'active') RETURNING id", (cid, pm_uid))

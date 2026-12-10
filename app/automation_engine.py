@@ -824,7 +824,7 @@ def trigger_automations(
         if int(rule.get("engine_version") or 1) == 2 and not v2_enabled:
             continue
         pb_chain = (rule.get("trigger_config_json") or {}).get("playbook_chain")
-        if pb_chain and isinstance(playbooks_cfg, dict) and playbooks_cfg.get(pb_chain) is False:
+        if pb_chain and not (isinstance(playbooks_cfg, dict) and playbooks_cfg.get(pb_chain) is True):
             continue
         if not matches_condition(rule.get("condition_json"), payload, previous=previous):
             continue

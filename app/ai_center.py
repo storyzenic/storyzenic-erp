@@ -667,15 +667,20 @@ def answer_readonly_qa(user: dict[str, Any], question: str) -> dict[str, Any]:
         parts.append(f"Production: {snapshot['production']['active']} active deliverable(s), {snapshot['production']['at_risk']} at risk/overdue.")
 
     if wants_att and has_permission(user, "attendance", "view"):
+        from app.permissions import scope_employee_ids
+
         sources.append("attendance_days")
+        # Counts follow the caller's attendance.view scope (own / team / all), never the whole company by default.
+        att_ids = scope_employee_ids(user, "attendance", "view")
         att = query_one(
             """
             SELECT COUNT(*) FILTER (WHERE status = 'present') AS present,
                    COUNT(*) FILTER (WHERE status = 'late') AS late,
                    COUNT(*) FILTER (WHERE status = 'absent') AS absent
-            FROM attendance_days WHERE work_date = %s
+            FROM attendance_days
+            WHERE work_date = %s AND (%s::int[] IS NULL OR employee_id = ANY(%s::int[]))
             """,
-            (today_d,),
+            (today_d, att_ids, att_ids),
         ) or {}
         snapshot["attendance_today"] = {"present": int(att.get("present") or 0), "late": int(att.get("late") or 0), "absent": int(att.get("absent") or 0)}
         parts.append(f"Attendance today: {snapshot['attendance_today']['present']} present, {snapshot['attendance_today']['late']} late, {snapshot['attendance_today']['absent']} absent.")

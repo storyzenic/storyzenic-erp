@@ -26,7 +26,15 @@
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('/static/sw.js').catch(function () {});
+      // Root URL so the worker's scope is the whole app; drop the old /static/-scoped registration.
+      if (navigator.serviceWorker.getRegistrations) {
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          regs.forEach(function (reg) {
+            if (reg.scope && /\/static\/$/.test(reg.scope)) reg.unregister();
+          });
+        }).catch(function () {});
+      }
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () {});
     });
   }
 

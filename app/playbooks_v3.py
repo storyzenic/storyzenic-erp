@@ -128,8 +128,8 @@ PLAYBOOK_RULES: tuple[dict[str, Any], ...] = (
 def is_playbook_enabled(chain_key: str) -> bool:
     cfg = get_setting("automations", "playbooks_enabled", None)
     if not isinstance(cfg, dict):
-        return True
-    return bool(cfg.get(chain_key, True))
+        return False
+    return cfg.get(chain_key) is True
 
 
 def is_client_auto_send(client_id: int | None) -> bool:
@@ -612,6 +612,8 @@ def action_email_draft(cfg: dict[str, Any], payload: dict[str, Any], *, actor_ui
     deliv_id = payload.get("deliverable_id") or (payload.get("deliverable") or {}).get("id")
     client_id = payload.get("client_id") or (payload.get("client") or {}).get("id")
     booking_url = configured_calendly_url()
+    auto_send_to: str | None = None
+    job: dict[str, Any] | None = None
 
     with db_cursor(commit=True) as cur:
         entity_kind = "lead"
@@ -682,20 +684,44 @@ def action_email_draft(cfg: dict[str, Any], payload: dict[str, Any], *, actor_ui
             cl = cur.fetchone() or {}
             to_email = clean_email(cl.get("primary_email") or "")
             if to_email and not is_email_suppressed(to_email, cur=cur):
-                EmailTransportAdapter.send("resend", to_email, subj, body)
-                return {"auto_sent": True, "client_id": int(client_id), "subject": subj}
+                auto_send_to = to_email
 
-        job = _ensure_ai_draft_in_queue(
-            cur,
-            job_type=job_type,
-            entity_kind=entity_kind,
-            entity_id=entity_id,
-            subject=subj,
-            body_text=body,
-            cta=cta,
-            requested_by=actor_uid,
-            dedupe_tag=f"{kind}:{entity_kind}:{entity_id}:{payload.get('stage_window') or payload.get('payment_id') or ''}",
-        )
+        if auto_send_to is None:
+            job = _ensure_ai_draft_in_queue(
+                cur,
+                job_type=job_type,
+                entity_kind=entity_kind,
+                entity_id=entity_id,
+                subject=subj,
+                body_text=body,
+                cta=cta,
+                requested_by=actor_uid,
+                dedupe_tag=f"{kind}:{entity_kind}:{entity_id}:{payload.get('stage_window') or payload.get('payment_id') or ''}",
+            )
+
+    if auto_send_to is not None:
+        # Send after the transaction commits (no external I/O while holding locks), then audit the outcome (ADR-051).
+        res = EmailTransportAdapter.send("resend", auto_send_to, subj, body) or {}
+        with db_cursor(commit=True) as cur:
+            log_audit(
+                "playbook_client_email_auto_sent" if res.get("ok") else "playbook_client_email_auto_send_failed",
+                "client",
+                int(client_id),
+                new_data={
+                    "template_kind": kind,
+                    "entity_kind": entity_kind,
+                    "entity_id": entity_id,
+                    "subject": subj,
+                    "provider": res.get("provider"),
+                    "dry_run": bool(res.get("dry_run")),
+                    "error": res.get("error"),
+                },
+                actor_id=actor_uid,
+                cur=cur,
+            )
+        return {"auto_sent": bool(res.get("ok")), "client_id": int(client_id), "subject": subj}
+    if job is None:
+        return {"skipped": "no_draft"}
     return {"ai_job_id": int(job["id"]), "status": job["status"], "auto_sent": False}
 
 
@@ -1696,8 +1722,11 @@ def on_outreach_reply_interested(thread_id: int, actor_id: int | None = None) ->
 # Weekly CEO Report (Monday 10:00 Asia/Dhaka + on-demand)
 # ---------------------------------------------------------------------------
 
-def generate_weekly_ceo_report(actor_id: int | None = None) -> dict[str, Any]:
-    """Build and store the weekly CEO report snapshot across pipeline, meetings, outreach, production, finance & points."""
+def build_weekly_ceo_report() -> dict[str, Any]:
+    """Compute the weekly CEO report snapshot (pipeline, meetings, outreach, production, finance, points).
+
+    Read-only: nothing is stored, pushed or emailed. `generate_weekly_ceo_report` stores and sends it.
+    """
     from app.analytics_service import open_ar_bdt_sql
     from app.gamification import get_leaderboard, is_gamification_active
 
@@ -1798,6 +1827,15 @@ def generate_weekly_ceo_report(actor_id: int | None = None) -> dict[str, Any]:
         },
         "points_top3": points_top3,
     }
+    return report
+
+
+def generate_weekly_ceo_report(actor_id: int | None = None) -> dict[str, Any]:
+    """Build, store and send the weekly CEO report (worker job or an explicit POST by a bi.edit holder)."""
+    report = build_weekly_ceo_report()
+    week_key = report["week_key"]
+    comp_7d = report["production"]["completed_7d"]
+    on_time_rate = report["production"]["on_time_rate"]
 
     with db_cursor(commit=True) as cur:
         cur.execute(

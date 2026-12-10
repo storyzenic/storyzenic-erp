@@ -167,7 +167,8 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_chain_depth": 3,
         "max_retries": 3,
         "retry_backoff_minutes": 5,
-        "playbooks_enabled": {"chain_a": True, "chain_b": True, "chain_c": True, "chain_d": True},
+        # Off by default (ADR-051): an operator turns each chain on after reviewing it.
+        "playbooks_enabled": {"chain_a": False, "chain_b": False, "chain_c": False, "chain_d": False},
     },
     "ai": {
         "monthly_budget_usd": 25,

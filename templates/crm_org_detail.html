@@ -160,7 +160,7 @@
           {% if include_finance %}
           <div class="sz-c3-health-stat">
             <div class="k">Avg Days to Pay</div>
-            <div class="v">{{ (h.avg_days_to_pay ~ 'd') if h.avg_days_to_pay is not none else 'N/A' }}</div>
+            <div class="v">{{ (h.days_to_pay ~ 'd') if h.days_to_pay is not none else 'N/A' }}</div>
           </div>
           {% endif %}
           <div class="sz-c3-health-stat">
