@@ -291,6 +291,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.context_processor
     def inject_globals():
         from app.board_v3 import board_status_model, is_board_v3
+        from app.crm_service import crm_ui_mode, is_crm_v3
         from app.gamification import gamification_mode, is_gamification_active
         from app.quick_wins import quick_wins_enabled
         from app.rbac import get_user_nav_items, has_permission, is_superadmin_user
@@ -314,6 +315,9 @@ def create_app(test_config: dict | None = None) -> Flask:
             # ERP v3 Phase 2 Gamification flag (off|shadow|on, default off).
             "gamification_mode": gamification_mode(),
             "gamification_active": is_gamification_active(),
+            # ERP v3 Phase 5 CRM v3 flag (v2|v3, default v2).
+            "crm_ui_mode": crm_ui_mode(),
+            "is_crm_v3": is_crm_v3(),
         }
 
     def _wants_json() -> bool:

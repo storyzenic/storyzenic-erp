@@ -532,3 +532,161 @@ def reject_ai_job(job_id: int, actor_id: int, review_note: str) -> dict[str, Any
         row = cur.fetchone()
         log_audit("ai_job_rejected", "ai_job", job_id, new_data={"note": note}, actor_id=actor_id, cur=cur)
         return row
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 5: Strictly Read-Only Business Q&A (zero mutating/send/pay/delete tools)
+# ---------------------------------------------------------------------------
+
+def answer_readonly_qa(user: dict[str, Any], question: str) -> dict[str, Any]:
+    """Answer natural-language business questions from read-only RBAC-scoped DB snapshots."""
+    from app.crm_journey import lead_visibility_clause
+    from app.gamification import get_leaderboard, is_gamification_active
+    from app.rbac import editor_scope_employee_id, has_permission
+    from app.utils import today_dhaka
+
+    clean_q = clean_text(question or "", 500, keep_newlines=False)
+    if not clean_q:
+        raise ValidationError("question is required.")
+
+    low = clean_q.lower()
+    today_d = today_dhaka()
+    snapshot: dict[str, Any] = {}
+    sources: list[str] = []
+    parts: list[str] = []
+
+    wants_invoices = any(k in low for k in ("invoice", "late", "overdue", "receivable", "ar", "payment", "due", "cash", "mrr"))
+    wants_points = any(k in low for k in ("tier", "point", "gamification", "incentive", "leaderboard", "closest"))
+    wants_deals = any(k in low for k in ("deal", "pipeline", "lead", "prospect", "meeting", "won", "sales"))
+    wants_prod = any(k in low for k in ("deliverable", "task", "sla", "risk", "production", "revision", "on-time", "on time"))
+    wants_att = any(k in low for k in ("attendance", "present", "absent", "leave", "red flag"))
+
+    if not any((wants_invoices, wants_points, wants_deals, wants_prod, wants_att)):
+        wants_invoices = has_permission(user, "accounting", "view")
+        wants_deals = has_permission(user, "crm", "view")
+        wants_prod = has_permission(user, "production", "view")
+        wants_points = is_gamification_active()
+
+    if wants_invoices:
+        if not has_permission(user, "accounting", "view"):
+            parts.append("Invoice and cash figures are hidden because your role lacks accounting.view.")
+            snapshot["accounting_restricted"] = True
+        else:
+            sources.append("invoices")
+            overdue = query_all(
+                """
+                SELECT i.invoice_number, c.company_name, i.due_date, i.currency, i.total_amount,
+                       (%s - i.due_date) AS days_overdue
+                FROM invoices i JOIN clients c ON c.id = i.client_id
+                WHERE i.status IN ('sent', 'partial') AND i.due_date < %s
+                ORDER BY i.due_date ASC LIMIT 20
+                """,
+                (today_d, today_d),
+            )
+            snapshot["overdue_invoices"] = [
+                {
+                    "invoice_number": r["invoice_number"],
+                    "company_name": r["company_name"],
+                    "due_date": r["due_date"].isoformat(),
+                    "days_overdue": int(r["days_overdue"] or 0),
+                    "currency": r["currency"],
+                    "total_amount": float(r["total_amount"] or 0),
+                }
+                for r in overdue
+            ]
+            if overdue:
+                names = ", ".join(f"{r['company_name']} ({r['invoice_number']}, {r['days_overdue']}d)" for r in overdue[:5])
+                parts.append(f"{len(overdue)} overdue invoice(s): {names}.")
+            else:
+                parts.append("No clients have overdue invoices right now.")
+
+    if wants_points:
+        sources.append("point_awards")
+        month_key = today_d.strftime("%Y-%m")
+        lb = get_leaderboard(month_key, user)
+        rows = lb.get("rows") or []
+        tier4_list: list[dict[str, Any]] = []
+        for r in rows:
+            pts = float(r.get("confirmed_points") or 0)
+            dist = r.get("points_to_next_tier")
+            nxt = r.get("next_tier_label")
+            tier4_list.append({
+                "employee_id": r.get("employee_id"),
+                "full_name": r.get("full_name"),
+                "confirmed_points": pts,
+                "current_tier": r.get("current_tier_label"),
+                "next_tier": nxt,
+                "points_to_next_tier": dist,
+            })
+        snapshot["points_leaderboard"] = tier4_list[:10]
+        closest = [x for x in tier4_list if x.get("points_to_next_tier") is not None]
+        closest.sort(key=lambda x: float(x["points_to_next_tier"]))
+        if closest:
+            top = closest[0]
+            parts.append(f"Closest to next tier ({top['next_tier']}): {top['full_name']} with {top['confirmed_points']} pts ({top['points_to_next_tier']} pts away).")
+        elif rows:
+            parts.append(f"Top points holder ({month_key}): {rows[0]['full_name']} with {rows[0]['confirmed_points']} pts.")
+        else:
+            parts.append(f"No confirmed point awards recorded for {month_key} yet.")
+
+    if wants_deals and has_permission(user, "crm", "view"):
+        sources.append("leads")
+        vis_sql, vis_params = lead_visibility_clause(user, "l")
+        deal_row = query_one(
+            f"""
+            SELECT COUNT(*) FILTER (WHERE l.stage NOT IN ('won', 'lost')) AS open_deals,
+                   COUNT(*) FILTER (WHERE l.stage NOT IN ('won', 'lost') AND COALESCE(l.next_action, '') = '') AS missing_next_action,
+                   COALESCE(SUM(l.estimated_budget) FILTER (WHERE l.stage NOT IN ('won', 'lost')), 0) AS pipeline_total
+            FROM leads l WHERE {vis_sql}
+            """,  # nosec B608  # vis_sql is a fixed literal from lead_visibility_clause; values bound via %s
+            vis_params,
+        ) or {}
+        snapshot["pipeline"] = {
+            "open_deals": int(deal_row.get("open_deals") or 0),
+            "missing_next_action": int(deal_row.get("missing_next_action") or 0),
+            "pipeline_total": float(deal_row.get("pipeline_total") or 0),
+        }
+        parts.append(
+            f"Pipeline: {snapshot['pipeline']['open_deals']} open deal(s) (${snapshot['pipeline']['pipeline_total']:,.0f}), "
+            f"{snapshot['pipeline']['missing_next_action']} missing next action."
+        )
+
+    if wants_prod and has_permission(user, "production", "view"):
+        sources.append("deliverables")
+        ed_scope = editor_scope_employee_id(user)
+        if ed_scope is None:
+            p_row = query_one(
+                "SELECT COUNT(*) FILTER (WHERE status NOT IN ('completed', 'rejected')) AS active, COUNT(*) FILTER (WHERE sla_status IN ('at_risk', 'overdue') AND status NOT IN ('completed', 'rejected')) AS at_risk FROM deliverables"
+            ) or {}
+        else:
+            p_row = query_one(
+                "SELECT COUNT(*) FILTER (WHERE status NOT IN ('completed', 'rejected')) AS active, COUNT(*) FILTER (WHERE sla_status IN ('at_risk', 'overdue') AND status NOT IN ('completed', 'rejected')) AS at_risk FROM deliverables WHERE assigned_editor_id = %s",
+                (ed_scope,),
+            ) or {}
+        snapshot["production"] = {"active": int(p_row.get("active") or 0), "at_risk": int(p_row.get("at_risk") or 0)}
+        parts.append(f"Production: {snapshot['production']['active']} active deliverable(s), {snapshot['production']['at_risk']} at risk/overdue.")
+
+    if wants_att and has_permission(user, "attendance", "view"):
+        sources.append("attendance_days")
+        att = query_one(
+            """
+            SELECT COUNT(*) FILTER (WHERE status = 'present') AS present,
+                   COUNT(*) FILTER (WHERE status = 'late') AS late,
+                   COUNT(*) FILTER (WHERE status = 'absent') AS absent
+            FROM attendance_days WHERE work_date = %s
+            """,
+            (today_d,),
+        ) or {}
+        snapshot["attendance_today"] = {"present": int(att.get("present") or 0), "late": int(att.get("late") or 0), "absent": int(att.get("absent") or 0)}
+        parts.append(f"Attendance today: {snapshot['attendance_today']['present']} present, {snapshot['attendance_today']['late']} late, {snapshot['attendance_today']['absent']} absent.")
+
+    answer_text = " ".join(parts).strip() or "No matching records found for your permissions."
+    return {
+        "ok": True,
+        "read_only": True,
+        "question": clean_q,
+        "answer": answer_text,
+        "data": snapshot,
+        "sources": sources,
+    }
+

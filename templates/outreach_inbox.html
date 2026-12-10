@@ -1,6 +1,6 @@
 {% extends "base.html" %}
-{% block title %}Outreach Unibox — {{ app_name }}{% endblock %}
-{% block page_title %}OUTREACH UNIBOX{% endblock %}
+{% block title %}{% if is_crm_v3 %}Replies — {{ app_name }}{% else %}Outreach Unibox — {{ app_name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_crm_v3 %}REPLIES{% else %}OUTREACH UNIBOX{% endif %}{% endblock %}
 {% block page_sub %}UNIFIED EMAIL THREADS · NEEDS REPLY FIRST{% endblock %}
 {% block back_url %}/outreach{% endblock %}
 
@@ -10,7 +10,7 @@
 @media (max-width: 900px) { .sz-unibox-grid { grid-template-columns: 1fr; } }
 </style>
 
-<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+<div id="sz-c3-inbox-root" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
   <form method="get" action="/outreach/inbox" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
     <select name="category" class="br-input" aria-label="Filter thread category">
       <option value="">All categories</option>
@@ -22,7 +22,7 @@
       <input type="checkbox" name="all" value="1" {{ 'checked' if view_all }}> Show all mailboxes
     </label>
     <button type="submit" class="br-btn">Filter</button>
-    <a href="/outreach" class="br-btn">Draft Queue</a>
+    <a href="/outreach" class="br-btn">{{ 'Sequences & Queue' if is_crm_v3 else 'Draft Queue' }}</a>
   </form>
 </div>
 

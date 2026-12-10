@@ -1,10 +1,185 @@
 {% extends "base.html" %}
-{% block title %}Sales Pipeline — {{ app_name }}{% endblock %}
-{% block page_title %}SALES PIPELINE{% endblock %}
-{% block page_sub %}{{ board.pipeline.name|upper if board.pipeline else 'CREATOR SALES' }} · WEIGHTED FORECAST &amp; STAGE GUARDRAILS{% endblock %}
+{% block title %}{% if is_crm_v3 %}Deals — {{ app_name }}{% else %}Sales Pipeline — {{ app_name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_crm_v3 %}DEALS{% else %}SALES PIPELINE{% endif %}{% endblock %}
+{% block page_sub %}{% if is_crm_v3 %}{{ board.pipeline.name|upper if board.pipeline else 'CREATOR SALES' }} · BOARD &amp; TABLE · STAGE GUARDRAILS{% else %}{{ board.pipeline.name|upper if board.pipeline else 'CREATOR SALES' }} · WEIGHTED FORECAST &amp; STAGE GUARDRAILS{% endif %}{% endblock %}
 {% block back_url %}/crm{% endblock %}
 
 {% block content %}
+{% if is_crm_v3 %}
+<div id="sz-c3-deals-root">
+  <div class="sz-c3-toolbar">
+    <div class="sz-c3-toolbar-group">
+      <div class="sz-c3-toolbar-group" role="group" aria-label="View mode">
+        <button type="button" class="br-btn br-btn-primary" id="c3-view-board" aria-pressed="true">Board</button>
+        <button type="button" class="br-btn" id="c3-view-table" aria-pressed="false">Table</button>
+      </div>
+      <input type="search" id="c3-deal-search" class="br-input" aria-label="Search deals" placeholder="Search deal, org, owner..." style="min-width:190px;">
+      <select id="c3-deal-owner-filter" class="br-select" aria-label="Filter by owner" style="width:auto;">
+        <option value="">All Owners</option>
+        {% for u in users or [] %}
+        <option value="{{ u.id }}">{{ u.full_name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="sz-c3-toolbar-group">
+      <a href="/crm/people" class="br-btn">People</a>
+      <a href="/crm/organizations" class="br-btn">Organizations</a>
+      <a href="/crm/meetings" class="br-btn">Meetings</a>
+      <a href="/crm" class="br-btn">Database</a>
+      {% if can('crm', 'export') %}
+      <a href="/crm/export.csv?kind=leads" class="br-btn">Export CSV</a>
+      {% endif %}
+      {% if can('crm', 'create') %}
+      <button type="button" class="br-btn br-btn-primary" id="c3-new-deal-btn">+ New Deal</button>
+      {% endif %}
+    </div>
+  </div>
+
+  <div id="c3-mobile-col-nav" class="sz-c3-mobile-col-nav" aria-label="Pipeline stages"></div>
+
+  {% set deals_list = board.deals if board.deals is defined else board.leads %}
+  <div id="c3-deals-board" class="sz-c3-board">
+    {% for st in board.stages %}
+    {% set col_deals = deals_list|selectattr('stage', 'equalto', st.stage_key)|list %}
+    {% set col_weighted = col_deals|sum(attribute='weighted_value') %}
+    <section class="sz-c3-col" data-c3-stage="{{ st.stage_key }}">
+      <header class="sz-c3-col-head">
+        <div>
+          <div class="sz-c3-col-title">{{ st.label }} ({{ col_deals|length }})</div>
+          <div class="sz-c3-col-meta sz-c3-num">{{ st.probability_pct }}% · Weighted ${{ '%.0f'|format(col_weighted) }}</div>
+        </div>
+      </header>
+      <div class="sz-c3-col-cards" data-c3-drop-stage="{{ st.stage_key }}">
+        {% for d in col_deals %}
+        <article class="sz-c3-deal-card" draggable="{{ 'true' if can('crm', 'edit') else 'false' }}" data-deal-id="{{ d.id }}">
+          <div class="sz-c3-deal-top">
+            <button type="button" class="sz-c3-deal-title" data-c3-open-deal="{{ d.id }}">{{ d.lead_name }}</button>
+            <span class="br-badge sz-c3-num">{{ d.v2_score or d.lead_score or 0 }} pts</span>
+          </div>
+          <div class="sz-c3-deal-org">{{ d.organization_name or d.brand_name or 'No organization' }}</div>
+          <div class="sz-c3-deal-meta">
+            <strong class="sz-c3-num">{{ d.currency }} {{ d.estimated_budget }}</strong>
+            <span class="sz-c3-owner-chip"><span class="sz-c3-avatar">{{ d.owner_initials or '?' }}</span><span>{{ d.owner_name or 'Unassigned' }}</span></span>
+          </div>
+          {% if d.missing_next_action or d.is_aging %}
+          <div class="sz-c3-deal-flags">
+            {% if d.missing_next_action %}<span class="sz-c3-badge sz-c3-badge-danger">No next activity</span>{% endif %}
+            {% if d.is_aging %}<span class="sz-c3-badge sz-c3-badge-aging">Aging {{ d.days_in_stage }}d</span>{% endif %}
+          </div>
+          {% endif %}
+          {% if d.next_action %}
+          <div style="font-size:11.5px;color:var(--text-secondary);">Next: {{ d.next_action }}{% if d.next_action_due %} ({{ d.next_action_due }}){% endif %}</div>
+          {% endif %}
+          <div class="sz-c3-deal-actions">
+            <button type="button" class="br-btn" style="padding:3px 9px;font-size:11px;" data-c3-open-deal="{{ d.id }}">Open</button>
+            {% if can('crm', 'edit') %}
+            <button type="button" class="br-btn" style="padding:3px 9px;font-size:11px;" data-c3-move-deal="{{ d.id }}">Move...</button>
+            {% endif %}
+          </div>
+        </article>
+        {% else %}
+        <div style="font-size:12px;color:var(--text-secondary);padding:6px 2px;">No deals</div>
+        {% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+  </div>
+
+  <div id="c3-deals-table-wrap" class="br-card br-table-wrap" hidden>
+    <table class="br-table">
+      <thead>
+        <tr>
+          <th scope="col">Deal</th>
+          <th scope="col">Organization</th>
+          <th scope="col">Stage</th>
+          <th scope="col">Value</th>
+          <th scope="col">Owner</th>
+          <th scope="col">Next Activity</th>
+          <th scope="col">Age</th>
+          <th scope="col">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="c3-deals-table-body"></tbody>
+    </table>
+  </div>
+
+  <!-- Missing Required Fields / Move Deal Modal -->
+  <div class="sz-c3-modal-backdrop" id="c3-move-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-move-heading">
+    <div class="sz-c3-modal-card">
+      <h3 id="c3-move-heading" style="margin:0;">Move Deal</h3>
+      <div id="c3-move-prompt-note" style="font-size:12.5px;color:var(--st-warn);" hidden></div>
+      <form id="c3-move-form" style="display:flex;flex-direction:column;gap:10px;">
+        <input type="hidden" id="c3-move-deal-id">
+        <div class="sz-c3-inline-field">
+          <label for="c3-move-stage">Target Stage</label>
+          <select id="c3-move-stage" name="stage" class="br-input">
+            {% for st in board.stages %}
+            <option value="{{ st.stage_key }}">{{ st.label }} ({{ st.probability_pct }}%)</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="sz-c3-inline-field" id="c3-wrap-org" hidden>
+          <label for="c3-move-org">Organization (required)</label>
+          <select id="c3-move-org" name="organization_id" class="br-input">
+            <option value="">-- Select Organization --</option>
+            {% for o in organizations %}
+            <option value="{{ o.id }}">{{ o.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="sz-c3-inline-field" id="c3-wrap-budget" hidden>
+          <label for="c3-move-budget">Estimated Budget (required)</label>
+          <input id="c3-move-budget" name="estimated_budget" type="number" step="0.01" min="0" class="br-input" placeholder="2500">
+        </div>
+        <div class="sz-c3-inline-field" id="c3-wrap-next" hidden>
+          <label for="c3-move-next">Next Activity (required)</label>
+          <input id="c3-move-next" name="next_action" class="br-input" placeholder="Send proposal deck by Thursday">
+          <label for="c3-move-due" style="margin-top:4px;">Next Activity Due Date</label>
+          <input id="c3-move-due" name="next_action_due" type="date" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field" id="c3-wrap-lost" hidden>
+          <label for="c3-move-lost">Lost Reason (required)</label>
+          <input id="c3-move-lost" name="lost_reason" class="br-input" placeholder="Budget frozen / timing">
+        </div>
+        <div id="c3-move-err" style="font-size:12px;color:var(--st-danger);" aria-live="polite"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="br-btn" id="c3-move-close">Cancel</button>
+          <button type="submit" class="br-btn br-btn-primary">Confirm Move</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 3-Column Deal Record Drawer -->
+  <div class="sz-c3-drawer-backdrop" id="c3-deal-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="c3-deal-drawer-title">
+    <div class="sz-c3-drawer">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 id="c3-deal-drawer-title" style="margin:0;font-size:18px;">Deal Record</h2>
+        <button type="button" class="br-btn" id="c3-deal-drawer-close">Close</button>
+      </div>
+      <div id="c3-deal-drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Shared Quick Action Modal -->
+  <div class="sz-c3-modal-backdrop" id="c3-quick-action-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-qa-modal-title">
+    <div class="sz-c3-modal-card">
+      <h3 id="c3-qa-modal-title" style="margin:0;">Action</h3>
+      <div id="c3-qa-modal-err" style="font-size:12px;color:var(--st-danger);" aria-live="polite"></div>
+      <div id="c3-qa-modal-body"></div>
+    </div>
+  </div>
+
+  <script type="application/json" id="c3-deals-bootstrap" nonce="{{ csp_nonce }}">{{ {
+    "stages": board.stages,
+    "deals": deals_list,
+    "organizations": organizations,
+    "users": users or [],
+    "can_edit": can('crm', 'edit'),
+    "can_create": can('crm', 'create')
+  }|tojson }}</script>
+</div>
+{% else %}
 <style nonce="{{ csp_nonce }}">
 .sz-pipeline-wrap { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 10px; max-width: 100%; }
 .sz-pipe-col { min-width: 250px; flex: 1 0 250px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
@@ -165,4 +340,5 @@ if (moveForm) {
   });
 }
 </script>
+{% endif %}
 {% endblock %}

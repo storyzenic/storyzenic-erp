@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -30,6 +31,17 @@ SCORING_OPERATORS = ("eq", "neq", "in", "gte", "lte", "contains", "exists")
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
 _YT_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
+
+
+def crm_ui_mode() -> str:
+    """Return 'v2' (default) or 'v3' from CRM_UI env var."""
+    mode = os.environ.get("CRM_UI", "v2").strip().lower()
+    return mode if mode in ("v2", "v3") else "v2"
+
+
+def is_crm_v3() -> bool:
+    """True when CRM_UI=v3."""
+    return crm_ui_mode() == "v3"
 
 
 class DedupeConflictError(ValueError):
@@ -1284,7 +1296,7 @@ def move_lead(
                     WHERE i.status = 'paid' AND i.milestone_type = 'deposit'
                       AND (
                           i.client_id = %s
-                          OR (%s IS NOT NULL AND i.client_id IN (SELECT id FROM clients WHERE organization_id = %s))
+                          OR (%s::integer IS NOT NULL AND i.client_id IN (SELECT id FROM clients WHERE organization_id = %s))
                       )
                     LIMIT 1
                     """,
@@ -1349,6 +1361,23 @@ def move_lead(
                 previous={"stage": from_stage},
                 cur=cur,
             )
+            if is_crm_v3() and to_stage_clean in ("won", "lost"):
+                ev = "deal.won" if to_stage_clean == "won" else "deal.lost"
+                trigger_automations(
+                    ev,
+                    {
+                        "entity_type": "lead",
+                        "entity_id": lead_id,
+                        "lead_id": lead_id,
+                        "lead_name": updated.get("lead_name"),
+                        "organization_id": updated.get("organization_id"),
+                        "stage": to_stage_clean,
+                        "owner_id": updated.get("owner_id"),
+                        "outcome": to_stage_clean,
+                    },
+                    idempotency_key_base=f"{ev}:{lead_id}",
+                    cur=cur,
+                )
         except Exception:
             _logger.warning("lead.stage_changed automation trigger failed", exc_info=True)
         return updated
@@ -1408,3 +1437,872 @@ def run_youtube_metrics_refresh() -> dict[str, Any]:
                 )
             updated += 1
     return {"status": "ok", "updated": updated, "quota_used": spent}
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 5: Unified Deal Board, 3-Column Record View, Client Health & CSV Preview
+# ---------------------------------------------------------------------------
+
+def get_deal_board_v3(user: dict[str, Any], pipeline_id: int | None = None) -> dict[str, Any]:
+    """Return deal board enriched with stage guardrails, missing_next_action & aging indicators."""
+    base = get_pipeline_board(user, pipeline_id=pipeline_id)
+    stages = base.get("stages") or []
+    deals = base.get("leads") or []
+    stage_meta = {s["stage_key"]: s for s in stages}
+
+    person_ids = sorted({int(d["primary_person_id"]) for d in deals if d.get("primary_person_id")})
+    people_map: dict[int, str] = {}
+    if person_ids:
+        for p in query_all("SELECT id, full_name FROM crm_people WHERE id = ANY(%s)", (person_ids,)):
+            people_map[int(p["id"])] = p["full_name"]
+
+    stage_totals: dict[str, dict[str, Any]] = {
+        s["stage_key"]: {"count": 0, "weighted_total": 0.0, "raw_total": 0.0}
+        for s in stages
+    }
+    for d in deals:
+        st = stage_meta.get(d["stage"]) or {}
+        req_next = bool(st.get("requires_next_action"))
+        has_next = bool((d.get("next_action") or "").strip())
+        d["missing_next_action"] = req_next and not has_next
+        d["primary_person_name"] = people_map.get(int(d["primary_person_id"])) if d.get("primary_person_id") else ""
+        owner_name = (d.get("owner_name") or "").strip()
+        d["owner_initials"] = "".join(w[0].upper() for w in owner_name.split()[:2]) if owner_name else "?"
+        bucket = stage_totals.get(d["stage"])
+        if bucket is not None:
+            bucket["count"] += 1
+            bucket["weighted_total"] = round(bucket["weighted_total"] + float(d.get("weighted_value") or 0), 2)
+            bucket["raw_total"] = round(bucket["raw_total"] + float(d.get("estimated_budget") or 0), 2)
+
+    for s in stages:
+        b = stage_totals.get(s["stage_key"]) or {"count": 0, "weighted_total": 0.0, "raw_total": 0.0}
+        s["deal_count"] = b["count"]
+        s["weighted_total"] = b["weighted_total"]
+        s["raw_total"] = b["raw_total"]
+
+    return {"pipeline": base.get("pipeline"), "stages": stages, "deals": deals}
+
+
+def check_deal_move_requirements(lead_id: int, to_stage: str, data: dict[str, Any]) -> tuple[list[str], bool]:
+    """Inspect target stage required_fields / requires_next_action before calling move_lead."""
+    lead = query_one("SELECT * FROM leads WHERE id = %s", (lead_id,))
+    if not lead:
+        raise LookupError("Deal not found.")
+    st = query_one(
+        "SELECT * FROM crm_pipeline_stages WHERE pipeline_id = %s AND stage_key = %s AND is_active = TRUE",
+        (lead["pipeline_id"], (to_stage or "").strip()),
+    )
+    if not st:
+        raise ValidationError(f"Unknown or inactive stage '{to_stage}'.")
+
+    updates = dict(data.get("fields") if isinstance(data.get("fields"), dict) else {})
+    for k in ("organization_id", "estimated_budget", "lost_reason", "next_action", "primary_person_id"):
+        if k in data and k not in updates:
+            updates[k] = data[k]
+
+    eff_org = updates.get("organization_id", lead.get("organization_id"))
+    eff_budget = updates.get("estimated_budget", lead.get("estimated_budget"))
+    try:
+        budget_ok = Decimal(str(eff_budget)) > 0 if eff_budget not in (None, "") else False
+    except (InvalidOperation, ValueError):
+        budget_ok = False
+    eff_lost = clean_text(updates.get("lost_reason", lead.get("lost_reason") or ""), 500, keep_newlines=False)
+    eff_next = clean_text(updates.get("next_action", lead.get("next_action") or ""), 300, keep_newlines=False)
+    eff_person = updates.get("primary_person_id", lead.get("primary_person_id"))
+
+    vals = {
+        "organization_id": eff_org if eff_org not in ("", None, 0) else None,
+        "estimated_budget": eff_budget if budget_ok else None,
+        "lost_reason": eff_lost or None,
+        "next_action": eff_next or None,
+        "primary_person_id": eff_person if eff_person not in ("", None, 0) else None,
+    }
+    missing = [f for f in (st.get("required_fields") or []) if not vals.get(f)]
+    if (to_stage or "").strip() == "lost" and not eff_lost and "lost_reason" not in missing:
+        missing.append("lost_reason")
+    needs_next = bool(st.get("requires_next_action")) and not eff_next
+    return missing, needs_next
+
+
+def compute_client_health(*, org_id: int | None = None, client_id: int | None = None, include_finance: bool = False) -> dict[str, Any]:
+    """Compute Organization/Client Health block: on-time delivery, revisions/video, days to pay, last contact, open deals, active retainers."""
+    client_ids: list[int] = []
+    if client_id:
+        client_ids.append(int(client_id))
+    if org_id:
+        for r in query_all("SELECT id FROM clients WHERE organization_id = %s", (int(org_id),)):
+            if int(r["id"]) not in client_ids:
+                client_ids.append(int(r["id"]))
+
+    on_time_rate: float | None = None
+    revs_per_video: float = 0.0
+    days_to_pay: float | None = None
+    active_retainers = 0
+    if client_ids:
+        d_stats = query_one(
+            """
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE status IN ('delivered', 'completed') OR stage = 'final_delivery') AS finished,
+                   COUNT(*) FILTER (WHERE (status IN ('delivered', 'completed') OR stage = 'final_delivery')
+                                      AND (delivered_at IS NULL OR delivered_at <= due_at)) AS on_time,
+                   COALESCE(AVG(revision_count), 0) AS avg_rev
+            FROM deliverables
+            WHERE client_id = ANY(%s)
+            """,
+            (client_ids,),
+        ) or {}
+        fin = int(d_stats.get("finished") or 0)
+        on_time_rate = round((int(d_stats.get("on_time") or 0) / fin * 100.0), 1) if fin > 0 else None
+        revs_per_video = round(float(d_stats.get("avg_rev") or 0), 2)
+
+        ret_row = query_one(
+            """
+            SELECT COUNT(*) AS c
+            FROM contracts ctr
+            JOIN contract_versions cv ON cv.contract_id = ctr.id AND cv.version_number = ctr.current_version
+            WHERE ctr.client_id = ANY(%s) AND ctr.status = 'active' AND cv.billing_type = 'retainer'
+            """,
+            (client_ids,),
+        )
+        active_retainers = int((ret_row or {}).get("c") or 0)
+
+        if include_finance:
+            dtp_row = query_one(
+                """
+                SELECT AVG((p.payment_date - i.issue_date)) AS avg_days
+                FROM payments p
+                JOIN invoices i ON i.id = p.invoice_id
+                WHERE i.client_id = ANY(%s) AND p.status = 'posted'
+                """,
+                (client_ids,),
+            )
+            if dtp_row and dtp_row.get("avg_days") is not None:
+                days_to_pay = round(float(dtp_row["avg_days"]), 1)
+
+    open_deals = 0
+    lead_ids: list[int] = []
+    if org_id:
+        for lr in query_all("SELECT id, stage FROM leads WHERE organization_id = %s", (int(org_id),)):
+            lead_ids.append(int(lr["id"]))
+            if lr["stage"] not in ("won", "lost"):
+                open_deals += 1
+    elif client_ids:
+        for lr in query_all("SELECT id, stage FROM leads WHERE converted_client_id = ANY(%s)", (client_ids,)):
+            lead_ids.append(int(lr["id"]))
+            if lr["stage"] not in ("won", "lost"):
+                open_deals += 1
+
+    last_ts = None
+    ts_candidates: list[Any] = []
+    if lead_ids:
+        r1 = query_one("SELECT MAX(em.sent_at) AS ts FROM email_messages em JOIN email_threads et ON et.id = em.thread_id WHERE et.lead_id = ANY(%s)", (lead_ids,))
+        if r1 and r1.get("ts"):
+            ts_candidates.append(r1["ts"])
+        r2 = query_one("SELECT MAX(starts_at) AS ts FROM meetings WHERE lead_id = ANY(%s)", (lead_ids,))
+        if r2 and r2.get("ts"):
+            ts_candidates.append(r2["ts"])
+        r3 = query_one("SELECT MAX(created_at) AS ts FROM lead_touchpoints WHERE lead_id = ANY(%s)", (lead_ids,))
+        if r3 and r3.get("ts"):
+            ts_candidates.append(r3["ts"])
+    if org_id:
+        r4 = query_one("SELECT MAX(created_at) AS ts FROM scheduled_activities WHERE entity_type = 'organization' AND entity_id = %s", (int(org_id),))
+        if r4 and r4.get("ts"):
+            ts_candidates.append(r4["ts"])
+    if ts_candidates:
+        last_ts = max(ts_candidates).isoformat()
+
+    return {
+        "on_time_delivery_rate": on_time_rate,
+        "revisions_per_video": revs_per_video,
+        "days_to_pay": days_to_pay,
+        "last_contact_at": last_ts,
+        "open_deals": open_deals,
+        "active_retainers": active_retainers,
+    }
+
+
+def _collect_record_activity_stream(
+    *,
+    lead_ids: list[int],
+    person_ids: list[int],
+    org_id: int | None,
+    client_ids: list[int],
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    # 1. Notes / chatter
+    clauses: list[str] = []
+    params: list[Any] = []
+    if lead_ids:
+        clauses.append("(cm.entity_type = 'lead' AND cm.entity_id = ANY(%s))")
+        params.append(lead_ids)
+    if person_ids:
+        clauses.append("(cm.entity_type = 'person' AND cm.entity_id = ANY(%s))")
+        params.append(person_ids)
+    if org_id:
+        clauses.append("(cm.entity_type = 'organization' AND cm.entity_id = %s)")
+        params.append(int(org_id))
+    if client_ids:
+        clauses.append("(cm.entity_type = 'client' AND cm.entity_id = ANY(%s))")
+        params.append(client_ids)
+    if clauses:
+        for r in query_all(
+            f"""
+            SELECT cm.id, cm.body, cm.message_type, cm.created_at AS ts, u.full_name AS actor_name
+            FROM chatter_messages cm LEFT JOIN users u ON u.id = cm.author_id
+            WHERE {' OR '.join(clauses)}
+            ORDER BY cm.created_at DESC LIMIT 40
+            """,  # nosec B608  # clauses built from static literal entity filters; ids bound via %s
+            tuple(params),
+        ):
+            events.append({"kind": "note", "ts": r["ts"], "actor": r.get("actor_name") or "Team", "title": "Note", "detail": r["body"]})
+
+    # 2. Scheduled activities (calls, meetings, follow_ups)
+    sa_clauses: list[str] = []
+    sa_params: list[Any] = []
+    if lead_ids:
+        sa_clauses.append("(sa.entity_type = 'lead' AND sa.entity_id = ANY(%s))")
+        sa_params.append(lead_ids)
+    if person_ids:
+        sa_clauses.append("(sa.entity_type = 'person' AND sa.entity_id = ANY(%s))")
+        sa_params.append(person_ids)
+    if org_id:
+        sa_clauses.append("(sa.entity_type = 'organization' AND sa.entity_id = %s)")
+        sa_params.append(int(org_id))
+    if client_ids:
+        sa_clauses.append("(sa.entity_type = 'client' AND sa.entity_id = ANY(%s))")
+        sa_params.append(client_ids)
+    if sa_clauses:
+        for r in query_all(
+            f"""
+            SELECT sa.*, u.full_name AS actor_name
+            FROM scheduled_activities sa LEFT JOIN users u ON u.id = COALESCE(sa.done_by, sa.created_by, sa.assigned_to)
+            WHERE {' OR '.join(sa_clauses)}
+            ORDER BY COALESCE(sa.done_at, sa.created_at) DESC LIMIT 40
+            """,  # nosec B608  # sa_clauses built from static literal entity filters; ids bound via %s
+            tuple(sa_params),
+        ):
+            kind = "call" if r["activity_type"] == "call" else ("meeting" if r["activity_type"] == "meeting" else "task")
+            events.append({
+                "kind": kind,
+                "ts": r.get("done_at") or r["created_at"],
+                "actor": r.get("actor_name") or "Team",
+                "title": f"{r['activity_type'].replace('_', ' ').title()}: {r['summary']}",
+                "detail": r.get("note") or "",
+                "status": r["status"],
+            })
+
+    # 3. Emails
+    e_clauses: list[str] = []
+    e_params: list[Any] = []
+    if lead_ids:
+        e_clauses.append("et.lead_id = ANY(%s)")
+        e_params.append(lead_ids)
+    if person_ids:
+        e_clauses.append("et.person_id = ANY(%s)")
+        e_params.append(person_ids)
+    if e_clauses:
+        for r in query_all(
+            f"""
+            SELECT em.sent_at AS ts, em.direction, em.from_email, em.snippet, et.subject, et.category
+            FROM email_messages em JOIN email_threads et ON et.id = em.thread_id
+            WHERE {' OR '.join(e_clauses)}
+            ORDER BY em.sent_at DESC LIMIT 30
+            """,  # nosec B608  # e_clauses built from static literal filters; ids bound via %s
+            tuple(e_params),
+        ):
+            events.append({
+                "kind": "email",
+                "ts": r["ts"],
+                "actor": r["from_email"],
+                "title": f"Email ({r['direction']}): {r.get('subject') or '(no subject)'}",
+                "detail": r.get("snippet") or "",
+                "category": r.get("category"),
+            })
+
+    # 4. Meetings
+    m_clauses: list[str] = []
+    m_params: list[Any] = []
+    if lead_ids:
+        m_clauses.append("m.lead_id = ANY(%s)")
+        m_params.append(lead_ids)
+    if person_ids:
+        m_clauses.append("m.person_id = ANY(%s)")
+        m_params.append(person_ids)
+    if org_id:
+        m_clauses.append("m.organization_id = %s")
+        m_params.append(int(org_id))
+    if m_clauses:
+        for r in query_all(
+            f"""
+            SELECT m.*, u.full_name AS host_name
+            FROM meetings m LEFT JOIN users u ON u.id = m.host_user_id
+            WHERE {' OR '.join(m_clauses)}
+            ORDER BY m.starts_at DESC LIMIT 20
+            """,  # nosec B608  # m_clauses built from static literal filters; ids bound via %s
+            tuple(m_params),
+        ):
+            events.append({
+                "kind": "meeting",
+                "ts": r["starts_at"],
+                "actor": r.get("host_name") or "Host",
+                "title": f"Meeting ({r['status']}): {r['title']}",
+                "detail": r.get("outcome_notes") or r.get("event_type_name") or "",
+            })
+
+    # 5. Stage changes & Proposals & Internal tasks (for leads)
+    if lead_ids:
+        for r in query_all(
+            """
+            SELECT lsh.*, u.full_name AS actor_name, l.lead_name
+            FROM lead_stage_history lsh JOIN leads l ON l.id = lsh.lead_id LEFT JOIN users u ON u.id = lsh.changed_by
+            WHERE lsh.lead_id = ANY(%s) ORDER BY lsh.created_at DESC LIMIT 30
+            """,
+            (lead_ids,),
+        ):
+            events.append({
+                "kind": "stage",
+                "ts": r["created_at"],
+                "actor": r.get("actor_name") or "System",
+                "title": f"Stage: {r.get('from_stage') or 'new'} -> {r['to_stage']}",
+                "detail": r.get("next_action") or "",
+            })
+        for r in query_all("SELECT id, title, status, total_amount, currency, created_at FROM proposals WHERE lead_id = ANY(%s) ORDER BY id DESC LIMIT 20", (lead_ids,)):
+            events.append({
+                "kind": "proposal",
+                "ts": r["created_at"],
+                "actor": "CRM",
+                "title": f"Proposal: {r['title']} ({r['status']})",
+                "detail": f"{r['currency']} {r['total_amount']}",
+            })
+        for r in query_all("SELECT id, title, status, due_on, created_at FROM internal_tasks WHERE lead_id = ANY(%s) ORDER BY id DESC LIMIT 20", (lead_ids,)):
+            events.append({
+                "kind": "task",
+                "ts": r["created_at"],
+                "actor": "Task",
+                "title": f"Task ({r['status']}): {r['title']}",
+                "detail": f"Due {r['due_on']}" if r.get("due_on") else "",
+            })
+
+    events.sort(key=lambda ev: ev["ts"], reverse=True)
+    return events[:80]
+
+
+def get_record_v3(user: dict[str, Any], kind: str, record_id: int) -> dict[str, Any] | None:
+    """Unified 3-column record payload for deal | person | organization | client."""
+    from app.crm_journey import lead_in_scope
+    from app.permissions import decide
+    from app.scheduling_service import configured_calendly_url
+
+    k = (kind or "").strip().lower()
+    if k not in ("deal", "person", "organization", "client"):
+        raise ValidationError("Unsupported record kind; expected deal, person, organization, or client.")
+
+    include_finance = decide(user, "accounting", "view").allowed
+    lead_ids: list[int] = []
+    person_ids: list[int] = []
+    org_id: int | None = None
+    client_ids: list[int] = []
+    record: dict[str, Any] | None = None
+
+    if k == "deal":
+        record = query_one(
+            """
+            SELECT l.*, o.name AS organization_name, u.full_name AS owner_name, p.full_name AS primary_person_name
+            FROM leads l
+            LEFT JOIN organizations o ON o.id = l.organization_id
+            LEFT JOIN users u ON u.id = l.owner_id
+            LEFT JOIN crm_people p ON p.id = l.primary_person_id
+            WHERE l.id = %s
+            """,
+            (record_id,),
+        )
+        if not record or not lead_in_scope(user, record):
+            return None
+        lead_ids = [int(record["id"])]
+        if record.get("organization_id"):
+            org_id = int(record["organization_id"])
+        if record.get("primary_person_id"):
+            person_ids = [int(record["primary_person_id"])]
+        if record.get("converted_client_id"):
+            client_ids = [int(record["converted_client_id"])]
+    elif k == "person":
+        detail = get_person_detail(record_id)
+        if not detail:
+            return None
+        record = detail["person"]
+        person_ids = [record_id]
+        lead_ids = [int(l["id"]) for l in detail.get("leads") or []]
+        if detail.get("organizations"):
+            org_id = int(detail["organizations"][0]["id"])
+    elif k == "organization":
+        detail = get_organization_detail(record_id, include_finance=include_finance)
+        if not detail:
+            return None
+        record = detail["organization"]
+        org_id = record_id
+        person_ids = [int(p["id"]) for p in detail.get("people") or []]
+        lead_ids = [int(l["id"]) for l in detail.get("leads") or []]
+        client_ids = [int(r["id"]) for r in query_all("SELECT id FROM clients WHERE organization_id = %s", (record_id,))]
+    else:  # client
+        record = query_one("SELECT * FROM clients WHERE id = %s", (record_id,))
+        if not record:
+            return None
+        client_ids = [record_id]
+        if record.get("organization_id"):
+            org_id = int(record["organization_id"])
+        for lr in query_all("SELECT id FROM leads WHERE converted_client_id = %s", (record_id,)):
+            lead_ids.append(int(lr["id"]))
+
+    if org_id and not client_ids:
+        client_ids = [int(r["id"]) for r in query_all("SELECT id FROM clients WHERE organization_id = %s", (org_id,))]
+
+    orgs = query_all("SELECT * FROM organizations WHERE id = %s AND merged_into_id IS NULL", (org_id,)) if org_id else []
+    people = (
+        query_all(
+            """
+            SELECT cp.*, op.relationship, op.is_primary
+            FROM organization_people op JOIN crm_people cp ON cp.id = op.person_id
+            WHERE op.organization_id = %s AND cp.merged_into_id IS NULL
+            ORDER BY op.is_primary DESC, cp.id ASC
+            """,
+            (org_id,),
+        )
+        if org_id
+        else (query_all("SELECT * FROM crm_people WHERE id = ANY(%s)", (person_ids,)) if person_ids else [])
+    )
+    deals = (
+        query_all("SELECT * FROM leads WHERE id = ANY(%s) OR organization_id = %s ORDER BY id DESC LIMIT 30", (lead_ids or [-1], org_id))
+        if org_id is not None
+        else (query_all("SELECT * FROM leads WHERE id = ANY(%s) ORDER BY id DESC LIMIT 30", (lead_ids,)) if lead_ids else [])
+    )
+    proposals = query_all("SELECT * FROM proposals WHERE lead_id = ANY(%s) ORDER BY id DESC LIMIT 30", (lead_ids,)) if lead_ids else []
+    contracts = (
+        query_all(
+            """
+            SELECT c.*, cv.billing_type, cv.monthly_fee, cv.currency
+            FROM contracts c
+            LEFT JOIN contract_versions cv ON cv.contract_id = c.id AND cv.version_number = c.current_version
+            WHERE c.client_id = ANY(%s) ORDER BY c.id DESC
+            """,
+            (client_ids,),
+        )
+        if client_ids
+        else []
+    )
+    if not include_finance:
+        for c in contracts:
+            c["monthly_fee"] = None
+    projects = query_all("SELECT id, title, status, pm_id, currency FROM projects WHERE client_id = ANY(%s) ORDER BY id DESC LIMIT 20", (client_ids,)) if client_ids else []
+    deliverables = query_all("SELECT id, title, status, stage, due_at, sla_status FROM deliverables WHERE client_id = ANY(%s) ORDER BY id DESC LIMIT 30", (client_ids,)) if client_ids else []
+    invoices = (
+        query_all("SELECT id, invoice_number, status, total_amount, currency, issue_date, due_date FROM invoices WHERE client_id = ANY(%s) ORDER BY id DESC LIMIT 30", (client_ids,))
+        if (include_finance and client_ids)
+        else []
+    )
+
+    stream = _collect_record_activity_stream(lead_ids=lead_ids, person_ids=person_ids, org_id=org_id, client_ids=client_ids)
+    health = compute_client_health(org_id=org_id, client_id=client_ids[0] if client_ids else None, include_finance=include_finance) if (org_id or client_ids) else None
+
+    email_intel: dict[str, Any] | None = None
+    if k in ("person", "organization"):
+        th_q = (
+            query_one(
+                """
+                SELECT et.category, et.last_message_at,
+                       (SELECT COUNT(*) FROM email_messages em WHERE em.thread_id = et.id) AS msg_count
+                FROM email_threads et
+                WHERE (%s::int[] <> '{}' AND et.person_id = ANY(%s))
+                   OR (%s::int[] <> '{}' AND et.lead_id = ANY(%s))
+                ORDER BY et.last_message_at DESC NULLS LAST LIMIT 1
+                """,
+                (person_ids, person_ids, lead_ids, lead_ids),
+            )
+            if (person_ids or lead_ids)
+            else None
+        )
+        cat = (th_q or {}).get("category")
+        next_map = {
+            "interested": "Send booking link / move to Discovery",
+            "objection": "Address objection with case study",
+            "ooo": "Reschedule follow-up after return",
+            "unsubscribe": "Do not email (suppressed)",
+            "bounce": "Verify alternate email",
+        }
+        org_row = orgs[0] if orgs else None
+        email_intel = {
+            "last_contact_at": (th_q or {}).get("last_message_at").isoformat() if (th_q and th_q.get("last_message_at")) else (health["last_contact_at"] if health else None),
+            "email_count": int((th_q or {}).get("msg_count") or 0),
+            "latest_reply_category": cat,
+            "suggested_next_action": next_map.get(cat or "", "Follow up or schedule discovery call"),
+            "youtube_stats": (
+                {
+                    "subscriber_count": org_row.get("subscriber_count"),
+                    "subscriber_tier": org_row.get("subscriber_tier"),
+                    "upload_cadence_per_month": float(org_row["upload_cadence_per_month"]) if org_row.get("upload_cadence_per_month") is not None else None,
+                    "avg_video_minutes": float(org_row["avg_video_minutes"]) if org_row.get("avg_video_minutes") is not None else None,
+                    "channel_url": org_row.get("channel_url") or "",
+                }
+                if org_row
+                else None
+            ),
+        }
+
+    base_book = configured_calendly_url()
+    booking_url = base_book
+    if base_book and k in ("deal", "person"):
+        from urllib.parse import urlencode
+
+        nm = record.get("full_name") or record.get("lead_name") or ""
+        em = record.get("email") or record.get("contact_email") or ""
+        qs = urlencode({kk: vv for kk, vv in (("name", nm), ("email", em)) if vv})
+        if qs:
+            sep = "&" if "?" in base_book else "?"
+            booking_url = f"{base_book}{sep}{qs}"
+
+    cf_kind = "lead" if k == "deal" else k
+    return {
+        "kind": k,
+        "record": record,
+        "activity_stream": stream,
+        "related": {
+            "organizations": orgs,
+            "people": people,
+            "deals": deals,
+            "proposals": proposals,
+            "contracts": contracts,
+            "projects": projects,
+            "deliverables": deliverables,
+            "invoices": invoices,
+        },
+        "client_health": health,
+        "email_intelligence": email_intel,
+        "booking_url": booking_url,
+        "custom_fields": get_custom_fields(cf_kind),
+        "custom_values": get_custom_values(cf_kind, record_id),
+    }
+
+
+def log_record_call(user: dict[str, Any], kind: str, record_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    """Log a completed call activity + chatter note + optional lead next_action update."""
+    from app.crm_journey import record_touchpoint
+
+    k = (kind or "").strip().lower()
+    if k not in ("deal", "person", "organization", "client"):
+        raise ValidationError("Unsupported record kind.")
+    rec = get_record_v3(user, k, record_id)
+    if not rec:
+        raise LookupError(f"{k} #{record_id} not found.")
+
+    summary = clean_text(data.get("summary") or data.get("outcome") or "Discovery call", 140, keep_newlines=False)
+    notes = clean_text(data.get("notes") or data.get("detail") or "", 2000)
+    next_act = clean_text(data.get("next_action") or "", 300, keep_newlines=False)
+    next_due = None
+    if data.get("next_action_due"):
+        try:
+            next_due = date.fromisoformat(str(data["next_action_due"]).strip())
+        except ValueError:
+            raise ValidationError("next_action_due must be YYYY-MM-DD") from None
+
+    entity_type = "lead" if k == "deal" else k
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO scheduled_activities (
+                entity_type, entity_id, activity_type, summary, note, due_date,
+                assigned_to, created_by, status, done_at, done_by
+            )
+            VALUES (%s, %s, 'call', %s, %s, CURRENT_DATE, %s, %s, 'done', NOW(), %s)
+            RETURNING *
+            """,
+            (entity_type, record_id, summary, notes, user["id"], user["id"], user["id"]),
+        )
+        act = cur.fetchone()
+        cur.execute(
+            "INSERT INTO chatter_messages (entity_type, entity_id, author_id, message_type, body) VALUES (%s, %s, %s, 'note', %s)",
+            (entity_type, record_id, user["id"], f"[Call] {summary}" + (f" — {notes}" if notes else "")),
+        )
+        if k == "deal":
+            if next_act:
+                cur.execute(
+                    "UPDATE leads SET next_action = %s, next_action_due = COALESCE(%s, next_action_due), updated_at = NOW() WHERE id = %s",
+                    (next_act, next_due, record_id),
+                )
+            record_touchpoint(record_id, None, "call_logged", summary, notes, actor_id=user["id"], cur=cur)
+        log_audit("crm_call_logged", entity_type, record_id, new_data={"summary": summary, "activity_id": act["id"]}, actor_id=user["id"], cur=cur)
+        return act
+
+
+def preview_contacts_csv_import(data: dict[str, Any]) -> dict[str, Any]:
+    """Parse CSV text or JSON rows and preview duplicates against leads, crm_people, and organizations."""
+    import csv
+    import io
+
+    rows_in = data.get("rows")
+    if not rows_in and data.get("csv_text"):
+        try:
+            reader = csv.DictReader(io.StringIO(clean_text(data["csv_text"], 1_000_000)))
+            rows_in = list(reader)
+        except csv.Error:
+            raise ValidationError("csv_text is malformed") from None
+    if not isinstance(rows_in, list) or not rows_in:
+        raise ValidationError("Provide a non-empty 'rows' array or 'csv_text'.")
+    if len(rows_in) > 500:
+        raise ValidationError("Maximum 500 rows per import preview.")
+
+    preview_rows: list[dict[str, Any]] = []
+    new_cnt = 0
+    dup_cnt = 0
+    inv_cnt = 0
+    seen_emails: set[str] = set()
+
+    for idx, raw in enumerate(rows_in):
+        if not isinstance(raw, dict):
+            inv_cnt += 1
+            preview_rows.append({"index": idx, "status": "invalid", "match_reason": "Row must be an object", "matched_id": None, "cleaned": {}})
+            continue
+        name = clean_text(raw.get("lead_name") or raw.get("full_name") or raw.get("name"), 200, keep_newlines=False)
+        email_raw = str(raw.get("contact_email") or raw.get("email") or "").strip()
+        email = clean_email(email_raw) if email_raw else ""
+        brand = clean_text(raw.get("brand_name") or raw.get("brand") or raw.get("organization") or "", 200, keep_newlines=False)
+        ch_url = normalize_channel_url(raw.get("creator_channel_url") or raw.get("channel_url") or "")
+        dom = normalize_domain(raw.get("primary_domain") or raw.get("domain") or "")
+        yt_id = extract_youtube_channel_id(ch_url)
+
+        if not name or (email_raw and not email):
+            inv_cnt += 1
+            preview_rows.append({
+                "index": idx,
+                "status": "invalid",
+                "match_reason": "Missing name or invalid email",
+                "matched_id": None,
+                "cleaned": {"name": name, "email": email_raw, "brand_name": brand, "channel_url": ch_url},
+            })
+            continue
+
+        match_reason = ""
+        matched_id = None
+        if email:
+            low = email.lower()
+            if low in seen_emails:
+                match_reason = "duplicate_in_batch"
+            else:
+                seen_emails.add(low)
+                p_hit = query_one("SELECT id FROM crm_people WHERE email_lower = %s AND merged_into_id IS NULL", (low,))
+                if p_hit:
+                    match_reason = "existing_person_email"
+                    matched_id = int(p_hit["id"])
+                else:
+                    l_hit = query_one("SELECT id FROM leads WHERE lower(contact_email) = %s ORDER BY id DESC LIMIT 1", (low,))
+                    if l_hit:
+                        match_reason = "existing_lead_email"
+                        matched_id = int(l_hit["id"])
+        if not match_reason and (dom or yt_id or ch_url):
+            org_hits = find_organization_dedupe_matches(dom, yt_id, ch_url)
+            if org_hits:
+                match_reason = f"existing_org_{org_hits[0]['match_key']}"
+                matched_id = int(org_hits[0]["id"])
+
+        if match_reason:
+            dup_cnt += 1
+            status = "duplicate"
+        else:
+            new_cnt += 1
+            status = "new"
+
+        preview_rows.append({
+            "index": idx,
+            "status": status,
+            "match_reason": match_reason,
+            "matched_id": matched_id,
+            "cleaned": {
+                "name": name,
+                "email": email,
+                "brand_name": brand,
+                "channel_url": ch_url,
+                "primary_domain": dom,
+            },
+        })
+
+    return {
+        "ok": True,
+        "total": len(preview_rows),
+        "new_count": new_cnt,
+        "duplicate_count": dup_cnt,
+        "invalid_count": inv_cnt,
+        "rows": preview_rows,
+    }
+
+
+def patch_record_v3(user: dict[str, Any], kind: str, record_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    """Inline field update for deal | person | organization | client with RBAC & audit."""
+    from app.crm_journey import lead_in_scope
+
+    k = (kind or "").strip().lower()
+    if k == "organization":
+        return update_organization(record_id, user["id"], data)
+    if k == "person":
+        return update_person(record_id, user["id"], data)
+    if k == "client":
+        with db_cursor(commit=True) as cur:
+            cur.execute("SELECT * FROM clients WHERE id = %s FOR UPDATE", (record_id,))
+            old = cur.fetchone()
+            if not old:
+                raise LookupError("Client not found.")
+            company = clean_text(data["company_name"], 200, keep_newlines=False) if "company_name" in data else old["company_name"]
+            if not company:
+                raise ValidationError("company_name cannot be blank.")
+            contact = clean_text(data["primary_contact_name"], 200, keep_newlines=False) if "primary_contact_name" in data else old["primary_contact_name"]
+            email = old["primary_email"]
+            if "primary_email" in data:
+                raw_e = str(data.get("primary_email") or "").strip()
+                email = (clean_email(raw_e) or "") if raw_e else ""
+                if raw_e and not email:
+                    raise ValidationError("Invalid primary_email.")
+            phone = clean_text(data["primary_phone"], 40, keep_newlines=False) if "primary_phone" in data else old["primary_phone"]
+            terms_days = bounded_int(data["payment_terms_days"], 0, 365) if "payment_terms_days" in data else old["payment_terms_days"]
+            status = str(data.get("status", old["status"])).strip().lower()
+            if status not in ("active", "paused", "churned"):
+                raise ValidationError("Invalid client status.")
+            cur.execute(
+                """
+                UPDATE clients
+                SET company_name = %s, primary_contact_name = %s, primary_email = %s,
+                    primary_phone = %s, payment_terms_days = %s, status = %s, updated_at = NOW()
+                WHERE id = %s RETURNING *
+                """,
+                (company, contact, email, phone, terms_days, status, record_id),
+            )
+            updated = cur.fetchone()
+            log_audit("client_updated", "client", record_id, old_data={"status": old["status"]}, new_data={"company_name": company, "status": status}, actor_id=user["id"], cur=cur)
+            return updated
+
+    if k != "deal":
+        raise ValidationError("Unsupported record kind.")
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT * FROM leads WHERE id = %s FOR UPDATE", (record_id,))
+        old = cur.fetchone()
+        if not old or not lead_in_scope(user, old):
+            raise LookupError("Deal not found.")
+        lead_name = clean_text(data["lead_name"], 200, keep_newlines=False) if "lead_name" in data else old["lead_name"]
+        if not lead_name:
+            raise ValidationError("lead_name cannot be blank.")
+        brand_name = clean_text(data["brand_name"], 200, keep_newlines=False) if "brand_name" in data else old["brand_name"]
+        contact_email = old["contact_email"]
+        if "contact_email" in data:
+            raw_e = str(data.get("contact_email") or "").strip()
+            contact_email = (clean_email(raw_e) or "") if raw_e else ""
+            if raw_e and not contact_email:
+                raise ValidationError("Invalid contact_email.")
+        contact_phone = clean_text(data["contact_phone"], 40, keep_newlines=False) if "contact_phone" in data else old["contact_phone"]
+        service_interest = clean_text(data["service_interest"], 200, keep_newlines=False) if "service_interest" in data else old["service_interest"]
+        notes = clean_text(data["notes"], 4000) if "notes" in data else old["notes"]
+        next_action = clean_text(data["next_action"], 300, keep_newlines=False) if "next_action" in data else old["next_action"]
+        next_due = old["next_action_due"]
+        if "next_action_due" in data:
+            raw_d = str(data.get("next_action_due") or "").strip()
+            if not raw_d:
+                next_due = None
+            else:
+                try:
+                    next_due = date.fromisoformat(raw_d)
+                except ValueError:
+                    raise ValidationError("next_action_due must be YYYY-MM-DD.") from None
+        budget = old["estimated_budget"]
+        if "estimated_budget" in data and data["estimated_budget"] not in (None, ""):
+            try:
+                budget = max(Decimal("0"), Decimal(str(data["estimated_budget"]).strip()))
+            except InvalidOperation:
+                raise ValidationError("estimated_budget must be numeric.") from None
+        org_id = old.get("organization_id")
+        if "organization_id" in data:
+            org_id = None if data["organization_id"] in (None, "", 0) else bounded_int(data["organization_id"], 1, 10_000_000)
+        person_id = old.get("primary_person_id")
+        if "primary_person_id" in data:
+            person_id = None if data["primary_person_id"] in (None, "", 0) else bounded_int(data["primary_person_id"], 1, 10_000_000)
+
+        cur.execute(
+            """
+            UPDATE leads
+            SET lead_name = %s, brand_name = %s, contact_email = %s, contact_phone = %s,
+                service_interest = %s, notes = %s, next_action = %s, next_action_due = %s,
+                estimated_budget = %s, organization_id = %s, primary_person_id = %s, updated_at = NOW()
+            WHERE id = %s RETURNING *
+            """,
+            (lead_name, brand_name, contact_email, contact_phone, service_interest, notes, next_action, next_due, budget, org_id, person_id, record_id),
+        )
+        updated = cur.fetchone()
+        log_audit("deal_updated", "lead", record_id, new_data={"lead_name": lead_name, "next_action": next_action}, actor_id=user["id"], cur=cur)
+        return updated
+
+
+def list_contacts_v3(
+    user: dict[str, Any],
+    *,
+    kind: str = "lead",
+    q: str = "",
+    stage: str = "",
+    owner_id: int | None = None,
+    lifecycle: str = "",
+    logic: str = "and",
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Filterable CRM v3 database query for leads/deals or people."""
+    from app.crm_journey import lead_visibility_clause
+
+    lim = bounded_int(limit, 1, 500)
+    joiner = " OR " if (logic or "").strip().lower() == "or" else " AND "
+    if kind == "person":
+        clauses: list[str] = []
+        params: list[Any] = []
+        if q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append("(cp.full_name ILIKE %s OR cp.email ILIKE %s OR cp.role_title ILIKE %s)")
+            params.extend([like, like, like])
+        where_extra = f"({joiner.join(clauses)})" if clauses else "TRUE"
+        return query_all(
+            f"""
+            SELECT cp.*,
+                   (SELECT string_agg(o.name, ', ' ORDER BY op.is_primary DESC, o.id)
+                    FROM organization_people op JOIN organizations o ON o.id = op.organization_id
+                    WHERE op.person_id = cp.id AND o.merged_into_id IS NULL) AS organization_names
+            FROM crm_people cp
+            WHERE cp.merged_into_id IS NULL AND {where_extra}
+            ORDER BY cp.updated_at DESC, cp.id DESC
+            LIMIT %s
+            """,  # nosec B608  # where_extra is built from static literal ILIKE clauses; q bound via %s
+            tuple(params) + (lim,),
+        )
+
+    vis_sql, vis_params = lead_visibility_clause(user, "l")
+    clauses = []
+    params = []
+    if q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(l.lead_name ILIKE %s OR l.brand_name ILIKE %s OR l.contact_email ILIKE %s)")
+        params.extend([like, like, like])
+    if stage.strip():
+        clauses.append("l.stage = %s")
+        params.append(stage.strip())
+    if owner_id is not None:
+        clauses.append("l.owner_id = %s")
+        params.append(int(owner_id))
+    if lifecycle.strip():
+        clauses.append("o.lifecycle = %s")
+        params.append(lifecycle.strip())
+    where_extra = f"({joiner.join(clauses)})" if clauses else "TRUE"
+    return query_all(
+        f"""
+        SELECT l.*, o.name AS organization_name, o.lifecycle, u.full_name AS owner_name,
+               p.full_name AS primary_person_name
+        FROM leads l
+        LEFT JOIN organizations o ON o.id = l.organization_id
+        LEFT JOIN users u ON u.id = l.owner_id
+        LEFT JOIN crm_people p ON p.id = l.primary_person_id
+        WHERE ({vis_sql}) AND {where_extra}
+        ORDER BY l.updated_at DESC, l.id DESC
+        LIMIT %s
+        """,  # nosec B608  # vis_sql from lead_visibility_clause and where_extra from static literal filters; values bound via %s
+        tuple(vis_params) + tuple(params) + (lim,),
+    )
+
+

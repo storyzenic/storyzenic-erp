@@ -3,6 +3,16 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 5: CRM v3 UI, Playbooks (Chains A-D), AI Queue & Executive Overview (behind `CRM_UI=v2|v3`, default `v2`)
+
+Decision `ADR-049`. With `CRM_UI=v2` (default), v2 CRM, Outreach, AI Command Center, and Overview behaviour remain unchanged and no `crm-v3` assets are loaded.
+
+### Added
+- **Automation v2 Playbooks & Reporting (`app/playbooks_v3.py`, `app/automation_engine.py`, `worker.py`, `app/settings_engine.py`):** Added 14 Phase 5 Automation v2 triggers and 8 actions with `FORBIDDEN_AUTOMATION_ACTIONS` and `cur=cur` transaction safety, switchable code-defined Chains A–D (`automations.playbooks_enabled`, `onboarding.start_on='deposit'`, `clients.auto_send_client_ids`), YouTube prospecting refresh (`crm.youtube_daily_quota_units`) + BD review queue, `POST /payroll/api/v3/attendance-close` -> Engine v2 payroll draft, and Monday 10:00 `Asia/Dhaka` / on-demand `generate_weekly_ceo_report`.
+- **CRM v3, Outreach, AI Q&A & Overview APIs (`app/crm_service.py`, `app/outreach_engine.py`, `app/ai_center.py`, `app/blueprints/{crm,outreach,ai_center,bi,payroll,production,accounting}.py`):** Added `/crm/api/v3/deals/board` & `/move` (422 `missing_required_fields`, `lost_reason` guard), `/crm/api/v3/records/<kind>/<id>` (`deal|person|organization|client`) + `/log-call`, `/crm/api/v3/contacts` (AND/OR filter), `/crm/api/v3/views`, `/crm/api/v3/contacts/import-preview`, `/crm/export.csv` (`crm.export`), `/crm/api/v3/proposals/<id>/sign`, `/outreach/api/v3/{sequences,youtube-searches,prospect-queue}`, `POST /ai/api/v3/qa` (strictly read-only RBAC-scoped Q&A), and `/overview/api/v3/{summary,ceo-report}` (money tiles hidden without `accounting.view`).
+- **CRM v3 UI (`static/css/crm-v3.css`, `static/js/crm-v3.js`, `templates/base.html`, `crm_pipeline.html`, `crm_org_detail.html`, `crm_person_detail.html`, `crm_organizations.html`, `crm_people.html`, `crm.html`, `outreach.html`, `outreach_inbox.html`, `ai_center.html`, `overview.html`):** Built Deals Board + Table toggle with missing-next-activity red & aging orange badges, missing-fields move modal, 3-column Record View (inline edit, unified activity stream, Client Health, Quick Actions), Saved Views + AND/OR filters + Column Picker + CSV Import Dedupe Preview + Export, consolidated Sequences/Mailboxes/YouTube Prospecting, **AI Queue** + read-only Q&A, and role-scoped Executive Overview + Weekly CEO Report card, all CSP-clean (`script-src-attr 'none'`) with Dark/Light contrast parity and `375px` mobile support.
+- **Tests & SOPs (`tests/test_v3_phase5_{chains,ui}.py`, `docs/sop/{en,bn}/14-crm-v3-automation-chains.md`):** Added Phase 5 backend chains and UI/CSP/contrast/flag/RBAC tests plus dual-language EN/BN SOP-14.
+
 ## [Unreleased] - ERP v3 Phase 4: ClickUp Importer, Parallel Drift Monitor & Retirement (Steps A-F)
 
 Migration `057_clickup_import.sql`; decision `ADR-048`. The ClickUp external adapter remains disabled/sandboxed by default with zero external HTTP calls unless explicitly enabled with live encrypted credentials.

@@ -710,16 +710,19 @@ def process_inbound_message(
                 UPDATE email_sequence_enrollments e SET status = 'replied', stopped_reason = 'inbound_reply'
                 FROM email_sequences s
                 WHERE e.sequence_id = s.id AND s.stop_on_reply = TRUE AND e.status = 'active'
-                  AND (e.thread_id = %s OR (%s IS NOT NULL AND e.lead_id = %s))
+                  AND (e.thread_id = %s OR (%s::integer IS NOT NULL AND e.lead_id = %s))
                 """,
                 (thread["id"], lead_id, lead_id),
             )
             stopped_enrollments += int(cur.rowcount or 0)
 
         try:
+            from app.crm_service import is_crm_v3
+
             trigger_automations(
                 "outreach.reply_received",
                 {"thread_id": thread["id"], "category": cat or "other", "lead_id": lead_id},
+                idempotency_key_base=f"reply:{thread['id']}:{inserted_msg['id']}" if is_crm_v3() else None,
                 cur=cur,
             )
         except Exception:
@@ -773,6 +776,18 @@ def categorize_thread(thread_id: int, category: str, actor_id: int) -> dict[str,
         if not row:
             raise LookupError("Thread not found.")
         log_audit("email_thread_categorized", "email_thread", thread_id, new_data={"category": cat}, actor_id=actor_id, cur=cur)
+        from app.crm_service import is_crm_v3
+
+        if cat == "interested" and is_crm_v3():
+            try:
+                trigger_automations(
+                    "outreach.reply_received",
+                    {"thread_id": thread_id, "category": "interested", "lead_id": row.get("lead_id")},
+                    idempotency_key_base=f"reply_cat:{thread_id}:interested",
+                    cur=cur,
+                )
+            except Exception:
+                _logger.warning("outreach.reply_received trigger failed on categorize", exc_info=True)
         return row
 
 

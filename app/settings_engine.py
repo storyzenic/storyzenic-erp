@@ -66,6 +66,10 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_extra_revision_fee": 150,
         "burn_over_servicing_percent": 85,
         "hide_editor_names_default": True,
+        "auto_send_client_ids": [],
+    },
+    "onboarding": {
+        "start_on": "deposit",
     },
     "accounting": {
         "invoice_prefix": "INV",
@@ -163,6 +167,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_chain_depth": 3,
         "max_retries": 3,
         "retry_backoff_minutes": 5,
+        "playbooks_enabled": {"chain_a": True, "chain_b": True, "chain_c": True, "chain_d": True},
     },
     "ai": {
         "monthly_budget_usd": 25,
@@ -183,6 +188,7 @@ MODULE_DEFAULTS: dict[str, dict[str, Any]] = {
 _ADMIN_SCOPED_SETTING_MODULES = ("automations",)
 _PAYROLL_SCOPED_SETTING_MODULES = ("hr",)
 _PEOPLE_SCOPED_SETTING_MODULES = ("gamification",)
+_CRM_SCOPED_SETTING_MODULES = ("onboarding",)
 
 
 def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bool:
@@ -199,6 +205,8 @@ def can_read_module_settings(user: dict[str, Any] | None, module_key: str) -> bo
         return has_permission(user, "payroll", "view")
     if module_key in _PEOPLE_SCOPED_SETTING_MODULES:
         return has_permission(user, "people", "view") or has_permission(user, "settings", "view")
+    if module_key in _CRM_SCOPED_SETTING_MODULES:
+        return has_permission(user, "crm", "view") or has_permission(user, "clients", "view")
     return has_permission(user, module_key, "view")
 
 
@@ -308,6 +316,7 @@ FINANCIAL_MODULE_SETTINGS = {
     ("ai", "monthly_budget_usd"),
     ("gamification", "auto_confirm_days"),
     ("gamification", "enabled"),
+    ("clients", "auto_send_client_ids"),
 }
 
 # Settings that may change immediately. Every MODULE_DEFAULTS key must be in exactly one of the two sets
@@ -356,6 +365,8 @@ IMMEDIATE_MODULE_SETTINGS = {
     ("outreach", "sending_enabled"),
     ("crm", "first_response_hours"),
     ("crm", "free_mail_domains"),
+    ("onboarding", "start_on"),
+    ("automations", "playbooks_enabled"),
 }
 
 
@@ -655,10 +666,15 @@ MODULE_SETTING_SPECS: dict[tuple[str, str], Any] = {
     ("helpdesk", "priority_slas_hours"): _v_str_num_map(4, 1, 2160, _PRIORITY_KEYS),
     ("assets", "categories"): _v_list(50, lambda lbl, v: _v_str(60)(lbl, v)),
     ("clients", "hide_editor_names_default"): _v_bool,
+    ("clients", "auto_send_client_ids"): _v_list(500, lambda lbl, v: _v_num(1, 10_000_000, True)(lbl, v)),
+    ("onboarding", "start_on"): _v_str(20, choices=("signature", "deposit")),
     ("automations", "v2_enabled"): _v_bool,
     ("automations", "max_chain_depth"): _v_num(1, 3, True),
     ("automations", "max_retries"): _v_num(0, 10, True),
     ("automations", "retry_backoff_minutes"): _v_num(0, 1440, True),
+    ("automations", "playbooks_enabled"): lambda lbl, v: _v_object_fields(
+        {k: _v_bool for k in ("chain_a", "chain_b", "chain_c", "chain_d")}
+    )(lbl, v),
     ("crm", "youtube_daily_quota_units"): _v_num(0, 1_000_000, True),
     ("crm", "first_response_hours"): _v_num(0.25, 72),
     ("crm", "free_mail_domains"): _DOMAIN_LIST,

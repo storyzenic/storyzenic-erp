@@ -672,6 +672,42 @@ def run_calendar_watch_renewal() -> dict[str, Any]:
     return renew_expiring_watch_channels(hours_ahead=48)
 
 
+def run_chain_b_nudges() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_b_nudges as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_chain_c_dunning() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_c_dunning as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_chain_d_weekly_prospects() -> dict[str, int]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_chain_d_weekly_prospects as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
+def run_weekly_ceo_report_job() -> dict[str, Any]:
+    from app.crm_service import is_crm_v3
+    from app.playbooks_v3 import run_weekly_ceo_report_job as _run
+
+    if not is_crm_v3():
+        return {"skipped": 1}
+    return _run()
+
+
 STEP_STATUS: dict[str, dict[str, Any]] = {}
 CORE_STEPS = (
     "sla_check",
@@ -905,10 +941,12 @@ def run_once() -> "TickResult | bool":
         t_guard = step("time_entry_guard", run_time_entry_guard)
         t_nudges = step("running_timer_nudges", run_running_timer_nudges)
         gam_conf = step("gamification_auto_confirm", run_gamification_auto_confirm)
+        cb_nudges = step("chain_b_nudges", run_chain_b_nudges)
         auto_time = step("automation_time_triggers", run_automation_time_triggers)
         subs = step("subscription_alerts", run_subscription_alerts)
         rets = step("monthly_retainer_drafts", run_monthly_retainer_drafts)
         inv_auto = step("overdue_invoice_automations", run_overdue_invoice_automations)
+        cc_dun = step("chain_c_dunning", run_chain_c_dunning)
         auto_q = step("automation_outbox", process_pending_automation_runs)
         int_outbox = step("integration_outbox", process_queued_integration_events)
         cu_rec = step("clickup_reconcile", run_clickup_reconcile)
@@ -918,6 +956,8 @@ def run_once() -> "TickResult | bool":
         crm_dedupe = step("crm_dedupe_scan", scan_crm_dedupe_candidates)
         step("website_lead_intake", run_website_lead_intake)
         yt_sync = step("youtube_metrics_refresh", run_youtube_metrics_refresh)
+        cd_prosp = step("chain_d_prospecting", run_chain_d_weekly_prospects)
+        ceo_rep = step("weekly_ceo_report", run_weekly_ceo_report_job)
         mb_sync = step("mailbox_sync", run_mailbox_sync)
         out_send = step("outreach_sender", run_outreach_sender)
         out_dns = step("outreach_dns_checks", run_outreach_dns_checks)
@@ -933,8 +973,8 @@ def run_once() -> "TickResult | bool":
         retention = step("retention_cleanup", run_retention_cleanup)
         step("operational_retention", purge_expired_operational_rows)
         logger.info(
-            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, auto_time=%s, cu_rec=%s, cu_drift=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
-            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, auto_time, cu_rec, cu_drift, g_roll, l_score, crm_dedupe, yt_sync, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
+            "Worker tick complete: sla=%s, stale_devices=%s, chan_health=%s, absent_mat=%s, rf_scan=%s, rf_rem=%s, pay_auto=%s, pay_hold=%s, t_guard=%s, t_nudges=%s, gam_conf=%s, cb_nudges=%s, auto_time=%s, cu_rec=%s, cu_drift=%s, g_roll=%s, l_score=%s, crm_dedupe=%s, yt_sync=%s, cd_prosp=%s, ceo_rep=%s, mb_sync=%s, out_send=%s, out_dns=%s, ai_q=%s, sub_alerts=%s, retainer_drafts=%s, overdue_auto=%s, cc_dun=%s, auto_q=%s, int_outbox=%s, oauth_ref=%s, cal_sync=%s, cal_watch=%s, seq_runs=%s, campaigns_resumed=%s, purged_logins=%s, retention=%s, retention_events=%s",
+            sla, stale, chan_health, absent_mat, rf_scan, rf_rem, pay_auto, pay_hold, t_guard, t_nudges, gam_conf, cb_nudges, auto_time, cu_rec, cu_drift, g_roll, l_score, crm_dedupe, yt_sync, cd_prosp, ceo_rep, mb_sync, out_send, out_dns, ai_q, subs, rets, inv_auto, cc_dun, auto_q, int_outbox, oauth_ref, cal_sync, cal_watch, seq_runs, camp_resumed, purged_logins, retention, retention_events,
         )
         return TickResult(stats["ok"], stats["failed"], all(STEP_STATUS.get(step, {}).get("ok") for step in CORE_STEPS))
     finally:

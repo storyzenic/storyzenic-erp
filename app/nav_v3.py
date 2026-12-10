@@ -135,11 +135,26 @@ def grouped_nav(user: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Sidebar groups for `user`: [{group, items: [{key, title, link, icon, module}]}], empty groups dropped."""
     if not user:
         return []
+    from app.crm_service import is_crm_v3
+
+    crm_v3 = is_crm_v3()
     nav = get_user_nav_items(user)
     visible_modules = {str(m["module_key"]) for m in nav}
     placed_modules: set[str] = set()
     out: dict[str, list[dict[str, Any]]] = {name: [] for name in GROUP_ORDER}
     for group, items in NAV_GROUPS:
+        if group == "Sales" and crm_v3:
+            items = (
+                ("crm_pipeline", "Deals", "/crm/pipeline", "crm", "view", "briefcase"),
+                ("crm_people", "People", "/crm/people", "crm", "view", "users"),
+                ("crm_organizations", "Organizations", "/crm/organizations", "crm", "view", "briefcase"),
+                ("crm_meetings", "Meetings", "/crm/meetings", "crm", "view", "calendar"),
+                ("outreach", "Sequences", "/outreach", "outreach", "view", "file"),
+                ("outreach_inbox", "Replies", "/outreach/inbox", "outreach", "view", "bell"),
+                ("crm_proposals", "Proposals", "/crm?tab=proposals", "crm", "view", "file"),
+                ("clients", "Clients", "/clients", "clients", "view", "briefcase"),
+                ("website", "Website", "/website", "website", "view", "monitor"),
+            )
         for key, title, href, module_key, action, icon in items:
             placed_modules.add(module_key)
             if _item_visible(user, visible_modules, module_key, action, key):

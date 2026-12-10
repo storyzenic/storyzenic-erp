@@ -993,6 +993,7 @@ def test_e51_run_once_reports_failed_steps_so_heartbeat_is_not_refreshed(app, mo
         "run_overdue_invoice_automations", "process_pending_automation_runs", "process_queued_integration_events", "refresh_expiring_oauth_tokens",
         "cleanup_stale_login_attempts", "purge_expired_operational_rows",
         "run_calendar_sync", "run_calendar_watch_renewal", "cleanup_retention", "run_retention_cleanup", "run_website_lead_intake",
+        "run_chain_b_nudges", "run_chain_c_dunning", "run_chain_d_weekly_prospects", "run_weekly_ceo_report_job",
     ):
         monkeypatch.setattr(worker, name, lambda: (_ for _ in ()).throw(RuntimeError("down")))
     import app.crm_journey as journey

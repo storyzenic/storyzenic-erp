@@ -26,6 +26,12 @@
     <button class="sz-tab" role="tab" aria-selected="false" aria-controls="tab-sources" id="tab-btn-sources" data-tab="sources">Lead Sources &amp; Rules</button>
   </div>
   <div class="sz-crm-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    {% if is_crm_v3 and can_export %}
+    <a class="br-btn" href="/crm/export.csv?kind=leads">Export CSV</a>
+    {% endif %}
+    {% if is_crm_v3 and can_create %}
+    <button class="br-btn" type="button" id="c3-csv-preview-btn">Import Dedupe Preview</button>
+    {% endif %}
     {% if can_create %}
     <button class="br-btn" type="button" data-click="openModal('import-leads-modal')">Import CSV</button>
     {% endif %}
@@ -37,6 +43,84 @@
 </div>
 
 <div class="sz-panel active" id="tab-leads" role="tabpanel" aria-labelledby="tab-btn-leads">
+  {% if is_crm_v3 %}
+  <div id="sz-c3-contacts-root" data-kind="lead">
+    <div class="br-card sz-c3-toolbar" style="margin-bottom:10px;">
+      <div class="sz-c3-toolbar-group">
+        <input id="c3-flt-q" class="br-input" aria-label="Database search" placeholder="DB Search name, brand, email..." style="min-width:190px;">
+        <select id="c3-flt-stage" class="br-select" aria-label="Database stage filter" style="width:auto;">
+          <option value="">All Stages</option>
+          {% for s in stages %}<option value="{{ s }}">{{ s.replace('_', ' ').title() }}</option>{% endfor %}
+        </select>
+        <select id="c3-flt-owner" class="br-select" aria-label="Database owner filter" style="width:auto;">
+          <option value="">All Owners</option>
+          {% for u in bd_users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}
+        </select>
+        <select id="c3-flt-logic" class="br-select" aria-label="AND/OR logic" style="width:auto;">
+          <option value="and">AND</option>
+          <option value="or">OR</option>
+        </select>
+        <button type="button" class="br-btn" id="c3-flt-apply">Query DB</button>
+      </div>
+      <div class="sz-c3-toolbar-group">
+        <select id="c3-saved-view-sel" class="br-select" aria-label="Saved views" style="width:auto;min-width:130px;">
+          <option value="">Saved Views...</option>
+        </select>
+        <button type="button" class="br-btn" id="c3-save-view-btn">Save View</button>
+        <button type="button" class="br-btn" id="c3-del-view-btn">Delete</button>
+        <button type="button" class="br-btn" id="c3-col-picker-btn">Columns</button>
+      </div>
+    </div>
+    <div id="c3-col-picker" class="sz-c3-col-picker" hidden>
+      <label><input type="checkbox" value="name" checked> Lead / Brand</label>
+      <label><input type="checkbox" value="stage" checked> Stage</label>
+      <label><input type="checkbox" value="budget" checked> Budget</label>
+      <label><input type="checkbox" value="owner" checked> Owner</label>
+      <label><input type="checkbox" value="next" checked> Next Activity</label>
+    </div>
+    <div class="br-table-wrap" style="margin-bottom:12px;">
+      <table class="br-table" id="c3-contacts-db-tbl">
+        <thead>
+          <tr>
+            <th data-c3-col="name">Lead / Brand</th>
+            <th data-c3-col="stage">Stage</th>
+            <th data-c3-col="budget" class="sz-num">Budget</th>
+            <th data-c3-col="owner">Owner</th>
+            <th data-c3-col="next">Next Activity</th>
+          </tr>
+        </thead>
+        <tbody id="c3-contacts-tbody">
+          {% for l in leads[:40] %}
+          <tr>
+            <td data-c3-col="name"><strong>{{ l.lead_name }}</strong><div style="font-size:11.5px;color:var(--text-muted);">{{ l.brand_name }} {% if l.contact_email %}· {{ l.contact_email }}{% endif %}</div></td>
+            <td data-c3-col="stage"><span class="br-badge">{{ l.stage.replace('_', ' ').title() }}</span></td>
+            <td data-c3-col="budget" class="sz-num sz-c3-num">{{ l.currency }} {{ l.estimated_budget }}</td>
+            <td data-c3-col="owner">{{ l.owner_name or 'Unassigned' }}</td>
+            <td data-c3-col="next">{{ l.next_action or '-' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if can_create %}
+    <div class="sz-c3-modal-backdrop" id="c3-import-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-imp-heading">
+      <div class="sz-c3-modal-card">
+        <h3 id="c3-imp-heading" style="margin:0;">CSV Import Dedupe Preview</h3>
+        <div class="sz-c3-inline-field">
+          <label for="c3-imp-csv-text">Paste CSV (name, email, brand_name, channel_url, domain)</label>
+          <textarea id="c3-imp-csv-text" rows="5" class="br-input" placeholder="lead_name,contact_email,brand_name&#10;Sam,sam@creator.io,Sam Channel"></textarea>
+        </div>
+        <div id="c3-imp-preview-out"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="br-btn" id="c3-imp-close">Close</button>
+          <button type="button" class="br-btn" id="c3-imp-run-preview">Preview Dedupe</button>
+          <button type="button" class="br-btn br-btn-primary" id="c3-imp-commit-btn" hidden>Commit Import</button>
+        </div>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
   <div class="br-card sz-crm-toolbar" style="margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
     <label class="sz-sr-only" for="crm-search">Filter leads</label>
     <input class="br-input" id="crm-search" aria-label="Filter leads" placeholder="Search brand, contact, or email..." style="max-width:220px;" data-input="filterLeadsTable()">
@@ -323,6 +407,9 @@
               <a class="br-btn" style="padding:4px 8px;font-size:11px;" href="/pdf/proposal/{{ p.id }}.pdf" target="_blank" rel="noopener">PDF</a>
               {% if can_edit %}
               <button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" data-click="createESign('proposal', {{ p.id }})">E-Sign Link</button>
+              {% endif %}
+              {% if is_crm_v3 and can_edit and p.status in ('draft', 'sent') %}
+              <button class="br-btn" type="button" style="padding:4px 8px;font-size:11px;" data-c3-sign-proposal="{{ p.id }}">Sign (Chain A)</button>
               {% endif %}
               {% if p.status not in ('converted', 'declined') and can_edit %}
               <button class="br-btn br-btn-danger" type="button" style="padding:4px 8px;font-size:11px;" data-click="declineProposal({{ p.id }})">Decline</button>

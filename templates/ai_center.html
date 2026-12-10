@@ -1,7 +1,7 @@
 {% extends "base.html" %}
-{% block title %}AI Command Center — {{ app_name }}{% endblock %}
-{% block page_title %}AI COMMAND CENTER{% endblock %}
-{% block page_sub %}APPROVE-FIRST AI WORKBENCH · BUDGET-CAPPED &amp; PROMPT-ISOLATED{% endblock %}
+{% block title %}{% if is_crm_v3 %}AI Queue — {{ app_name }}{% else %}AI Command Center — {{ app_name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_crm_v3 %}AI QUEUE{% else %}AI COMMAND CENTER{% endif %}{% endblock %}
+{% block page_sub %}{% if is_crm_v3 %}APPROVE-FIRST AI PROPOSALS · DRAFTS, SCORES, TASKS &amp; DIGESTS · READ-ONLY BUSINESS Q&amp;A{% else %}APPROVE-FIRST AI WORKBENCH · BUDGET-CAPPED &amp; PROMPT-ISOLATED{% endif %}{% endblock %}
 {% block back_url %}/{% endblock %}
 
 {% block content %}
@@ -10,6 +10,171 @@
 @media (max-width: 960px) { .sz-ai-grid { grid-template-columns: 1fr; } }
 </style>
 
+{% if is_crm_v3 %}
+<div id="sz-c3-ai-root">
+  {% set pct = (budget.spent_usd / budget.monthly_budget_usd * 100) if budget.monthly_budget_usd > 0 else 100 %}
+  <div class="br-card" style="margin-bottom:14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong style="font-size:14px;">AI Queue Budget</strong>
+        <span class="sz-c3-num" style="font-size:13px;margin-left:8px;">${{ '%.2f'|format(budget.spent_usd) }} / ${{ '%.2f'|format(budget.monthly_budget_usd) }}</span>
+        <span class="br-badge {{ 'ok' if budget.enabled else 'warn' }}" style="margin-left:6px;">{{ 'Gateway Active' if budget.enabled else 'Template Fallback' }}</span>
+      </div>
+      {% if can('ai', 'create') %}
+      <form id="queue-ai-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <select name="job_type" class="br-input" aria-label="AI Job Type">
+          <option value="outreach_draft">Email Draft</option>
+          <option value="lead_enrichment">Lead Score / Enrichment</option>
+          <option value="channel_audit">Channel Audit</option>
+          <option value="followup_draft">Follow-up / Digest</option>
+        </select>
+        <select name="entity_id" class="br-input" aria-label="Target Lead" required>
+          {% for l in leads %}
+          <option value="{{ l.id }}">Lead: {{ l.lead_name }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="br-btn br-btn-primary">Queue Proposal</button>
+      </form>
+      {% endif %}
+    </div>
+    <div style="height:8px;background:var(--surface-2);border-radius:4px;overflow:hidden;margin-top:8px;" role="progressbar" aria-label="AI monthly spend" aria-valuenow="{{ pct|int }}" aria-valuemin="0" aria-valuemax="100">
+      <div style="height:100%;width:{{ [100, [0, pct]|max]|min }}%;background:var(--accent);"></div>
+    </div>
+  </div>
+
+  <!-- Top Queue: Pending Email Drafts & AI Proposals -->
+  {% if outreach_drafts_pending %}
+  <div class="br-card" style="margin-bottom:14px;">
+    <h2 style="margin:0 0 10px;font-size:14px;">Pending Email Drafts &amp; Digests ({{ outreach_drafts_pending|length }})</h2>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for od in outreach_drafts_pending %}
+      <div class="sz-c3-step-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <span class="sz-c3-badge sz-c3-badge-info">{{ od.origin }}</span>
+            <strong>{{ od.subject or '(no subject)' }}</strong>
+            {% if od.lead_name %}<span style="font-size:12px;color:var(--text-secondary);">· {{ od.lead_name }}</span>{% endif %}
+            {% if od.person_name %}<span style="font-size:12px;color:var(--text-secondary);">({{ od.person_name }})</span>{% endif %}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            {% if can('outreach', 'approve') %}
+            <button type="button" class="br-btn br-btn-primary c3-od-approve" data-id="{{ od.id }}" style="padding:3px 9px;font-size:11.5px;">Approve</button>
+            <button type="button" class="br-btn c3-od-reject" data-id="{{ od.id }}" style="padding:3px 9px;font-size:11.5px;">Reject</button>
+            {% endif %}
+            {% if can('outreach', 'edit') %}
+            <button type="button" class="br-btn c3-od-edit" data-id="{{ od.id }}" data-subject="{{ od.subject }}" data-body="{{ od.body_text }}" style="padding:3px 9px;font-size:11.5px;">Edit</button>
+            {% endif %}
+          </div>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-secondary);white-space:pre-wrap;">{{ od.body_text[:280] }}{% if od.body_text|length > 280 %}...{% endif %}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="sz-ai-grid" style="margin-bottom:14px;">
+    <div class="br-card br-table-wrap">
+      <h2 style="margin:0 0 10px 0;font-size:14px;">AI Proposal Queue ({{ jobs|length }})</h2>
+      <table class="br-table">
+        <thead>
+          <tr>
+            <th scope="col">Proposal</th>
+            <th scope="col">Target</th>
+            <th scope="col">Source</th>
+            <th scope="col">Status</th>
+            <th scope="col">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for j in jobs %}
+          <tr style="{{ 'background:var(--surface-2);' if selected_job and j.id == selected_job.id else '' }}">
+            <td><a href="/ai?job_id={{ j.id }}" style="font-weight:600;color:var(--text-primary);">{{ j.job_type }}</a></td>
+            <td style="font-size:12px;">{{ j.entity_kind }} #{{ j.entity_id }}</td>
+            <td><span class="br-badge">{{ 'Template' if (j.status == 'fallback_done' or j.provider == 'template') else (j.model or j.provider or 'Pending') }}</span></td>
+            <td><span class="br-badge {{ 'ok' if j.status == 'approved' else 'bad' if j.status in ('rejected', 'failed') else 'warn' }}">{{ j.status }}</span></td>
+            <td class="sz-c3-num" style="font-size:12px;">${{ '%.4f'|format((j.cost_usd_micros or 0) / 1000000.0) }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" style="color:var(--text-secondary);">No AI proposals queued yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="br-card">
+      {% if selected_job %}
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;font-size:15px;">#{{ selected_job.id }} · {{ selected_job.job_type }}</h2>
+        <span class="br-badge">{{ 'Template' if (selected_job.status == 'fallback_done' or selected_job.provider == 'template') else (selected_job.model or selected_job.provider) }}</span>
+      </div>
+
+      {% if selected_job.evidence_urls %}
+      <div style="margin-bottom:10px;font-size:12px;">
+        <strong>Evidence Links:</strong>
+        {% for u in selected_job.evidence_urls %}
+        <div><a href="{{ u }}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">{{ u }}</a></div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      <label for="ai-output-editor" style="font-size:12px;color:var(--text-secondary);">Edit Proposal Output JSON before Approve</label>
+      <textarea id="ai-output-editor" rows="10" class="br-input" style="font-family:var(--font-mono);font-size:12px;margin-top:4px;">{{ selected_job.output_json|tojson(indent=2) }}</textarea>
+
+      {% if selected_job.last_error %}
+      <div style="margin-top:8px;font-size:12px;color:var(--br-out);">Error: {{ selected_job.last_error }}</div>
+      {% endif %}
+
+      {% if can('ai', 'approve') and selected_job.status in ('awaiting_review', 'fallback_done') %}
+      <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <div>
+          <label for="ai-review-note" style="font-size:12px;">Review Note (required for reject)</label>
+          <input id="ai-review-note" class="br-input" placeholder="Reviewed tone and facts">
+        </div>
+        <div id="ai-action-err" style="font-size:12px;color:var(--br-out);" aria-live="polite"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="br-btn br-btn-primary" id="ai-approve-btn" data-id="{{ selected_job.id }}">
+            {{ 'Approve & Queue Draft' if selected_job.job_type in ('outreach_draft', 'followup_draft') else 'Approve & Apply' }}
+          </button>
+          <button type="button" class="br-btn" id="ai-reject-btn" data-id="{{ selected_job.id }}">Reject</button>
+        </div>
+      </div>
+      {% endif %}
+      {% else %}
+      <p style="margin:0;color:var(--text-secondary);font-size:13px;">Select a proposal from the queue to approve, edit, or reject.</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Strictly Read-Only Business Q&A Box -->
+  <div class="br-card sz-c3-qa-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h2 style="margin:0;font-size:15px;">Read-Only Business Q&amp;A</h2>
+      <span class="sz-c3-badge sz-c3-badge-info">Read-only · No send, pay, or delete</span>
+    </div>
+    <div class="sz-c3-qa-chips">
+      <button type="button" class="br-btn c3-qa-chip" data-q="Which clients are late on payment?" style="padding:3px 9px;font-size:11.5px;">Which clients are late on payment?</button>
+      <button type="button" class="br-btn c3-qa-chip" data-q="Who is closest to Tier 4?" style="padding:3px 9px;font-size:11.5px;">Who is closest to Tier 4?</button>
+      <button type="button" class="br-btn c3-qa-chip" data-q="What is at risk in production?" style="padding:3px 9px;font-size:11.5px;">What is at risk in production?</button>
+      <button type="button" class="br-btn c3-qa-chip" data-q="How is the sales pipeline?" style="padding:3px 9px;font-size:11.5px;">How is the sales pipeline?</button>
+    </div>
+    <form id="c3-qa-form" style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input id="c3-qa-input" class="br-input" aria-label="Ask a read-only business question" placeholder="Ask about invoices, pipeline, SLA risk, attendance, or points..." style="flex:1 1 260px;" required>
+      <button type="submit" class="br-btn br-btn-primary">Ask (Read-Only)</button>
+    </form>
+    <div id="c3-qa-output" class="sz-c3-qa-answer" hidden aria-live="polite"></div>
+  </div>
+
+  <!-- Shared Quick Action Modal (for editing pending outreach drafts) -->
+  <div class="sz-c3-modal-backdrop" id="c3-quick-action-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-qa-modal-title">
+    <div class="sz-c3-modal-card">
+      <h3 id="c3-qa-modal-title" style="margin:0;">Edit Draft</h3>
+      <div id="c3-qa-modal-err" style="font-size:12px;color:var(--st-danger);" aria-live="polite"></div>
+      <div id="c3-qa-modal-body"></div>
+    </div>
+  </div>
+</div>
+{% else %}
 {% set pct = (budget.spent_usd / budget.monthly_budget_usd * 100) if budget.monthly_budget_usd > 0 else 100 %}
 <div class="br-card" style="margin-bottom:14px;">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -112,6 +277,7 @@
     {% endif %}
   </div>
 </div>
+{% endif %}
 
 <script nonce="{{ csp_nonce }}">
 var csrfMeta = document.querySelector('meta[name="csrf-token"]');

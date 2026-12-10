@@ -37,8 +37,9 @@ from app.payroll_engine import (
 )
 from app.pdf_engine import build_payslip_pdf
 from app.rbac import decide, has_permission, is_superadmin_user, require_login, require_module
+from app.safe_input import ValidationError
 from app.settings_engine import get_setting
-from app.utils import d2, today_dhaka
+from app.utils import d2, get_json_object, today_dhaka
 
 payroll_bp = Blueprint("payroll", __name__)
 logger = logging.getLogger("storyzenic.payroll")
@@ -1041,6 +1042,21 @@ def api_rebuild_payroll_run(run_id: int):
     except PayrollBlockingError as exc:
         return jsonify({"error": str(exc), "warnings": exc.warnings}), 422
     return jsonify({"ok": True, "payroll_run": run, "rebuilt": rebuilt, "warnings": plan["warnings"], "lines_sha256": plan["lines_sha256"]})
+
+
+@payroll_bp.route("/payroll/api/v3/attendance-close", methods=["POST"])
+@require_module("payroll", "create")
+def api_v3_close_attendance_month():
+    """Close attendance month & fire month.attendance_closed -> Chain C Engine v2 draft payroll run."""
+    from app.playbooks_v3 import close_attendance_month
+
+    data = get_json_object()
+    month_key = str(data.get("month_key") or "").strip()
+    try:
+        res = close_attendance_month(month_key, g.current_user["id"])
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res)
 
 
 @payroll_bp.route("/payroll/api/runs/<int:run_id>/verify", methods=["POST"])

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from flask import Blueprint, g, jsonify, render_template, request
 
+from app.audit import log_audit
 from app.auth import require_recent_auth
-from app.db import query_all, query_one
+from app.db import db_cursor, query_all, query_one
 from app.outreach_engine import (
     approve_draft,
     categorize_thread,
@@ -59,10 +60,24 @@ def outreach_page():
         "SELECT DISTINCT ON (domain) * FROM outreach_dns_checks ORDER BY domain, checked_at DESC LIMIT 50"
     )
     leads = query_all("SELECT id, lead_name, contact_email FROM leads WHERE email_opt_out = FALSE ORDER BY id DESC LIMIT 100")
+    from app.crm_service import is_crm_v3
+
+    sequences_v3 = []
+    youtube_searches = []
+    prospect_queue = []
+    if is_crm_v3():
+        from app.playbooks_v3 import list_prospect_queue, list_youtube_searches
+
+        sequences_v3 = _list_sequences_v3()
+        youtube_searches = list_youtube_searches(g.current_user)
+        prospect_queue = list_prospect_queue()
     return render_template(
         "outreach.html",
         drafts=drafts,
         sequences=sequences,
+        sequences_v3=sequences_v3,
+        youtube_searches=youtube_searches,
+        prospect_queue=prospect_queue,
         mailboxes=mailboxes,
         dns_checks=dns_checks,
         leads=leads,
@@ -263,3 +278,188 @@ def api_outreach_thread_reply(thread_id: int):
     except ValidationError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"ok": True, "draft": draft}), 201
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 5: Consolidated Sequences, YouTube Searches & Prospect Queue
+# ---------------------------------------------------------------------------
+
+def _list_sequences_v3() -> list[dict]:
+    seqs = query_all(
+        """
+        SELECT s.*,
+               (SELECT COUNT(*) FROM email_sequence_enrollments e WHERE e.sequence_id = s.id AND e.status = 'active') AS active_enrollments
+        FROM email_sequences s
+        ORDER BY s.id DESC
+        LIMIT 100
+        """
+    )
+    seq_ids = [int(s["id"]) for s in seqs]
+    steps_by_seq: dict[int, list[dict]] = {}
+    if seq_ids:
+        steps = query_all(
+            """
+            SELECT st.*,
+                   COALESCE((SELECT COUNT(*) FROM email_deliveries ed WHERE ed.sequence_id = st.sequence_id AND ed.step_order = st.step_order AND ed.status <> 'queued'), 0) AS sent_count,
+                   COALESCE((SELECT COUNT(*) FROM email_deliveries ed WHERE ed.sequence_id = st.sequence_id AND ed.step_order = st.step_order AND ed.opened_at IS NOT NULL), 0) AS opened_count,
+                   COALESCE((SELECT COUNT(*) FROM email_deliveries ed WHERE ed.sequence_id = st.sequence_id AND ed.step_order = st.step_order AND ed.status = 'replied'), 0) AS replied_count,
+                   COALESCE((SELECT COUNT(*) FROM email_deliveries ed WHERE ed.sequence_id = st.sequence_id AND ed.step_order = st.step_order AND ed.status = 'bounced'), 0) AS bounced_count
+            FROM email_sequence_steps st
+            WHERE st.sequence_id = ANY(%s)
+            ORDER BY st.sequence_id, st.step_order ASC
+            """,
+            (seq_ids,),
+        )
+        for st in steps:
+            steps_by_seq.setdefault(int(st["sequence_id"]), []).append(st)
+    for s in seqs:
+        s["steps"] = steps_by_seq.get(int(s["id"]), [])
+    return seqs
+
+
+@outreach_bp.route("/outreach/api/v3/sequences", methods=["GET", "POST"])
+@require_module("outreach", "view")
+def api_v3_sequences():
+    if request.method == "GET":
+        return jsonify({"ok": True, "sequences": _list_sequences_v3()})
+    from app.rbac import has_permission
+
+    if not has_permission(g.current_user, "outreach", "create"):
+        return jsonify({"error": "Forbidden"}), 403
+    data = get_json_object()
+    name = clean_text(data.get("name"), 140, keep_newlines=False)
+    if not name:
+        return jsonify({"error": "Sequence name is required"}), 400
+    desc = clean_text(data.get("description") or "", 500)
+    trig = str(data.get("trigger_type") or "manual").strip()
+    if trig not in ("manual", "lead_created", "proposal_sent", "client_onboarded"):
+        return jsonify({"error": "Invalid trigger_type"}), 400
+    mailbox_pool = [bounded_int(x, 1, 10_000_000) for x in (data.get("mailbox_pool") or [])[:20]]
+    steps = data.get("steps") if isinstance(data.get("steps"), list) else []
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO email_sequences (
+                name, description, trigger_type, stop_on_reply, stop_on_bounce,
+                mailbox_pool, require_draft_approval, is_active, created_by
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE, %s)
+            RETURNING *
+            """,
+            (
+                name,
+                desc,
+                trig,
+                bool(data.get("stop_on_reply", True)),
+                bool(data.get("stop_on_bounce", True)),
+                mailbox_pool,
+                bool(data.get("require_draft_approval", True)),
+                g.current_user["id"],
+            ),
+        )
+        seq = cur.fetchone()
+        for idx, st in enumerate(steps[:20], start=1):
+            if not isinstance(st, dict):
+                continue
+            subj = clean_text(st.get("subject") or "", 300, keep_newlines=False)
+            body = str(st.get("body_text") or "").strip()[:20000]
+            if not subj or not body:
+                continue
+            cur.execute(
+                """
+                INSERT INTO email_sequence_steps (sequence_id, step_order, delay_days, subject, body_text)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (sequence_id, step_order) DO UPDATE SET delay_days = EXCLUDED.delay_days, subject = EXCLUDED.subject, body_text = EXCLUDED.body_text
+                """,
+                (seq["id"], bounded_int(st.get("step_order", idx), 1, 50), bounded_int(st.get("delay_days", 0), 0, 180), subj, body),
+            )
+        log_audit("outreach_sequence_created", "email_sequence", seq["id"], new_data={"name": name, "steps": len(steps)}, cur=cur)
+    return jsonify({"ok": True, "sequence": seq}), 201
+
+
+@outreach_bp.route("/outreach/api/v3/sequences/<int:seq_id>/steps", methods=["POST"])
+@require_module("outreach", "edit")
+def api_v3_sequence_add_step(seq_id: int):
+    if not query_one("SELECT id FROM email_sequences WHERE id = %s", (seq_id,)):
+        return jsonify({"error": "Sequence not found"}), 404
+    data = get_json_object()
+    subj = clean_text(data.get("subject") or "", 300, keep_newlines=False)
+    body = str(data.get("body_text") or "").strip()[:20000]
+    if not subj or not body:
+        return jsonify({"error": "subject and body_text are required"}), 400
+    step_order = bounded_int(data.get("step_order") or 1, 1, 50)
+    delay_days = bounded_int(data.get("delay_days") or 0, 0, 180)
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO email_sequence_steps (sequence_id, step_order, delay_days, subject, body_text)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (sequence_id, step_order) DO UPDATE SET delay_days = EXCLUDED.delay_days, subject = EXCLUDED.subject, body_text = EXCLUDED.body_text
+            RETURNING *
+            """,
+            (seq_id, step_order, delay_days, subj, body),
+        )
+        step = cur.fetchone()
+    return jsonify({"ok": True, "step": step}), 201
+
+
+@outreach_bp.route("/outreach/api/v3/youtube-searches", methods=["GET", "POST"])
+@require_module("outreach", "view")
+def api_v3_youtube_searches():
+    from app.playbooks_v3 import create_youtube_search, list_youtube_searches
+    from app.rbac import has_permission
+
+    if request.method == "GET":
+        return jsonify({"ok": True, "searches": list_youtube_searches(g.current_user)})
+    if not has_permission(g.current_user, "outreach", "create"):
+        return jsonify({"error": "Forbidden"}), 403
+    try:
+        search = create_youtube_search(g.current_user["id"], get_json_object())
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "search": search}), 201
+
+
+@outreach_bp.route("/outreach/api/v3/youtube-searches/<int:search_id>/refresh", methods=["POST"])
+@require_module("outreach", "edit")
+def api_v3_refresh_youtube_search(search_id: int):
+    from app.playbooks_v3 import refresh_youtube_search
+
+    data = get_json_object()
+    cands = data.get("candidates") if isinstance(data.get("candidates"), list) else None
+    try:
+        res = refresh_youtube_search(search_id, g.current_user["id"], candidates_override=cands)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(res)
+
+
+@outreach_bp.route("/outreach/api/v3/prospect-queue", methods=["GET"])
+@require_module("outreach", "view")
+def api_v3_prospect_queue():
+    from app.playbooks_v3 import list_prospect_queue
+
+    return jsonify({"ok": True, "items": list_prospect_queue()})
+
+
+@outreach_bp.route("/outreach/api/v3/prospect-queue/<item_id>/decide", methods=["POST"])
+@require_module("outreach", "approve")
+def api_v3_decide_prospect(item_id: str):
+    from app.playbooks_v3 import decide_prospect_candidate
+
+    data = get_json_object()
+    seq_id = bounded_int(data["sequence_id"], 1, 10_000_000) if data.get("sequence_id") else None
+    try:
+        res = decide_prospect_candidate(
+            item_id,
+            str(data.get("decision") or ""),
+            g.current_user["id"],
+            sequence_id=seq_id,
+            reason=str(data.get("reason") or ""),
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res)

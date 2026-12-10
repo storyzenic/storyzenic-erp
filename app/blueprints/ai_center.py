@@ -5,6 +5,7 @@ from flask import Blueprint, g, jsonify, render_template, request
 
 from app.ai_center import (
     BudgetExhaustedError,
+    answer_readonly_qa,
     approve_ai_job,
     get_ai_budget_status,
     process_one_ai_job,
@@ -37,7 +38,30 @@ def ai_command_center_page():
     selected = next((j for j in jobs if int(j["id"]) == selected_id), None) if selected_id else None
     budget = get_ai_budget_status()
     leads = query_all("SELECT id, lead_name FROM leads ORDER BY id DESC LIMIT 50")
-    return render_template("ai_center.html", jobs=jobs, selected_job=selected, budget=budget, leads=leads)
+    from app.crm_service import is_crm_v3
+
+    outreach_drafts_pending = (
+        query_all(
+            """
+            SELECT od.*, l.lead_name, p.full_name AS person_name
+            FROM outreach_drafts od
+            LEFT JOIN leads l ON l.id = od.lead_id
+            LEFT JOIN crm_people p ON p.id = od.person_id
+            WHERE od.status = 'pending_review'
+            ORDER BY od.id DESC LIMIT 100
+            """
+        )
+        if is_crm_v3()
+        else []
+    )
+    return render_template(
+        "ai_center.html",
+        jobs=jobs,
+        selected_job=selected,
+        budget=budget,
+        leads=leads,
+        outreach_drafts_pending=outreach_drafts_pending,
+    )
 
 
 @ai_bp.route("/ai/api/jobs", methods=["POST"])
@@ -94,3 +118,15 @@ def api_ai_reject_job(job_id: int):
 @require_module("ai", "view")
 def api_ai_budget():
     return jsonify({"ok": True, **get_ai_budget_status()})
+
+
+@ai_bp.route("/ai/api/v3/qa", methods=["POST"])
+@require_module("ai", "view")
+def api_ai_v3_qa():
+    """Strictly read-only business Q&A from RBAC-scoped DB snapshots."""
+    data = get_json_object()
+    try:
+        res = answer_readonly_qa(g.current_user, str(data.get("question") or ""))
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res)

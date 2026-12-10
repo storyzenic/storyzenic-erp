@@ -16,11 +16,19 @@
     </select>
     <button type="submit" class="br-btn">Filter</button>
     <a href="/crm/people" class="br-btn">People</a>
-    <a href="/crm/pipeline" class="br-btn">Pipeline</a>
+    <a href="/crm/pipeline" class="br-btn">{{ 'Deals' if is_crm_v3 else 'Pipeline' }}</a>
+    {% if is_crm_v3 %}
+    <a href="/crm/meetings" class="br-btn">Meetings</a>
+    {% endif %}
   </form>
-  {% if can('crm', 'create') %}
-  <button type="button" class="br-btn br-btn-primary" id="open-new-org-btn">+ New Organization</button>
-  {% endif %}
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    {% if is_crm_v3 and can('crm', 'export') %}
+    <a href="/crm/export.csv?kind=organizations" class="br-btn">Export CSV</a>
+    {% endif %}
+    {% if can('crm', 'create') %}
+    <button type="button" class="br-btn br-btn-primary" id="open-new-org-btn">+ New Organization</button>
+    {% endif %}
+  </div>
 </div>
 
 {% if dedupe_candidates %}

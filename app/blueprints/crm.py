@@ -241,6 +241,7 @@ def crm_home():
         can_create=has_permission(user, "crm", "create"),
         can_edit=has_permission(user, "crm", "edit"),
         can_approve=has_permission(user, "crm", "approve"),
+        can_export=has_permission(user, "crm", "export"),
         can_toggle_onboarding=has_permission(user, "crm", "edit") or has_permission(user, "clients", "edit"),
         show_commissions=_is_pipeline_admin(user) or has_permission(user, "crm", "create"),
     )
@@ -1602,14 +1603,15 @@ def crm_organizations_page():
 @crm_bp.route("/crm/organizations/<int:org_id>")
 @require_module("crm", "view")
 def crm_organization_detail_page(org_id: int):
-    from app.crm_service import get_organization_detail
+    from app.crm_service import get_organization_detail, get_record_v3, is_crm_v3
 
     include_fin = has_permission(g.current_user, "accounting", "view")
     detail = get_organization_detail(org_id, include_finance=include_fin)
     if not detail:
         return "Organization not found", 404
     users = query_all("SELECT id, full_name FROM users WHERE status = 'active' ORDER BY full_name")
-    return render_template("crm_org_detail.html", detail=detail, include_finance=include_fin, users=users)
+    record_v3 = get_record_v3(g.current_user, "organization", org_id) if is_crm_v3() else None
+    return render_template("crm_org_detail.html", detail=detail, include_finance=include_fin, users=users, record_v3=record_v3)
 
 
 @crm_bp.route("/crm/api/organizations", methods=["GET", "POST"])
@@ -1683,12 +1685,13 @@ def crm_people_page():
 @crm_bp.route("/crm/people/<int:person_id>")
 @require_module("crm", "view")
 def crm_person_detail_page(person_id: int):
-    from app.crm_service import get_person_detail
+    from app.crm_service import get_person_detail, get_record_v3, is_crm_v3
 
     detail = get_person_detail(person_id)
     if not detail:
         return "Person not found", 404
-    return render_template("crm_person_detail.html", detail=detail)
+    record_v3 = get_record_v3(g.current_user, "person", person_id) if is_crm_v3() else None
+    return render_template("crm_person_detail.html", detail=detail, record_v3=record_v3)
 
 
 @crm_bp.route("/crm/api/people", methods=["GET", "POST"])
@@ -1755,11 +1758,12 @@ def api_v2_dedupe_decide(candidate_id: int):
 @crm_bp.route("/crm/pipeline")
 @require_module("crm", "view")
 def crm_pipeline_page():
-    from app.crm_service import get_pipeline_board, list_organizations
+    from app.crm_service import get_deal_board_v3, get_pipeline_board, is_crm_v3, list_organizations
 
-    board = get_pipeline_board(g.current_user)
+    board = get_deal_board_v3(g.current_user) if is_crm_v3() else get_pipeline_board(g.current_user)
     orgs = list_organizations(g.current_user, limit=200)
-    return render_template("crm_pipeline.html", board=board, organizations=orgs)
+    users = query_all("SELECT id, full_name FROM users WHERE status = 'active' AND client_id IS NULL ORDER BY full_name")
+    return render_template("crm_pipeline.html", board=board, organizations=orgs, users=users)
 
 
 @crm_bp.route("/crm/api/leads/<int:lead_id>/move", methods=["POST"])
@@ -1985,3 +1989,310 @@ def api_log_meeting_outcome(meeting_id: int):
     except LookupError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 404
     return jsonify({"ok": True, "meeting": jsonable(updated)})
+
+
+# ---------------------------------------------------------------------------
+# ERP v3 Phase 5: Unified CRM v3 APIs (Deal Board, 3-Col Records, Views, CSV Import/Export)
+# ---------------------------------------------------------------------------
+
+def _csv_cell_safe(val):
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        return val
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+@crm_bp.route("/crm/api/v3/deals/board", methods=["GET"])
+@require_module("crm", "view")
+def api_v3_deals_board():
+    from app.crm_service import get_deal_board_v3
+
+    pid = request.args.get("pipeline_id", type=int)
+    board = get_deal_board_v3(g.current_user, pipeline_id=pid)
+    return jsonify({"ok": True, "pipeline": jsonable(board["pipeline"]), "stages": jsonable(board["stages"]), "deals": jsonable(board["deals"])})
+
+
+@crm_bp.route("/crm/api/v3/deals/<int:deal_id>/move", methods=["POST"])
+@require_module("crm", "edit")
+def api_v3_move_deal(deal_id: int):
+    from app.crm_service import check_deal_move_requirements, move_lead
+
+    lead = query_one("SELECT id, owner_id FROM leads WHERE id = %s", (deal_id,))
+    if not lead or not lead_in_scope(g.current_user, lead):
+        return jsonify({"error": "Deal not found"}), 404
+    data = get_json_object()
+    to_stage = str(data.get("stage") or data.get("to_stage") or "").strip()
+    if not to_stage:
+        return jsonify({"error": "stage is required"}), 400
+    try:
+        missing_fields, needs_next = check_deal_move_requirements(deal_id, to_stage, data)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if missing_fields or needs_next:
+        parts: list[str] = []
+        if missing_fields:
+            parts.append(f"requires: {', '.join(missing_fields)}")
+        if needs_next:
+            parts.append("requires next_action")
+        return jsonify({
+            "ok": False,
+            "error": f"Stage '{to_stage}' " + "; ".join(parts),
+            "code": "missing_required_fields",
+            "missing_fields": missing_fields,
+            "requires_next_action": needs_next,
+        }), 422
+
+    updates = dict(data.get("fields") if isinstance(data.get("fields"), dict) else {})
+    for k in ("organization_id", "estimated_budget", "lost_reason", "primary_person_id"):
+        if k in data and k not in updates:
+            updates[k] = data[k]
+    try:
+        moved = move_lead(
+            deal_id,
+            to_stage,
+            g.current_user["id"],
+            next_action=data.get("next_action"),
+            next_action_due=data.get("next_action_due"),
+            field_updates=updates,
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc), "code": "stage_guardrail"}), 422
+    return jsonify({"ok": True, "deal": jsonable(moved)})
+
+
+@crm_bp.route("/crm/api/v3/records/<kind>/<int:record_id>", methods=["GET", "PATCH"])
+@require_login
+def api_v3_record_detail(kind: str, record_id: int):
+    from app.crm_service import get_record_v3, patch_record_v3
+
+    k = (kind or "").strip().lower()
+    req_mod = "clients" if k == "client" else "crm"
+    if request.method == "GET":
+        if not has_permission(g.current_user, req_mod, "view"):
+            return jsonify({"error": "Forbidden"}), 403
+        try:
+            rec = get_record_v3(g.current_user, k, record_id)
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if not rec:
+            return jsonify({"error": f"{k} not found"}), 404
+        return jsonify({"ok": True, **jsonable(rec)})
+
+    if not has_permission(g.current_user, req_mod, "edit"):
+        return jsonify({"error": "Forbidden"}), 403
+    try:
+        updated = patch_record_v3(g.current_user, k, record_id, get_json_object())
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "record": jsonable(updated)})
+
+
+@crm_bp.route("/crm/api/v3/records/<kind>/<int:record_id>/log-call", methods=["POST"])
+@require_module("crm", "edit")
+def api_v3_record_log_call(kind: str, record_id: int):
+    from app.crm_service import log_record_call
+
+    try:
+        act = log_record_call(g.current_user, kind, record_id, get_json_object())
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"ok": True, "activity": jsonable(act)}), 201
+
+
+@crm_bp.route("/crm/api/v3/contacts", methods=["GET"])
+@require_module("crm", "view")
+def api_v3_contacts_list():
+    from app.crm_service import list_contacts_v3
+
+    kind = (request.args.get("kind") or "lead").strip().lower()
+    if kind not in ("lead", "person"):
+        return jsonify({"error": "kind must be 'lead' or 'person'"}), 400
+    rows = list_contacts_v3(
+        g.current_user,
+        kind=kind,
+        q=request.args.get("q") or "",
+        stage=request.args.get("stage") or "",
+        owner_id=request.args.get("owner_id", type=int),
+        lifecycle=request.args.get("lifecycle") or "",
+        logic=request.args.get("logic") or "and",
+        limit=request.args.get("limit", type=int) or 200,
+    )
+    return jsonify({"ok": True, "kind": kind, "rows": jsonable(rows)})
+
+
+@crm_bp.route("/crm/api/v3/views", methods=["GET", "POST"])
+@require_module("crm", "view")
+def api_v3_crm_views():
+    user = g.current_user
+    if request.method == "GET":
+        rows = query_all(
+            """
+            SELECT * FROM saved_views
+            WHERE module_key = 'crm'
+              AND (owner_user_id = %s OR visibility = 'everyone' OR (visibility = 'role' AND shared_role_id = %s))
+              AND COALESCE(config_json ->> 'kind', '') <> 'youtube_search'
+            ORDER BY is_default_for_owner DESC, id DESC
+            """,
+            (user["id"], user.get("role_id")),
+        )
+        return jsonify({"ok": True, "views": jsonable(rows)})
+
+    data = get_json_object()
+    name = clean_text(data.get("name"), 80, keep_newlines=False)
+    if not name:
+        return jsonify({"error": "name is required"}), 400
+    vtype = str(data.get("view_type") or "table").strip().lower()
+    if vtype not in ("board", "list", "table"):
+        return jsonify({"error": "view_type must be board, list, or table"}), 400
+    vis = str(data.get("visibility") or "private").strip().lower()
+    if vis not in ("private", "role", "everyone"):
+        return jsonify({"error": "Invalid visibility"}), 400
+    if vis in ("role", "everyone") and not has_permission(user, "crm", "manage_settings"):
+        return jsonify({"error": "Sharing views requires crm.manage_settings"}), 403
+    shared_role_id = bounded_int(data.get("shared_role_id"), 1, 10_000_000) if vis == "role" else None
+    if vis == "role" and not shared_role_id:
+        return jsonify({"error": "shared_role_id required for role visibility"}), 400
+    cfg = data.get("config_json") if isinstance(data.get("config_json"), dict) else {}
+    is_def = bool(data.get("is_default_for_owner", False))
+    with db_cursor(commit=True) as cur:
+        if is_def:
+            cur.execute("UPDATE saved_views SET is_default_for_owner = FALSE WHERE owner_user_id = %s AND module_key = 'crm' AND view_type = %s", (user["id"], vtype))
+        cur.execute(
+            """
+            INSERT INTO saved_views (module_key, view_type, name, owner_user_id, visibility, shared_role_id, config_json, is_default_for_owner)
+            VALUES ('crm', %s, %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (vtype, name, user["id"], vis, shared_role_id, Jsonb(cfg), is_def),
+        )
+        sv = cur.fetchone()
+        log_audit("crm_saved_view_created", "saved_view", sv["id"], new_data={"name": name, "view_type": vtype}, cur=cur)
+    return jsonify({"ok": True, "view": jsonable(sv)}), 201
+
+
+@crm_bp.route("/crm/api/v3/views/<int:view_id>", methods=["DELETE"])
+@require_module("crm", "view")
+def api_v3_delete_crm_view(view_id: int):
+    sv = query_one("SELECT * FROM saved_views WHERE id = %s AND module_key = 'crm'", (view_id,))
+    if not sv:
+        return jsonify({"error": "Saved view not found"}), 404
+    if sv["owner_user_id"] != g.current_user["id"] and not has_permission(g.current_user, "crm", "manage_settings"):
+        return jsonify({"error": "Forbidden"}), 403
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM saved_views WHERE id = %s", (view_id,))
+    return jsonify({"ok": True})
+
+
+@crm_bp.route("/crm/api/v3/contacts/import-preview", methods=["POST"])
+@require_module("crm", "create")
+def api_v3_import_preview():
+    from app.crm_service import preview_contacts_csv_import
+
+    try:
+        res = preview_contacts_csv_import(get_json_object())
+    except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res)
+
+
+@crm_bp.route("/crm/export.csv", methods=["GET"])
+@require_module("crm", "export")
+def crm_export_csv():
+    import csv
+    import io
+
+    kind = (request.args.get("kind") or "leads").strip().lower()
+    if kind not in ("leads", "people", "organizations"):
+        return jsonify({"error": "kind must be leads, people, or organizations"}), 400
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    if kind == "leads":
+        lead_where, lead_params = _lead_scope("l")
+        rows = query_all(
+            f"""
+            SELECT l.id, l.lead_name, l.brand_name, l.contact_email, l.stage, l.estimated_budget, l.currency, l.source, l.next_action, u.full_name AS owner_name
+            FROM leads l LEFT JOIN users u ON u.id = l.owner_id
+            WHERE {lead_where}
+            ORDER BY l.id DESC LIMIT 2000
+            """,  # nosec B608  # lead_where is a fixed literal from lead_visibility_clause
+            lead_params,
+        )
+        w.writerow(["ID", "Deal Name", "Brand", "Email", "Stage", "Estimated Budget", "Currency", "Source", "Next Action", "Owner"])
+        for r in rows:
+            w.writerow([_csv_cell_safe(r[k]) for k in ("id", "lead_name", "brand_name", "contact_email", "stage", "estimated_budget", "currency", "source", "next_action", "owner_name")])
+    elif kind == "people":
+        rows = query_all("SELECT id, full_name, email, phone, role_title, consent_basis FROM crm_people WHERE merged_into_id IS NULL ORDER BY id DESC LIMIT 2000")
+        w.writerow(["ID", "Full Name", "Email", "Phone", "Role", "Consent Basis"])
+        for r in rows:
+            w.writerow([_csv_cell_safe(r[k]) for k in ("id", "full_name", "email", "phone", "role_title", "consent_basis")])
+    else:
+        from app.crm_service import list_organizations
+
+        rows = list_organizations(g.current_user, limit=500)
+        w.writerow(["ID", "Organization", "Kind", "Lifecycle", "Domain", "Niche", "Subscribers", "Owner"])
+        for r in rows:
+            w.writerow([_csv_cell_safe(r[k]) for k in ("id", "name", "kind", "lifecycle", "primary_domain", "niche", "subscriber_count", "owner_name")])
+
+    with db_cursor(commit=True) as cur:
+        log_audit("crm_exported", "crm", 0, new_data={"kind": kind, "rows": len(rows)}, cur=cur)
+
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=storyzenic-crm-{kind}.csv"},
+    )
+
+
+@crm_bp.route("/crm/api/v3/proposals/<int:proposal_id>/sign", methods=["POST"])
+@require_module("crm", "edit")
+def api_v3_sign_proposal(proposal_id: int):
+    """Record proposal acceptance/signature and fire proposal.signed automation trigger (Chain A)."""
+    from app.automation_engine import trigger_automations
+    from app.crm_service import is_crm_v3
+
+    prop = query_one("SELECT * FROM proposals WHERE id = %s", (proposal_id,))
+    if not prop:
+        return jsonify({"error": "Proposal not found"}), 404
+    lead = query_one("SELECT id, owner_id, organization_id FROM leads WHERE id = %s", (prop["lead_id"],))
+    if not lead or not lead_in_scope(g.current_user, lead):
+        return jsonify({"error": "Proposal not found"}), 404
+    if prop["status"] == "declined":
+        return jsonify({"error": "Declined proposal cannot be signed"}), 409
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "UPDATE proposals SET status = CASE WHEN status IN ('draft', 'sent') THEN 'accepted' ELSE status END WHERE id = %s RETURNING *",
+            (proposal_id,),
+        )
+        updated = cur.fetchone()
+        log_audit("proposal_signed_v3", "proposal", proposal_id, new_data={"status": updated["status"]}, cur=cur)
+
+    runs: list[int] = []
+    if is_crm_v3():
+        runs = trigger_automations(
+            "proposal.signed",
+            {
+                "entity_type": "proposal",
+                "entity_id": proposal_id,
+                "proposal_id": proposal_id,
+                "lead_id": prop["lead_id"],
+                "billing_type": prop["billing_type"],
+                "currency": prop["currency"],
+                "proposal": {"id": proposal_id, "title": prop["title"]},
+                "lead": {"id": prop["lead_id"]},
+            },
+            idempotency_key_base=f"proposal.signed:{proposal_id}",
+        )
+    return jsonify({"ok": True, "proposal": jsonable(updated), "automation_runs": runs})

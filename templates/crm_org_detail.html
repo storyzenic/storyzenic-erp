@@ -6,6 +6,273 @@
 {% block back_url %}/crm/organizations{% endblock %}
 
 {% block content %}
+{% if is_crm_v3 and record_v3 %}
+<div id="sz-c3-record-root" data-kind="organization" data-record-id="{{ org.id }}">
+  <div class="sz-c3-record-head">
+    <div>
+      <strong style="font-size:15px;">{{ org.name }}</strong>
+      <span class="br-badge">{{ org.subscriber_tier }}</span>
+      <span class="br-badge {{ 'ok' if org.lifecycle == 'active_client' else '' }}">{{ org.lifecycle|replace('_', ' ')|title }}</span>
+    </div>
+    <div class="sz-c3-quick-actions">
+      {% if can('crm', 'edit') %}
+      <button type="button" class="br-btn" id="c3-qa-log-call">Log call</button>
+      {% endif %}
+      <button type="button" class="br-btn" id="c3-qa-copy-booking">Copy booking link</button>
+      {% if can('outreach', 'create') or can('ai', 'create') %}
+      <button type="button" class="br-btn" id="c3-qa-draft-email">Draft email</button>
+      {% endif %}
+      {% if can('crm', 'create') %}
+      <button type="button" class="br-btn" id="c3-qa-create-proposal">Create proposal</button>
+      {% endif %}
+      {% if can('production', 'create') %}
+      <button type="button" class="br-btn br-btn-primary" id="c3-qa-add-task">Add task</button>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="sz-c3-record-grid">
+    <!-- Left Column: Inline Editable Fields & Email/YouTube Intelligence -->
+    <div class="br-card sz-c3-col-panel">
+      <h2 style="margin:0;font-size:14px;">Attributes</h2>
+      <form id="c3-record-patch-form" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-name">Name</label>
+          <input id="c3-org-name" name="name" value="{{ org.name }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-niche">Niche</label>
+          <input id="c3-org-niche" name="niche" value="{{ org.niche or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-cadence">Upload Cadence (videos/mo)</label>
+          <input id="c3-org-cadence" name="upload_cadence_per_month" type="number" step="0.1" value="{{ org.upload_cadence_per_month if org.upload_cadence_per_month is not none else '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-domain">Primary Domain</label>
+          <input id="c3-org-domain" name="primary_domain" value="{{ org.primary_domain or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-channel">Channel URL</label>
+          <input id="c3-org-channel" name="channel_url" value="{{ org.channel_url or '' }}" class="br-input">
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-owner">Owner</label>
+          <select id="c3-org-owner" name="owner_user_id" class="br-input">
+            <option value="">Unassigned</option>
+            {% for u in users %}
+            <option value="{{ u.id }}" {{ 'selected' if u.id == org.owner_user_id }}>{{ u.full_name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-org-lifecycle">Lifecycle</label>
+          <select id="c3-org-lifecycle" name="lifecycle" class="br-input">
+            {% for lc in ('prospect', 'active_client', 'past_client', 'partner', 'disqualified') %}
+            <option value="{{ lc }}" {{ 'selected' if lc == org.lifecycle }}>{{ lc|replace('_', ' ')|title }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if can('crm', 'edit') %}
+        <button type="submit" class="br-btn br-btn-primary">Save Fields</button>
+        {% endif %}
+        <div id="c3-record-patch-status" style="font-size:12px;color:var(--text-secondary);" aria-live="polite"></div>
+      </form>
+
+      {% if record_v3.email_intelligence %}
+      <hr style="border:none;border-top:1px solid var(--border-subtle);margin:4px 0;">
+      <h3 style="margin:0;font-size:13px;">Email &amp; Creator Intelligence</h3>
+      <div style="font-size:12px;display:flex;flex-direction:column;gap:4px;">
+        <div><span style="color:var(--text-secondary);">Last contact:</span> <strong>{{ record_v3.email_intelligence.last_contact_at[:10] if record_v3.email_intelligence.last_contact_at else 'Never' }}</strong></div>
+        <div><span style="color:var(--text-secondary);">Emails:</span> <strong class="sz-c3-num">{{ record_v3.email_intelligence.email_count }}</strong>
+          {% if record_v3.email_intelligence.latest_reply_category %}<span class="br-badge">{{ record_v3.email_intelligence.latest_reply_category }}</span>{% endif %}
+        </div>
+        <div><span style="color:var(--text-secondary);">Suggested next:</span> {{ record_v3.email_intelligence.suggested_next_action }}</div>
+        {% if record_v3.email_intelligence.youtube_stats and record_v3.email_intelligence.youtube_stats.subscriber_count %}
+        <div><span style="color:var(--text-secondary);">Subscribers:</span> <strong class="sz-c3-num">{{ '{:,}'.format(record_v3.email_intelligence.youtube_stats.subscriber_count) }}</strong></div>
+        {% endif %}
+      </div>
+      {% endif %}
+
+      {% if detail.custom_fields %}
+      <hr style="border:none;border-top:1px solid var(--border-subtle);margin:4px 0;">
+      <h3 style="margin:0;font-size:13px;">Custom Fields</h3>
+      <div style="display:flex;flex-direction:column;gap:5px;font-size:12px;">
+        {% for cf in detail.custom_fields %}
+        <div><span style="color:var(--text-secondary);">{{ cf.label }}:</span> <strong>{{ detail.custom_values.get(cf.field_key) or '-' }}</strong></div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Center Column: Unified Activity Stream -->
+    <div class="br-card sz-c3-col-panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;font-size:14px;">Activity Stream</h2>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;" role="tablist" aria-label="Activity stream filter">
+          <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary c3-stream-tab" data-kind="all" style="padding:3px 9px;font-size:11.5px;">All</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="call" style="padding:3px 9px;font-size:11.5px;">Calls</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="email" style="padding:3px 9px;font-size:11.5px;">Emails</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="meeting" style="padding:3px 9px;font-size:11.5px;">Meetings</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="note" style="padding:3px 9px;font-size:11.5px;">Notes</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="stage" style="padding:3px 9px;font-size:11.5px;">Stage</button>
+          <button type="button" role="tab" aria-selected="false" class="br-btn c3-stream-tab" data-kind="ai" style="padding:3px 9px;font-size:11.5px;">AI</button>
+        </div>
+      </div>
+
+      <div id="c3-record-stream" class="sz-c3-stream-list">
+        {% for ev in record_v3.activity_stream %}
+        <div class="sz-c3-stream-item" data-kind="{{ ev.kind }}">
+          <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;">
+            <strong>{{ ev.title }}</strong>
+            <span class="sz-c3-num" style="color:var(--text-secondary);">{{ ev.ts.strftime('%Y-%m-%d %H:%M') if ev.ts and ev.ts is not string else (ev.ts or '')[:16] }}</span>
+          </div>
+          {% if ev.detail %}<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;">{{ ev.detail }}</div>{% endif %}
+        </div>
+        {% else %}
+        <div style="font-size:13px;color:var(--text-secondary);">No activity recorded yet.</div>
+        {% endfor %}
+      </div>
+
+      {% if can('crm', 'edit') %}
+      <form id="c3-record-note-form" style="display:flex;gap:8px;">
+        <input id="c3-record-note-in" name="body" class="br-input" aria-label="Write a note" placeholder="Write a note on {{ org.name }}..." required>
+        <button type="submit" class="br-btn">Post Note</button>
+      </form>
+      {% endif %}
+    </div>
+
+    <!-- Right Column: Client Health + Related Records -->
+    <div class="sz-c3-col-panel">
+      {% set h = record_v3.client_health %}
+      {% if h %}
+      <div class="br-card" id="c3-client-health-card">
+        <h2 style="margin:0 0 8px;font-size:14px;">Client Health</h2>
+        <div class="sz-c3-health-grid">
+          <div class="sz-c3-health-stat">
+            <div class="k">On-Time Delivery</div>
+            <div class="v">{{ (h.on_time_delivery_rate ~ '%') if h.on_time_delivery_rate is not none else 'N/A' }}</div>
+          </div>
+          <div class="sz-c3-health-stat">
+            <div class="k">Revisions / Video</div>
+            <div class="v">{{ h.revisions_per_video }}</div>
+          </div>
+          {% if include_finance %}
+          <div class="sz-c3-health-stat">
+            <div class="k">Avg Days to Pay</div>
+            <div class="v">{{ (h.avg_days_to_pay ~ 'd') if h.avg_days_to_pay is not none else 'N/A' }}</div>
+          </div>
+          {% endif %}
+          <div class="sz-c3-health-stat">
+            <div class="k">Last Contact</div>
+            <div class="v" style="font-size:12.5px;">{{ h.last_contact_at[:10] if h.last_contact_at else 'Never' }}</div>
+          </div>
+          <div class="sz-c3-health-stat">
+            <div class="k">Open Deals</div>
+            <div class="v">{{ h.open_deals }}</div>
+          </div>
+          <div class="sz-c3-health-stat">
+            <div class="k">Active Retainers</div>
+            <div class="v">{{ h.active_retainers }}</div>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      <div class="br-card sz-c3-col-panel">
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">People ({{ record_v3.related.people|length }})</h3>
+          <div class="sz-c3-related-list">
+            {% for p in record_v3.related.people %}
+            <div class="sz-c3-related-row">
+              <a href="/crm/people/{{ p.id }}" style="font-weight:600;">{{ p.full_name }}</a>
+              <span class="br-badge">{{ p.relationship or 'contact' }}</span>
+            </div>
+            {% else %}
+            <div style="font-size:12px;color:var(--text-secondary);">No contacts linked.</div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">Deals ({{ record_v3.related.deals|length }})</h3>
+          <div class="sz-c3-related-list">
+            {% for l in record_v3.related.deals %}
+            <div class="sz-c3-related-row">
+              <a href="/crm/pipeline">{{ l.lead_name }}</a>
+              <span class="br-badge sz-c3-num">{{ l.stage }} · {{ l.currency }} {{ l.estimated_budget }}</span>
+            </div>
+            {% else %}
+            <div style="font-size:12px;color:var(--text-secondary);">No deals yet.</div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">Proposals ({{ record_v3.related.proposals|length }})</h3>
+          <div class="sz-c3-related-list">
+            {% for pr in record_v3.related.proposals %}
+            <div class="sz-c3-related-row">
+              <span>{{ pr.title }}</span>
+              <span class="br-badge">{{ pr.status }}</span>
+            </div>
+            {% else %}
+            <div style="font-size:12px;color:var(--text-secondary);">No proposals.</div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">Contracts ({{ record_v3.related.contracts|length }})</h3>
+          {% for c in record_v3.related.contracts %}
+          <div style="font-size:12px;margin-bottom:4px;">
+            <strong>{{ c.contract_code }}</strong> · {{ c.billing_type }}
+            {% if include_finance and c.monthly_fee is not none %}
+            <span class="sz-c3-num">({{ c.currency }} {{ c.monthly_fee }})</span>
+            {% endif %}
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No contracts.</div>
+          {% endfor %}
+        </div>
+
+        {% if include_finance %}
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">Invoices ({{ record_v3.related.invoices|length }})</h3>
+          {% for inv in record_v3.related.invoices %}
+          <div style="font-size:12px;margin-bottom:4px;">
+            <strong>{{ inv.invoice_number }}</strong> · {{ inv.status }} · <span class="sz-c3-num">{{ inv.currency }} {{ inv.total_amount }}</span>
+          </div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No invoices.</div>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        <div>
+          <h3 style="margin:0 0 6px;font-size:13px;">Deliverables ({{ record_v3.related.deliverables|length }})</h3>
+          {% for d in record_v3.related.deliverables[:8] %}
+          <div style="font-size:12px;margin-bottom:4px;">{{ d.title }} <span class="br-badge">{{ d.status or d.stage }}</span></div>
+          {% else %}
+          <div style="font-size:12px;color:var(--text-secondary);">No deliverables.</div>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shared Quick Action Modal -->
+  <div class="sz-c3-modal-backdrop" id="c3-quick-action-modal" hidden role="dialog" aria-modal="true" aria-labelledby="c3-qa-modal-title">
+    <div class="sz-c3-modal-card">
+      <h3 id="c3-qa-modal-title" style="margin:0;">Action</h3>
+      <div id="c3-qa-modal-err" style="font-size:12px;color:var(--st-danger);" aria-live="polite"></div>
+      <div id="c3-qa-modal-body"></div>
+    </div>
+  </div>
+
+  <script type="application/json" id="c3-record-bootstrap" nonce="{{ csp_nonce }}">{{ record_v3|tojson }}</script>
+</div>
+{% else %}
 <style nonce="{{ csp_nonce }}">
 .sz-attio-grid { display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
 @media (max-width: 980px) { .sz-attio-grid { grid-template-columns: 1fr; } }
@@ -222,4 +489,5 @@ if (noteForm) {
   });
 }
 </script>
+{% endif %}
 {% endblock %}

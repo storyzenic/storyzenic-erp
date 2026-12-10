@@ -34,6 +34,7 @@ SUPPORTED_TRIGGERS_V1 = (
 
 SUPPORTED_TRIGGERS = (
     "deliverable.stage_changed",
+    "deliverable.status_changed",
     "deliverable.created",
     "deliverable.sla_at_risk",
     "deliverable.overdue",
@@ -41,10 +42,23 @@ SUPPORTED_TRIGGERS = (
     "deliverable.revision_overage",
     "invoice.overdue",
     "invoice.paid",
+    "payment.received",
     "lead.created",
     "lead.stage_changed",
     "lead.stale",
     "lead.score_changed",
+    "deal.won",
+    "deal.lost",
+    "proposal.signed",
+    "meeting.booked",
+    "meeting.canceled",
+    "meeting.no_show",
+    "meeting.ended",
+    "task.stale",
+    "client.feedback_overdue",
+    "timer.forgotten",
+    "points.tier_reached",
+    "month.attendance_closed",
     "attendance.late",
     "attendance.red_flag_opened",
     "overtime.pending",
@@ -76,6 +90,14 @@ SUPPORTED_ACTIONS_V2 = (
     "queue_ai_job",
     "clickup_push",
     "wait",
+    "project.create_from_template",
+    "task.suggest_assignee",
+    "task.assign",
+    "meeting.create_prep_task",
+    "email.draft",
+    "invoice.draft_line",
+    "payroll.prepare_run",
+    "report.weekly_ceo",
 )
 
 SUPPORTED_ACTIONS = SUPPORTED_ACTIONS_V1 + SUPPORTED_ACTIONS_V2
@@ -86,6 +108,13 @@ FORBIDDEN_AUTOMATION_ACTIONS = frozenset({
     "approve_payroll",
     "verify_payroll",
     "approve_approval",
+    "approve_invoice",
+    "pay_invoice",
+    "void_invoice",
+    "void_journal",
+    "edit_pay_profile",
+    "edit_bank_details",
+    "send_money",
     "unblock_red_flag",
     "change_role",
     "change_setting",
@@ -104,6 +133,7 @@ _DELIV_COMMON = frozenset({
 
 TRIGGER_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "deliverable.stage_changed": _DELIV_COMMON,
+    "deliverable.status_changed": _DELIV_COMMON | frozenset({"status", "from_status", "to_status"}),
     "deliverable.created": _DELIV_COMMON,
     "deliverable.sla_at_risk": _DELIV_COMMON | frozenset({"hours_left"}),
     "deliverable.overdue": _DELIV_COMMON | frozenset({"hours_overdue"}),
@@ -111,10 +141,23 @@ TRIGGER_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "deliverable.revision_overage": _DELIV_COMMON | frozenset({"revision_count", "included"}),
     "invoice.overdue": frozenset({"entity_type", "entity_id", "invoice_id", "invoice_number", "currency", "days_overdue", "client.id", "client.company_name"}),
     "invoice.paid": frozenset({"entity_type", "entity_id", "invoice_id", "invoice_number", "amount", "currency", "client.id"}),
+    "payment.received": frozenset({"entity_type", "entity_id", "payment_id", "invoice_id", "invoice_number", "client_id", "currency", "invoice_status", "milestone_type"}),
     "lead.created": frozenset({"entity_type", "entity_id", "lead_id", "lead_name", "source", "stage", "estimated_budget", "currency", "owner_id", "lead.id", "lead.stage", "lead.estimated_budget", "lead.source"}),
     "lead.stage_changed": frozenset({"entity_type", "entity_id", "lead_id", "from", "to", "stage", "weighted_value", "owner_id", "lead.id", "lead.stage", "lead.weighted_value"}),
     "lead.stale": frozenset({"entity_type", "entity_id", "lead_id", "stage", "days_in_stage", "owner_id", "lead.id", "lead.stage"}),
     "lead.score_changed": frozenset({"entity_type", "entity_id", "lead_id", "old", "new", "lead.id", "lead.score"}),
+    "deal.won": frozenset({"entity_type", "entity_id", "lead_id", "lead_name", "organization_id", "proposal_id", "stage", "owner_id", "trigger_mode", "lead.id", "lead.stage", "lead.organization_id"}),
+    "deal.lost": frozenset({"entity_type", "entity_id", "lead_id", "lead_name", "organization_id", "stage", "owner_id", "outcome", "lead.id", "lead.stage"}),
+    "proposal.signed": frozenset({"entity_type", "entity_id", "proposal_id", "lead_id", "esign_id", "billing_type", "currency", "lead.id", "proposal.id", "proposal.title"}),
+    "meeting.booked": frozenset({"entity_type", "entity_id", "meeting_id", "lead_id", "person_id", "organization_id", "host_user_id", "event_type_name", "starts_at"}),
+    "meeting.canceled": frozenset({"entity_type", "entity_id", "meeting_id", "lead_id", "person_id", "host_user_id", "rescheduled"}),
+    "meeting.no_show": frozenset({"entity_type", "entity_id", "meeting_id", "lead_id", "person_id", "host_user_id", "no_show_count"}),
+    "meeting.ended": frozenset({"entity_type", "entity_id", "meeting_id", "lead_id", "person_id", "host_user_id", "outcome_status"}),
+    "task.stale": _DELIV_COMMON | frozenset({"status", "hours_stale", "nudge_target", "assigned_editor_id"}),
+    "client.feedback_overdue": _DELIV_COMMON | frozenset({"status", "hours_waiting", "days_waiting", "stage_window"}),
+    "timer.forgotten": frozenset({"entity_type", "entity_id", "time_entry_id", "employee_id", "deliverable_id", "hours_running", "slot"}),
+    "points.tier_reached": frozenset({"entity_type", "entity_id", "employee_id", "month_key", "tier_number", "tier_label", "total_points"}),
+    "month.attendance_closed": frozenset({"entity_type", "entity_id", "month_key", "closed_on"}),
     "attendance.late": frozenset({"entity_type", "entity_id", "employee_id", "employee.name", "employee.department", "late_minutes", "work_date"}),
     "attendance.red_flag_opened": frozenset({"entity_type", "entity_id", "employee.name", "employee.department", "work_date"}),
     "overtime.pending": frozenset({"entity_type", "entity_id", "employee.name", "employee.department", "minutes", "work_date"}),
@@ -143,6 +186,14 @@ ACTION_REQUIRED_PERMS: dict[str, tuple[str, str]] = {
     "queue_ai_job": ("ai", "create"),
     "clickup_push": ("production", "edit"),
     "wait": ("admin", "view"),
+    "project.create_from_template": ("production", "create"),
+    "task.suggest_assignee": ("production", "edit"),
+    "task.assign": ("production", "edit"),
+    "meeting.create_prep_task": ("crm", "edit"),
+    "email.draft": ("ai", "create"),
+    "invoice.draft_line": ("accounting", "create"),
+    "payroll.prepare_run": ("payroll", "create"),
+    "report.weekly_ceo": ("bi", "view"),
 }
 
 _TPL_TAG_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
@@ -497,13 +548,37 @@ def _execute_single_action(
 
         lead_id = int(cfg.get("lead_id") or _get_path(payload, "lead.id") or payload.get("lead_id") or 0)
         to_stage = (cfg.get("to_stage") or "").strip()
-        if lead_id <= 0 or not to_stage:
+        if not to_stage:
+            raise ValueError("to_stage required")
+        if lead_id <= 0 and payload.get("thread_id"):
+            tid = int(payload["thread_id"])
+            with db_cursor(commit=True) as cur:
+                cur.execute("SELECT id, lead_id, person_id FROM email_threads WHERE id = %s FOR UPDATE", (tid,))
+                th = cur.fetchone()
+                if th and not th.get("lead_id"):
+                    cur.execute("SELECT from_email FROM email_messages WHERE thread_id = %s AND direction = 'inbound' ORDER BY id DESC LIMIT 1", (tid,))
+                    msg = cur.fetchone()
+                    sender = (msg or {}).get("from_email") or ""
+                    cur.execute(
+                        "INSERT INTO leads (lead_name, contact_email, source, stage, primary_person_id, next_action) VALUES (%s, %s, 'Outreach Reply', %s, %s, %s) RETURNING id",
+                        (sender.split("@")[0] or "Interested Prospect", sender, to_stage, th.get("person_id"), cfg.get("next_action") or "Send booking link"),
+                    )
+                    lead_id = int(cur.fetchone()["id"])
+                    cur.execute("UPDATE email_threads SET lead_id = %s WHERE id = %s", (lead_id, tid))
+                    payload["lead_id"] = lead_id
+                    return "succeeded", {"lead_id": lead_id, "to_stage": to_stage, "created": True}
+        if lead_id <= 0:
             raise ValueError("lead_id and to_stage required")
+        cur_lead = query_one("SELECT stage, next_action FROM leads WHERE id = %s", (lead_id,))
+        only_from = cfg.get("only_from_stages")
+        if cur_lead and isinstance(only_from, (list, tuple)) and cur_lead["stage"] not in only_from:
+            return "skipped", {"lead_id": lead_id, "reason": f"stage_is_{cur_lead['stage']}"}
+        eff_next = (cur_lead or {}).get("next_action") or cfg.get("next_action")
         move_lead(
             lead_id,
             to_stage,
             actor_uid or 1,
-            next_action=cfg.get("next_action"),
+            next_action=eff_next,
             next_action_due=cfg.get("next_action_due"),
             field_updates=cfg.get("fields") if isinstance(cfg.get("fields"), dict) else None,
         )
@@ -545,6 +620,46 @@ def _execute_single_action(
 
     if action == "wait":
         return "wait", {"minutes": min(4320, max(1, int(cfg.get("minutes") or 5)))}
+
+    if action == "project.create_from_template":
+        from app.playbooks_v3 import action_project_create_from_template
+
+        return "succeeded", action_project_create_from_template(cfg, payload, actor_uid=actor_uid)
+
+    if action in ("task.suggest_assignee", "task.assign"):
+        from app.playbooks_v3 import action_task_suggest_or_assign
+
+        return "succeeded", action_task_suggest_or_assign(
+            cfg,
+            payload,
+            force_assign=(action == "task.assign"),
+            actor_uid=actor_uid,
+        )
+
+    if action == "meeting.create_prep_task":
+        from app.playbooks_v3 import action_meeting_create_prep_task
+
+        return "succeeded", action_meeting_create_prep_task(cfg, payload)
+
+    if action == "email.draft":
+        from app.playbooks_v3 import action_email_draft
+
+        return "succeeded", action_email_draft(cfg, payload, actor_uid=actor_uid)
+
+    if action == "invoice.draft_line":
+        from app.playbooks_v3 import action_invoice_draft_line
+
+        return "succeeded", action_invoice_draft_line(cfg, payload, actor_uid=actor_uid)
+
+    if action == "payroll.prepare_run":
+        from app.playbooks_v3 import action_payroll_prepare_run
+
+        return "succeeded", action_payroll_prepare_run(cfg, payload)
+
+    if action == "report.weekly_ceo":
+        from app.playbooks_v3 import generate_weekly_ceo_report
+
+        return "succeeded", generate_weekly_ceo_report(actor_id=actor_uid)
 
     return "succeeded", {}
 
@@ -685,6 +800,7 @@ def trigger_automations(
     *,
     previous: dict[str, Any] | None = None,
     chain_depth: int = 0,
+    cur: Any = None,
 ) -> list[int]:
     if trigger_event not in SUPPORTED_TRIGGERS:
         return []
@@ -692,6 +808,13 @@ def trigger_automations(
     if chain_depth > max_depth:
         return []
     v2_enabled = bool(get_setting("automations", "v2_enabled", True))
+    from app.crm_service import is_crm_v3
+
+    if is_crm_v3():
+        from app.playbooks_v3 import ensure_playbook_rules
+
+        ensure_playbook_rules()
+    playbooks_cfg = get_setting("automations", "playbooks_enabled", None) or {}
     rules = query_all(
         "SELECT * FROM automation_rules WHERE trigger_event = %s AND is_enabled = TRUE ORDER BY id",
         (trigger_event,),
@@ -699,6 +822,9 @@ def trigger_automations(
     run_ids: list[int] = []
     for rule in rules:
         if int(rule.get("engine_version") or 1) == 2 and not v2_enabled:
+            continue
+        pb_chain = (rule.get("trigger_config_json") or {}).get("playbook_chain")
+        if pb_chain and isinstance(playbooks_cfg, dict) and playbooks_cfg.get(pb_chain) is False:
             continue
         if not matches_condition(rule.get("condition_json"), payload, previous=previous):
             continue

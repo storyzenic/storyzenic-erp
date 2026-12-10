@@ -1787,6 +1787,33 @@ def execute_v3_transition(
             cur=cur,
         )
 
+    from app.crm_service import is_crm_v3
+
+    if is_crm_v3() and from_status != clean_to:
+        try:
+            from app.automation_engine import trigger_automations
+
+            trigger_automations(
+                "deliverable.status_changed",
+                {
+                    "entity_type": "deliverable",
+                    "entity_id": deliv_id,
+                    "deliverable_id": deliv_id,
+                    "title": updated["title"],
+                    "status": clean_to,
+                    "from_status": from_status,
+                    "to_status": clean_to,
+                    "stage": new_stage,
+                    "deliverable": {"id": deliv_id, "title": updated["title"], "priority": int(updated.get("priority") or 3), "stage": new_stage},
+                    "client": {"id": updated["client_id"]},
+                },
+                idempotency_key_base=f"deliv.status:{deliv_id}:{clean_to}:{updated['updated_at'].isoformat()}",
+            )
+        except Exception:
+            import logging
+
+            logging.getLogger("storyzenic.production").warning("deliverable.status_changed automation trigger failed", exc_info=True)
+
     return {
         "ok": True,
         "deliverable": jsonable(updated),

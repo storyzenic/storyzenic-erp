@@ -1,10 +1,324 @@
 {% extends "base.html" %}
-{% block title %}Outreach — {{ app_name }}{% endblock %}
-{% block page_title %}OUTREACH{% endblock %}
-{% block page_sub %}DRAFT REVIEW QUEUE · SEQUENCES · MAILBOXES &amp; DNS HEALTH{% endblock %}
+{% block title %}{% if is_crm_v3 %}Sequences &amp; Outreach — {{ app_name }}{% else %}Outreach — {{ app_name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_crm_v3 %}SEQUENCES &amp; OUTREACH{% else %}OUTREACH{% endif %}{% endblock %}
+{% block page_sub %}{% if is_crm_v3 %}SEQUENCES &amp; STEP STATS · MAILBOX HEALTH &amp; DNS · YOUTUBE PROSPECTING · DRAFT QUEUE{% else %}DRAFT REVIEW QUEUE · SEQUENCES · MAILBOXES &amp; DNS HEALTH{% endif %}{% endblock %}
 {% block back_url %}/{% endblock %}
 
 {% block content %}
+{% if is_crm_v3 %}
+<div id="sz-c3-outreach-root">
+  <div class="sz-c3-toolbar">
+    <div class="sz-c3-toolbar-group" role="tablist" aria-label="Outreach sections">
+      <button type="button" role="tab" aria-selected="true" class="br-btn br-btn-primary c3-outreach-tab" data-panel="c3-panel-sequences">Sequences ({{ sequences_v3|length }})</button>
+      <button type="button" role="tab" aria-selected="false" class="br-btn c3-outreach-tab" data-panel="c3-panel-mailboxes">Mailbox Health &amp; DNS ({{ mailboxes|length }})</button>
+      <button type="button" role="tab" aria-selected="false" class="br-btn c3-outreach-tab" data-panel="c3-panel-youtube">YouTube Searches ({{ youtube_searches|length }}) · Queue ({{ prospect_queue|length }})</button>
+      <button type="button" role="tab" aria-selected="false" class="br-btn c3-outreach-tab" data-panel="c3-panel-drafts">Draft Queue ({{ drafts|length }})</button>
+      <a href="/outreach/inbox" class="br-btn">Unibox Replies</a>
+    </div>
+    <div class="sz-c3-toolbar-group">
+      <span class="br-badge {{ 'ok' if sending_enabled else 'warn' }}">Sender: {{ 'Active' if sending_enabled else 'Paused' }} (Cap {{ global_daily_cap }}/d)</span>
+      {% if can('outreach', 'create') %}
+      <button type="button" class="br-btn br-btn-primary" id="open-new-draft-btn">+ New Draft</button>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Tab 1: Consolidated Sequences (steps, delays, mailboxes, daily caps, per-step stats) -->
+  <div class="br-card c3-outreach-panel" id="c3-panel-sequences">
+    {% if can('outreach', 'create') %}
+    <details style="margin-bottom:14px;">
+      <summary class="br-btn" style="display:inline-flex;cursor:pointer;">+ New Sequence</summary>
+      <form id="c3-new-sequence-form" style="margin-top:10px;display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--border-subtle);border-radius:8px;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+          <div class="sz-c3-inline-field">
+            <label for="c3-seq-name">Sequence Name *</label>
+            <input id="c3-seq-name" name="name" class="br-input" required placeholder="YouTube Creator Outbound">
+          </div>
+          <div class="sz-c3-inline-field">
+            <label for="c3-seq-trig">Trigger</label>
+            <select id="c3-seq-trig" name="trigger_type" class="br-input">
+              <option value="manual">Manual / Queue Approval</option>
+              <option value="lead_created">Lead Created</option>
+              <option value="proposal_sent">Proposal Follow-Up</option>
+              <option value="client_onboarded">Client Onboarded</option>
+            </select>
+          </div>
+        </div>
+        {% if mailboxes %}
+        <div>
+          <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Sending Mailboxes (Daily Caps)</span>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;">
+            {% for m in mailboxes %}
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;">
+              <input type="checkbox" name="mailbox_pool" value="{{ m.id }}"> {{ m.email_address }} ({{ m.daily_cap }}/d)
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+        <div style="display:grid;grid-template-columns:140px 1fr;gap:10px;">
+          <div class="sz-c3-inline-field">
+            <label for="c3-seq-s1-delay">Step 1 Delay (days)</label>
+            <input id="c3-seq-s1-delay" name="step1_delay" type="number" min="0" value="0" class="br-input">
+          </div>
+          <div class="sz-c3-inline-field">
+            <label for="c3-seq-s1-subj">Step 1 Subject *</label>
+            <input id="c3-seq-s1-subj" name="step1_subject" class="br-input" required placeholder="Retention sample for {{ '{{brand_name}}' }}">
+          </div>
+        </div>
+        <div class="sz-c3-inline-field">
+          <label for="c3-seq-s1-body">Step 1 Body *</label>
+          <textarea id="c3-seq-s1-body" name="step1_body" rows="3" class="br-input" required placeholder="Hi {{ '{{lead_name}}' }}, loved your recent upload..."></textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="submit" class="br-btn br-btn-primary">Save Sequence</button>
+        </div>
+      </form>
+    </details>
+    {% endif %}
+
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      {% for s in sequences_v3 %}
+      <div class="sz-c3-step-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:14px;">{{ s.name }}</strong>
+            <span class="br-badge">{{ s.trigger_type }}</span>
+            <span class="br-badge sz-c3-num">{{ s.active_enrollments }} active</span>
+            <span class="br-badge">{{ 'Approve-first' if s.require_draft_approval else 'Auto' }}</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);">
+            Mailboxes: {{ (s.mailbox_pool or [])|length }} · Stop on reply={{ 'yes' if s.stop_on_reply else 'no' }}, bounce={{ 'yes' if s.stop_on_bounce else 'no' }}
+          </div>
+        </div>
+
+        {% if s.steps %}
+        <div class="br-table-wrap">
+          <table class="br-table">
+            <thead>
+              <tr>
+                <th scope="col">Step</th>
+                <th scope="col">Delay</th>
+                <th scope="col">Subject</th>
+                <th scope="col" class="sz-num">Sent</th>
+                <th scope="col" class="sz-num">Opened</th>
+                <th scope="col" class="sz-num">Replied</th>
+                <th scope="col" class="sz-num">Bounced</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for st in s.steps %}
+              <tr>
+                <td class="sz-c3-num">#{{ st.step_order }}</td>
+                <td class="sz-c3-num">+{{ st.delay_days }}d</td>
+                <td>{{ st.subject }}</td>
+                <td class="sz-num sz-c3-num">{{ st.sent_count or 0 }}</td>
+                <td class="sz-num sz-c3-num">{{ st.opened_count or 0 }}</td>
+                <td class="sz-num sz-c3-num">{{ st.replied_count or 0 }}</td>
+                <td class="sz-num sz-c3-num">{{ st.bounced_count or 0 }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <div style="font-size:12px;color:var(--text-secondary);">No steps added yet.</div>
+        {% endif %}
+
+        {% if can('outreach', 'edit') %}
+        <details>
+          <summary style="font-size:12px;cursor:pointer;color:var(--text-secondary);">+ Add / Update Step</summary>
+          <form class="c3-add-step-form" data-seq-id="{{ s.id }}" style="margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;">
+            <input name="step_order" type="number" min="1" value="{{ (s.steps|length) + 1 }}" class="br-input" aria-label="Step order" placeholder="Order">
+            <input name="delay_days" type="number" min="0" value="3" class="br-input" aria-label="Delay days" placeholder="Delay days">
+            <input name="subject" class="br-input" aria-label="Step subject" required placeholder="Follow-up subject">
+            <input name="body_text" class="br-input" aria-label="Step body" required placeholder="Follow-up message">
+            <button type="submit" class="br-btn">Save Step</button>
+          </form>
+        </details>
+        {% endif %}
+      </div>
+      {% else %}
+      <p style="margin:0;color:var(--text-secondary);font-size:13px;">No sequences configured yet.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- Tab 2: Mailbox Health & DNS -->
+  <div class="br-card c3-outreach-panel" id="c3-panel-mailboxes" hidden>
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead>
+          <tr>
+            <th scope="col">Mailbox</th>
+            <th scope="col">Provider</th>
+            <th scope="col">Daily Cap Usage</th>
+            <th scope="col">State</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in mailboxes %}
+          {% set cap_pct = ((m.sent_today or 0) / (m.daily_cap or 1) * 100)|int %}
+          <tr>
+            <td><strong>{{ m.email_address }}</strong><div style="font-size:11px;color:var(--text-secondary);">{{ m.sending_domain }}</div></td>
+            <td>{{ m.provider }}</td>
+            <td>
+              <span class="sz-c3-num">{{ m.sent_today }} / {{ m.daily_cap }}</span>
+              <div class="sz-c3-cap-bar"><div style="width:{{ [100, [0, cap_pct]|max]|min }}%;"></div></div>
+            </td>
+            <td><span class="br-badge {{ 'ok' if m.health == 'healthy' else 'bad' if m.health == 'paused' else 'warn' }}">{{ m.health }}</span></td>
+            <td>
+              {% if can('outreach', 'edit') and m.health != 'paused' %}
+              <button type="button" class="br-btn pause-mailbox-btn" data-id="{{ m.id }}" style="padding:3px 8px;font-size:11px;">Pause</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" style="color:var(--text-secondary);">No outreach mailboxes configured yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    {% if dns_checks %}
+    <h3 style="margin:14px 0 8px 0;font-size:13px;">Latest DNS Health Checks</h3>
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead>
+          <tr><th scope="col">Domain</th><th scope="col">SPF</th><th scope="col">DKIM</th><th scope="col">DMARC</th><th scope="col">MX</th></tr>
+        </thead>
+        <tbody>
+          {% for dc in dns_checks %}
+          <tr>
+            <td>{{ dc.domain }}</td>
+            <td><span class="br-badge {{ 'ok' if dc.spf_status == 'pass' else 'bad' }}">{{ dc.spf_status }}</span></td>
+            <td><span class="br-badge {{ 'ok' if dc.dkim_status == 'pass' else 'warn' }}">{{ dc.dkim_status }}</span></td>
+            <td><span class="br-badge {{ 'ok' if dc.dmarc_status == 'pass' else 'bad' }}">{{ dc.dmarc_status }}</span></td>
+            <td><span class="br-badge {{ 'ok' if dc.mx_status == 'pass' else 'bad' }}">{{ dc.mx_status }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+
+  <!-- Tab 3: Saved YouTube Prospect Searches & BD Review Queue -->
+  <div class="br-card c3-outreach-panel" id="c3-panel-youtube" hidden>
+    {% if can('outreach', 'create') %}
+    <form id="c3-yt-search-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-bottom:14px;padding:12px;border:1px solid var(--border-subtle);border-radius:8px;">
+      <input name="name" class="br-input" aria-label="Search name" required placeholder="Saved search name (e.g. Tech Creators)">
+      <input name="query" class="br-input" aria-label="YouTube search query" required placeholder="Query (e.g. tech documentary)">
+      <input name="niche" class="br-input" aria-label="Niche" placeholder="Niche (Tech)">
+      <input name="min_subscribers" type="number" min="0" value="10000" class="br-input" aria-label="Min subscribers" placeholder="Min subscribers">
+      <input name="top_n" type="number" min="1" max="50" value="10" class="br-input" aria-label="Top N" placeholder="Top N">
+      <button type="submit" class="br-btn br-btn-primary">Save Search</button>
+    </form>
+    {% endif %}
+
+    <h3 style="margin:0 0 8px;font-size:14px;">Saved YouTube Searches</h3>
+    <div class="br-table-wrap" style="margin-bottom:16px;">
+      <table class="br-table">
+        <thead>
+          <tr><th scope="col">Name</th><th scope="col">Query</th><th scope="col">Min Subs</th><th scope="col">Candidates</th><th scope="col">Action</th></tr>
+        </thead>
+        <tbody>
+          {% for ys in youtube_searches %}
+          <tr>
+            <td><strong>{{ ys.name }}</strong>{% if ys.niche %} <span class="br-badge">{{ ys.niche }}</span>{% endif %}</td>
+            <td>{{ ys.query }}</td>
+            <td class="sz-c3-num">{{ '{:,}'.format(ys.min_subscribers or 0) }}</td>
+            <td class="sz-c3-num">{{ ys.candidate_count or 0 }}</td>
+            <td>
+              {% if can('outreach', 'edit') %}
+              <button type="button" class="br-btn" data-c3-yt-refresh="{{ ys.id }}" style="padding:3px 9px;font-size:11px;">Refresh</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" style="color:var(--text-secondary);">No saved YouTube searches yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <h3 style="margin:0 0 8px;font-size:14px;">BD Prospect Review Queue ({{ prospect_queue|length }})</h3>
+    <div class="br-table-wrap">
+      <table class="br-table">
+        <thead>
+          <tr><th scope="col">Creator</th><th scope="col">Subscribers</th><th scope="col">Score</th><th scope="col">Search</th><th scope="col">Decision</th></tr>
+        </thead>
+        <tbody>
+          {% for pq in prospect_queue %}
+          <tr>
+            <td>
+              <strong>{{ pq.name }}</strong>
+              {% if pq.email %}<div style="font-size:11px;color:var(--text-secondary);">{{ pq.email }}</div>{% endif %}
+            </td>
+            <td class="sz-c3-num">{{ '{:,}'.format(pq.subscriber_count or 0) }}</td>
+            <td><span class="br-badge sz-c3-num">{{ pq.score }}</span></td>
+            <td>{{ pq.search_name }}</td>
+            <td>
+              {% if can('outreach', 'approve') %}
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <select id="c3-pq-seq-{{ pq.id }}" class="br-select" aria-label="Sequence for {{ pq.name }}" style="width:auto;min-width:130px;">
+                  <option value="">No sequence</option>
+                  {% for s in sequences_v3 %}
+                  <option value="{{ s.id }}">{{ s.name }}</option>
+                  {% endfor %}
+                </select>
+                <button type="button" class="br-btn br-btn-primary" data-c3-prospect-decide="{{ pq.id }}" data-decision="approve" style="padding:3px 9px;font-size:11px;">Approve &amp; Enroll</button>
+                <button type="button" class="br-btn" data-c3-prospect-decide="{{ pq.id }}" data-decision="reject" style="padding:3px 9px;font-size:11px;">Reject</button>
+              </div>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" style="color:var(--text-secondary);">No pending YouTube candidates to review.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Tab 4: Draft Review Queue -->
+  <div class="br-card c3-outreach-panel" id="c3-panel-drafts" hidden>
+    {% if drafts %}
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      {% for d in drafts %}
+      <div class="sz-draft-row" data-draft-id="{{ d.id }}" style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="br-badge {{ 'ok' if d.status in ('queued', 'sent') else 'bad' if d.status in ('rejected', 'failed') else 'warn' }}" data-draft-status>{{ d.status }}</span>
+            <span class="br-badge">{{ d.origin }}</span>
+            <span class="br-badge">{{ d.channel }}</span>
+            <strong>{{ d.subject or '(no subject)' }}</strong>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);">
+            {% if d.lead_name %}Lead: {{ d.lead_name }}{% endif %}
+            {% if d.contact_email %} &lt;{{ d.contact_email }}&gt;{% endif %}
+          </div>
+        </div>
+        <div style="margin-top:8px;font-size:13px;white-space:pre-wrap;">{{ d.body_text }}</div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+          {% if can('outreach', 'approve') and d.status == 'pending_review' %}
+          <button type="button" class="br-btn br-btn-primary draft-approve-btn" data-id="{{ d.id }}">Approve &amp; Queue</button>
+          <button type="button" class="br-btn draft-reject-btn" data-id="{{ d.id }}">Reject</button>
+          {% endif %}
+          {% if can('outreach', 'edit') and d.status not in ('sent', 'rejected', 'cancelled') %}
+          <button type="button" class="br-btn draft-edit-btn" data-id="{{ d.id }}" data-subject="{{ d.subject }}" data-body="{{ d.body_text }}">Edit</button>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="margin:0;color:var(--text-secondary);font-size:13px;">No outreach drafts in the queue yet.</p>
+    {% endif %}
+  </div>
+</div>
+{% else %}
 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
   <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
     <div style="display:flex;gap:6px;flex-wrap:wrap;" role="tablist" aria-label="Outreach sections">
@@ -137,6 +451,7 @@
   </table>
   {% endif %}
 </div>
+{% endif %}
 
 {% if can('outreach', 'create') %}
 <div class="sz-modal" id="new-draft-modal" hidden>

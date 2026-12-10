@@ -13,6 +13,9 @@
   {%- if quick_wins_v3 %}
   <link rel="stylesheet" href="{{ url_for('static', filename='css/v3-ui.css') }}">
   {%- endif %}
+  {%- if is_crm_v3 %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/crm-v3.css') }}">
+  {%- endif %}
   {% block extra_head %}{% endblock %}
 </head>
 <body>
@@ -29,6 +32,9 @@
   <script src="{{ url_for('static', filename='js/shell-v3.js') }}"></script>
   <script src="{{ url_for('static', filename='js/inline-edit.js') }}"></script>
   <script src="{{ url_for('static', filename='js/v3-phase0-pages.js') }}"></script>
+  {%- endif %}
+  {%- if is_crm_v3 %}
+  <script src="{{ url_for('static', filename='js/crm-v3.js') }}"></script>
   {%- endif %}
   {% block extra_scripts %}{% endblock %}
 </body>
