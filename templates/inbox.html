@@ -62,7 +62,7 @@
 {% endif %}
 {% endblock %}
 
-{% block scripts %}
+{% block extra_scripts %}
 <script nonce="{{ csp_nonce }}">
 (function(){
   var csrfEl = document.querySelector('meta[name="csrf-token"]');
@@ -71,8 +71,12 @@
   document.querySelectorAll('.inbox-filter').forEach(function(btn){
     btn.addEventListener('click', function(){
       var kind = btn.getAttribute('data-kind');
-      document.querySelectorAll('.inbox-filter').forEach(function(b){ b.classList.remove('br-btn-primary'); });
+      document.querySelectorAll('.inbox-filter').forEach(function(b){
+        b.classList.remove('br-btn-primary');
+        b.setAttribute('aria-selected', 'false');
+      });
       btn.classList.add('br-btn-primary');
+      btn.setAttribute('aria-selected', 'true');
       document.querySelectorAll('.inbox-row').forEach(function(row){
         var rk = row.getAttribute('data-kind');
         row.style.display = (kind === 'all' || rk === kind) ? 'flex' : 'none';

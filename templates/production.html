@@ -345,7 +345,7 @@
 <div id="kanban-live-status" class="sz-sr-only" aria-live="polite" aria-atomic="true"></div>
 
 <div class="sz-panel {{ 'active' if (active_view or 'board') == 'board' }}" id="tab-kanban">
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(272px,1fr));gap:14px;align-items:start;">
+<div class="sz-v2-board-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(272px,1fr));gap:14px;align-items:start;">
   {% for stage_key, stage_label in stages %}
   {% set col_items = deliverables | selectattr('stage', 'equalto', stage_key) | list %}
   {% set wip_lim = (wip_limits or {}).get(stage_key) %}
@@ -699,7 +699,7 @@
       </div>
     </div>
     <div id="rv-style-rules" style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap;"></div>
-    <form id="rv-form" style="display:grid;grid-template-columns:110px 130px 1fr auto;gap:8px;margin-bottom:14px;">
+    <form id="rv-form" class="sz-rv-form" style="display:grid;grid-template-columns:110px 130px 1fr auto;gap:8px;margin-bottom:14px;">
       <input class="br-input" id="rv-timecode" name="timecode" aria-label="Timecode MM:SS" placeholder="01:24" required value="00:30">
       <select class="br-select" id="rv-category" name="category" aria-label="Review category">
         <option value="cut">Cut / Pacing</option><option value="color">Color</option><option value="sound">Sound / Mix</option>

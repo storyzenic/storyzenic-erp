@@ -3,6 +3,16 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Phase 6: Mobile 375px Polish, Static-Only PWA Shell & `/api/v1` Native Readiness
+
+Migration `058_ux_api.sql`; decision `ADR-050`. Preserves v2/v3 feature-flag parity while enabling 375 px mobile ergonomics, installable static-shell PWA, and `/api/v1/*` JSON endpoints.
+
+### Added
+- **375 px Responsive Shell & Bottom Navigation (`static/css/v3-mobile.css`, `static/js/v3-mobile.js`, `templates/{base,production,time,admin,attendance,crm_pipeline,overview,inbox}.html`):** Added `640 px` / `1024 px` breakpoints, table-to-card `data-label` collapse below `640 px` with zero horizontal overflow, `>= 44 px` phone tap targets, touch-swipe column switching & status-chip/long-press quick status picker on boards, full-screen mobile task/deal drawers, mobile quick actions on `/time` and `/attendance` (Check-in/out, Explain Late, Leave Request), Dark/Light theme parity, `prefers-reduced-motion` support, and role-scoped bottom navigation (`Home`, `Tasks`, `Inbox`, `Time`, `More` drawer) on authenticated pages. Fixed `templates/inbox.html` script block name to `{% block extra_scripts %}`.
+- **Installable Static-Shell PWA (`static/manifest.webmanifest`, `static/sw.js`):** Added Web App Manifest with existing SVG brand icons and a strict static-only service worker caching `/static/` shell assets only (explicit network-only bypass for `/api/*`, non-GET requests, and HTML navigations).
+- **Schema, `/api/v1` Auth & Endpoints (`migrations/058_ux_api.sql`, `app/api_v1_auth.py`, `app/blueprints/api_v1.py`, `app/adapters/__init__.py`, `app/openapi_gen.py`, `docs/api/openapi.json`):** Added `user_preferences`, `api_devices`, `api_refresh_tokens`, `api_idempotency_keys`, Bearer+refresh token auth with MFA & per-device revoke, shared `{"error": {"code", "message", "fields"}}` envelope, cursor pagination + `updated_since`, `Idempotency-Key` replay safety, disabled-by-default FCM/APNs `PushNotificationAdapter`, and OpenAPI 3.1 generator.
+- **Tests & SOPs (`tests/test_v3_phase6_{migration,api,mobile}.py`, `docs/sop/{en,bn}/15-mobile-pwa-api-v1.md`):** Added Phase 6 migration, `/api/v1` contract, and mobile/PWA/CSP tests plus dual-language EN/BN SOP-15.
+
 ## [Unreleased] - ERP v3 Phase 5: CRM v3 UI, Playbooks (Chains A-D), AI Queue & Executive Overview (behind `CRM_UI=v2|v3`, default `v2`)
 
 Decision `ADR-049`. With `CRM_UI=v2` (default), v2 CRM, Outreach, AI Command Center, and Overview behaviour remain unchanged and no `crm-v3` assets are loaded.

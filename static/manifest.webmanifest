@@ -1,0 +1,25 @@
+{
+  "name": "StoryZenic Digital ERP",
+  "short_name": "StoryZenic",
+  "description": "StoryZenic Digital Studio ERP workspace for creator video production, CRM, time tracking, attendance, and accounting.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#090b0f",
+  "background_color": "#090b0f",
+  "icons": [
+    {
+      "src": "/static/brand/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/brand/story-zenic-logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

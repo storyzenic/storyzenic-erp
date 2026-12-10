@@ -28,9 +28,9 @@
         <div id="running-timer-status" style="margin-top:6px;font-size:13px;color:var(--text-secondary);">No timer running. Select a deliverable or task to start tracking.</div>
         {% endif %}
       </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <div class="sz-m-flow-bar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         {% if running_timer %}
-        <button type="button" class="br-btn br-btn-danger" id="stop-timer-btn">Stop Timer</button>
+        <button type="button" class="br-btn br-btn-danger sz-m-timer-cta" id="stop-timer-btn">Stop Timer</button>
         {% else %}
         <select id="timer-deliv-select" class="br-input" style="max-width:240px;" aria-label="Deliverable for timer">
           <option value="">-- Select Deliverable --</option>
@@ -44,7 +44,7 @@
           <option value="{{ t.id }}">{{ t.title }}</option>
           {% endfor %}
         </select>
-        <button type="button" class="br-btn br-btn-primary" id="start-timer-btn">Start Timer</button>
+        <button type="button" class="br-btn br-btn-primary sz-m-timer-cta" id="start-timer-btn">Start Timer</button>
         {% endif %}
       </div>
     </div>
@@ -117,15 +117,15 @@
             <tbody>
               {% for e in entries %}
               <tr>
-                <td>{{ e.employee_name }}</td>
-                <td>
+                <td data-label="Member">{{ e.employee_name }}</td>
+                <td data-label="Work Item">
                   {{ e.deliverable_title or e.task_title or 'Studio work' }}
                   <div style="font-size:11px;color:var(--text-secondary);">{{ e.note }}</div>
                 </td>
-                <td style="font-family:var(--font-mono);">{{ (e.duration_seconds // 60) ~ 'm' if e.duration_seconds is not none else 'Active' }}</td>
-                <td><span class="br-badge">{{ e.source }}</span></td>
-                <td><span class="br-badge {{ 'bad' if e.status == 'voided' else 'ok' }}">{{ e.status }}</span></td>
-                <td>
+                <td data-label="Minutes" style="font-family:var(--font-mono);">{{ (e.duration_seconds // 60) ~ 'm' if e.duration_seconds is not none else 'Active' }}</td>
+                <td data-label="Source"><span class="br-badge">{{ e.source }}</span></td>
+                <td data-label="Status"><span class="br-badge {{ 'bad' if e.status == 'voided' else 'ok' }}">{{ e.status }}</span></td>
+                <td data-label="Actions">
                   {% if e.status == 'active' and e.ended_at %}
                   <div style="display:flex;gap:4px;flex-wrap:wrap;">
                     <button type="button" class="br-btn edit-entry-btn"

@@ -20,11 +20,13 @@
 </div>
 
 {% if web_checkin_enabled or streak_info %}
-<div class="br-card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;" {% if ui_lang == 'bn' %}lang="bn"{% endif %}>
+<div class="br-card sz-m-att-actions" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;" {% if ui_lang == 'bn' %}lang="bn"{% endif %}>
   {% if web_checkin_enabled %}
   <button type="button" class="br-btn br-btn-primary" data-action="web-check" data-kind="check_in">{{ t_fn('att.check_in_btn') }}</button>
   <button type="button" class="br-btn" data-action="web-check" data-kind="check_out">{{ t_fn('att.check_out_btn') }}</button>
   {% endif %}
+  <button type="button" class="br-btn" data-action="goto-late-exp">{{ t_fn('att.explain_late') }}</button>
+  <a class="br-btn" href="/leave-calendar">Leave Request</a>
   {% if streak_info %}
   <span style="font-size:12.5px;color:var(--text-secondary);">
     <strong>{{ t_fn('att.late_streak') }}:</strong> {{ streak_info.counter }} active late day(s)
@@ -380,14 +382,16 @@
   <div class="sz-grid-2">
     <div class="br-card">
       <h3 style="margin-top:0;">Attendance Channels</h3>
+      <div class="br-table-wrap">
       <table class="br-table">
         <thead><tr><th scope="col">Channel</th><th scope="col">Role</th><th scope="col">Health</th><th scope="col">Enabled</th></tr></thead>
         <tbody>
           {% for ch in channels %}
-          <tr><td><strong>{{ ch.display_name }}</strong> ({{ ch.channel_key }})</td><td>{{ ch.role }}</td><td>{{ ch.health_status }}</td><td>{{ 'Yes' if ch.is_enabled else 'No' }}</td></tr>
+          <tr><td data-label="Channel"><strong>{{ ch.display_name }}</strong> ({{ ch.channel_key }})</td><td data-label="Role">{{ ch.role }}</td><td data-label="Health">{{ ch.health_status }}</td><td data-label="Enabled">{{ 'Yes' if ch.is_enabled else 'No' }}</td></tr>
           {% endfor %}
         </tbody>
       </table>
+      </div>
     </div>
     <div class="br-card">
       <h3 style="margin-top:0;">Declare Outage / Emergency Holiday</h3>
@@ -576,6 +580,10 @@ document.addEventListener('click', function (ev) {
         window.szToast(res.j.message || 'Recorded');
         reloadOnTab('register', 600);
       });
+  } else if (action === 'goto-late-exp') {
+    activateAttTab('explanations');
+    var leEl = document.getElementById('le-work-date');
+    if (leEl) leEl.focus();
   } else if (action === 'prefill-late-exp') {
     var di = document.getElementById('le-work-date');
     if (di) di.value = b.dataset.workDate;

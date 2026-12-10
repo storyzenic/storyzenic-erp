@@ -78,7 +78,11 @@ def _assert_051_state(dsn: str) -> None:
             ("website_submissions", "company"), ("website_submissions", "intake_status"),
         ):
             assert needed in cols, needed
-        assert conn.execute("SELECT to_regclass('public.user_preferences')").fetchone()[0] is None
+        assert "CREATE TABLE" not in MIGRATION.read_text(encoding="utf-8").split("user_preferences")[0] or "CREATE TABLE IF NOT EXISTS user_preferences" not in MIGRATION.read_text(encoding="utf-8")
+        if conn.execute("SELECT 1 FROM schema_migrations WHERE version = '058_ux_api.sql'").fetchone() is None:
+            assert conn.execute("SELECT to_regclass('public.user_preferences')").fetchone()[0] is None
+        else:
+            assert conn.execute("SELECT to_regclass('public.user_preferences')").fetchone()[0] == "user_preferences"
         # Re-running the file itself is a no-op (guards are idempotent), and the seed is not duplicated.
         conn.execute(MIGRATION.read_text(encoding="utf-8"))
         assert conn.execute("SELECT COUNT(*) FROM assignment_rules").fetchone()[0] == 1

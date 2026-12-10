@@ -191,6 +191,9 @@ def create_app(test_config: dict | None = None) -> Flask:
                 abort(404)
 
         g.current_user = None
+        g.auth_via = None
+        g.api_v1_token_claims = None
+        session_cookie_present = bool(request.cookies.get(app.config.get("SESSION_COOKIE_NAME", "session")))
         uid = session.get("user_id")
         if uid:
             g.current_user = query_one(
@@ -209,10 +212,48 @@ def create_app(test_config: dict | None = None) -> Flask:
             if not g.current_user or not session_user_valid(g.current_user):
                 g.current_user = None
                 session.clear()
+            else:
+                g.auth_via = "session"
 
-        # CSRF check on state-changing requests (exempt token-auth device push & external webhooks)
+        has_session_user = bool(session.get("user_id"))
+        auth_hdr = request.headers.get("Authorization", "")
+        bearer_verified = False
+        is_v1_envelope = request.path.startswith("/api/v1/") and not _csrf_exempt(request.path)
+        if is_v1_envelope and auth_hdr.startswith("Bearer "):
+            if request.path == "/api/v1/auth/refresh":
+                if not session_cookie_present and not has_session_user:
+                    bearer_verified = True
+            else:
+                from app.api_v1_auth import api_v1_error, verify_api_v1_access_token
+
+                b_user, b_claims, b_err = verify_api_v1_access_token(auth_hdr[7:].strip())
+                if b_user is None:
+                    return api_v1_error(401, b_err or "unauthorized", "Invalid or expired Bearer token.")
+                if not session_cookie_present and not has_session_user:
+                    g.current_user = b_user
+                    g.api_v1_token_claims = b_claims
+                    g.auth_via = "bearer"
+                    bearer_verified = True
+
+        # CSRF check on state-changing requests (exempt token-auth device push, external webhooks, and verified non-cookie Bearer /api/v1 requests)
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            if not _csrf_exempt(request.path) and app.config.get("WTF_CSRF_ENABLED", True):
+            native_token_endpoint_ok = (
+                not session_cookie_present
+                and not has_session_user
+                and request.path in ("/api/v1/auth/token", "/api/v1/auth/refresh")
+                and (
+                    auth_hdr.startswith("Basic ")
+                    or (request.path == "/api/v1/auth/refresh" and auth_hdr.startswith("Bearer "))
+                    or request.headers.get("X-SZ-Client", "").strip().lower() == "native"
+                )
+            )
+            skip_csrf = _csrf_exempt(request.path) or (
+                is_v1_envelope
+                and not session_cookie_present
+                and not has_session_user
+                and (bearer_verified or native_token_endpoint_ok)
+            )
+            if not skip_csrf and app.config.get("WTF_CSRF_ENABLED", True):
                 expected = session.get("csrf_token")
                 provided = (
                     request.headers.get("X-CSRF-Token")
@@ -225,6 +266,10 @@ def create_app(test_config: dict | None = None) -> Flask:
                     except UnicodeEncodeError:
                         token_ok = False
                 if not token_ok:
+                    if is_v1_envelope:
+                        from app.api_v1_auth import api_v1_error
+
+                        return api_v1_error(403, "csrf_failed", "Invalid or missing CSRF token.")
                     if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
                         return jsonify({"error": "Invalid or missing CSRF token"}), 403
                     abort(403, description="Invalid or missing CSRF token")
@@ -232,12 +277,20 @@ def create_app(test_config: dict | None = None) -> Flask:
         if g.current_user and g.current_user.get("force_pw_change"):
             allowed_pw_paths = ("/change-password", "/api/auth/change-password", "/logout", "/api/theme", "/healthz")
             if request.path not in allowed_pw_paths and not request.path.startswith("/static/"):
+                if is_v1_envelope:
+                    from app.api_v1_auth import api_v1_error
+
+                    return api_v1_error(403, "password_change_required", "Password change required before continuing.", force_pw_change=True)
                 if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
                     return jsonify({"error": "Password change required before continuing.", "force_pw_change": True}), 403
                 return redirect(url_for("auth.change_password_page"))
 
         if g.current_user and mfa_enrollment_required(g.current_user):
             if request.path not in MFA_ALLOWED_PATHS and not request.path.startswith(("/static/", "/api/auth/mfa/")):
+                if is_v1_envelope:
+                    from app.api_v1_auth import api_v1_error
+
+                    return api_v1_error(403, "mfa_enrollment_required", "MFA enrollment required before continuing.", mfa_enrollment_required=True)
                 if request.path.startswith("/api/") or "/api/" in request.path or request.is_json:
                     return jsonify({"error": "MFA enrollment required before continuing.", "mfa_enrollment_required": True}), 403
                 return redirect(url_for("auth.mfa_enroll_page"))
@@ -323,6 +376,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     def _wants_json() -> bool:
         return request.path.startswith("/api/") or "/api/" in request.path or request.is_json
 
+    def _wants_v1_error() -> bool:
+        return request.path.startswith("/api/v1/") and not _csrf_exempt(request.path)
+
     @app.route("/healthz")
     def healthz():
         try:
@@ -336,24 +392,41 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.errorhandler(400)
     def err_400(e):
         msg = getattr(e, "description", "Bad request")
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(400, "bad_request", msg)
         if _wants_json():
             return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 400
         return render_template("errors/500.html", status_code=400, heading="Bad Request", message=msg), 400
 
     @app.errorhandler(403)
     def err_403(e):
+        msg = getattr(e, "description", "Forbidden")
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(403, "forbidden", msg)
         if _wants_json():
-            return jsonify({"error": getattr(e, "description", "Forbidden"), "request_id": getattr(g, "request_id", "")}), 403
-        return render_template("errors/403.html", message=getattr(e, "description", "Access denied")), 403
+            return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 403
+        return render_template("errors/403.html", message=msg), 403
 
     @app.errorhandler(404)
     def err_404(e):
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(404, "not_found", "Not found")
         if _wants_json():
             return jsonify({"error": "Not found", "request_id": getattr(g, "request_id", "")}), 404
         return render_template("errors/404.html"), 404
 
     @app.errorhandler(405)
     def err_405(e):
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(405, "method_not_allowed", "Method not allowed")
         if _wants_json():
             return jsonify({"error": "Method not allowed", "request_id": getattr(g, "request_id", "")}), 405
         return render_template("errors/500.html", status_code=405, heading="Method Not Allowed", message="This HTTP method is not allowed on this route."), 405
@@ -361,6 +434,10 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.errorhandler(413)
     def err_413(e):
         msg = "Request payload exceeds the 2MB limit."
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(413, "payload_too_large", msg)
         if _wants_json():
             return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 413
         return render_template("errors/500.html", status_code=413, heading="Payload Too Large", message=msg), 413
@@ -378,6 +455,10 @@ def create_app(test_config: dict | None = None) -> Flask:
             "sqlstate": summary.get("sqlstate", ""),
             "traceback": _safe_traceback(orig),
         }))
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(500, "internal_error", "Internal server error")
         if _wants_json():
             return jsonify({"error": "Internal server error", "request_id": getattr(g, "request_id", "")}), 500
         return render_template("errors/500.html", status_code=500, heading="Internal Server Error", message="An unexpected error occurred."), 500
@@ -398,6 +479,10 @@ def create_app(test_config: dict | None = None) -> Flask:
     def err_bad_input_or_fk(e):
         _rollback_conn()
         msg = "Invalid numeric, date, identifier, or foreign-key reference."
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(400, "invalid_input", msg)
         if _wants_json():
             return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 400
         return render_template("errors/500.html", status_code=400, heading="Bad Request", message=msg), 400
@@ -405,6 +490,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.errorhandler(PendingApprovalConflict)
     def err_pending_approval_conflict(e):
         _rollback_conn()
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            extra = {"pending_approval_id": e.approval_id} if getattr(e, "approval_id", None) is not None else {}
+            return api_v1_error(409, "pending_approval_conflict", str(e), **extra)
         if _wants_json():
             body = {"error": str(e), "request_id": getattr(g, "request_id", "")}
             if getattr(e, "approval_id", None) is not None:
@@ -416,6 +506,10 @@ def create_app(test_config: dict | None = None) -> Flask:
     def err_unique_conflict(e):
         _rollback_conn()
         msg = "A conflicting record with that unique value already exists."
+        if _wants_v1_error():
+            from app.api_v1_auth import api_v1_error
+
+            return api_v1_error(409, "unique_conflict", msg)
         if _wants_json():
             return jsonify({"error": msg, "request_id": getattr(g, "request_id", "")}), 409
         return render_template("errors/500.html", status_code=409, heading="Conflict", message=msg), 409
@@ -444,6 +538,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.blueprints.outreach import outreach_bp
     from app.blueprints.ai_center import ai_bp
     from app.blueprints.shell_v3 import shell_v3_bp
+    from app.blueprints.api_v1 import api_v1_bp
     from app.mcp_server import mcp_bp
 
     app.register_blueprint(crm_bp)
@@ -472,6 +567,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.register_blueprint(outreach_bp)
     app.register_blueprint(ai_bp)
     app.register_blueprint(shell_v3_bp)
+    app.register_blueprint(api_v1_bp)
     app.register_blueprint(mcp_bp)
 
     return app

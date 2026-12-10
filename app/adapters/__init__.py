@@ -1689,3 +1689,118 @@ class EmailTransportAdapter:
 
         status_code, _ = safe_http_request(api_url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers, timeout=15)
         return {"ok": status_code < 400, "provider": prov, "mode": "rest", "status": status_code, "to": to_addr}
+
+
+class PushNotificationAdapter:
+    """Disabled-by-default mobile push notification adapter for FCM (Android/Web) and APNs (iOS)."""
+
+    @staticmethod
+    def is_enabled() -> bool:
+        return _flag("API_V1_PUSH_ENABLED")
+
+    @staticmethod
+    def _provider_for_platform(platform: str) -> str:
+        return "apns" if (platform or "").strip().lower() == "ios" else "fcm"
+
+    @staticmethod
+    def send_to_device(
+        device: dict[str, Any],
+        title: str,
+        body: str,
+        data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        from app.crypto_vault import decrypt_sensitive_field
+
+        platform = str(device.get("platform") or "android").strip().lower()
+        provider = PushNotificationAdapter._provider_for_platform(platform)
+        device_id = strip_control(str(device.get("device_id") or ""), 128)
+        clean_title = strip_control(title, 160)
+        clean_body = strip_control(body, 500)
+        token_enc = str(device.get("push_token_encrypted") or "").strip()
+
+        if device.get("revoked_at") is not None:
+            record_integration_event(
+                provider,
+                "push_skipped_revoked",
+                {"device_id": device_id, "platform": platform, "title": clean_title},
+                idempotency_key,
+                "skipped",
+            )
+            return {"sent": False, "status": "revoked", "provider": provider, "device_id": device_id}
+
+        if not PushNotificationAdapter.is_enabled():
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title, "body_preview": clean_body[:120]},
+                idempotency_key,
+                "disabled",
+            )
+            return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "Push notification adapter disabled"}
+
+        push_token = decrypt_sensitive_field(token_enc, strict=False)
+        if not push_token:
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title},
+                idempotency_key,
+                "skipped",
+                error_message="missing_push_token",
+            )
+            return {"sent": False, "status": "skipped", "provider": provider, "device_id": device_id, "reason": "No push token registered"}
+
+        if _is_testing():
+            record_integration_event(
+                provider,
+                "push_notification",
+                {"device_id": device_id, "platform": platform, "title": clean_title, "body_preview": clean_body[:120]},
+                idempotency_key,
+                "skipped",
+            )
+            return {"sent": False, "status": "skipped", "provider": provider, "device_id": device_id, "reason": "Push live send skipped under tests"}
+
+        if provider == "fcm":
+            project_id = (os.environ.get("FCM_PROJECT_ID") or "").strip()
+            server_key = (os.environ.get("FCM_SERVER_KEY") or "").strip()
+            if not project_id or not server_key:
+                record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform}, idempotency_key, "disabled", error_message="missing_fcm_credentials")
+                return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "FCM credentials not configured"}
+            url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+            payload = {"message": {"token": push_token, "notification": {"title": clean_title, "body": clean_body}, "data": {str(k): str(v) for k, v in (data or {}).items()}}}
+            code, _ = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers={"Authorization": f"Bearer {server_key}", "Content-Type": "application/json"}, timeout=10)
+            ok = 200 <= code < 300
+            record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform, "title": clean_title}, idempotency_key, "sent" if ok else "failed", error_message="" if ok else f"HTTP {code}")
+            return {"sent": ok, "status": "sent" if ok else "failed", "provider": provider, "device_id": device_id}
+
+        bundle_id = (os.environ.get("APNS_BUNDLE_ID") or "").strip()
+        key_id = (os.environ.get("APNS_KEY_ID") or "").strip()
+        team_id = (os.environ.get("APNS_TEAM_ID") or "").strip()
+        if not bundle_id or not key_id or not team_id:
+            record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform}, idempotency_key, "disabled", error_message="missing_apns_credentials")
+            return {"sent": False, "status": "disabled", "provider": provider, "device_id": device_id, "reason": "APNs credentials not configured"}
+        url = f"https://api.push.apple.com/3/device/{push_token}"
+        payload = {"aps": {"alert": {"title": clean_title, "body": clean_body}}, "data": data or {}}
+        code, _ = safe_http_request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers={"apns-topic": bundle_id, "Content-Type": "application/json"}, timeout=10)
+        ok = 200 <= code < 300
+        record_integration_event(provider, "push_notification", {"device_id": device_id, "platform": platform, "title": clean_title}, idempotency_key, "sent" if ok else "failed", error_message="" if ok else f"HTTP {code}")
+        return {"sent": ok, "status": "sent" if ok else "failed", "provider": provider, "device_id": device_id}
+
+    @staticmethod
+    def send_to_user(
+        user_id: int,
+        title: str,
+        body: str,
+        data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        devices = query_all(
+            "SELECT * FROM api_devices WHERE user_id = %s AND revoked_at IS NULL ORDER BY id ASC",
+            (user_id,),
+        )
+        results: list[dict[str, Any]] = []
+        for dev in devices:
+            per_dev_key = f"{idempotency_key}:dev:{dev['id']}" if idempotency_key else None
+            results.append(PushNotificationAdapter.send_to_device(dev, title, body, data=data, idempotency_key=per_dev_key))
+        return results

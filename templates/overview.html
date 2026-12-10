@@ -156,7 +156,7 @@
   </div>
 </div>
 {% else %}
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
+<div class="sz-ov-tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
   {% if show_finance %}
   <a href="/accounting" class="br-card" style="text-decoration:none;color:inherit;display:block;">
     <div style="font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em;">Revenue MTD</div>
@@ -195,7 +195,7 @@
   {% endif %}
 </div>
 
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
+<div class="sz-ov-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
   {% if show_goals %}
   <div class="br-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
