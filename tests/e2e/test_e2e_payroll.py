@@ -13,7 +13,7 @@ EDITOR = ("editor@storyzenic.com", "Editor!2026")
 
 def test_e2e_payroll_autodraft_verify_approve_and_english_payslip(app, e2e_page, test_db_url, monkeypatch):
     monkeypatch.setenv("PAYROLL_ENGINE", "v2")
-    month_key = "2034-03"
+    month_key = "2033-03"  # finalized for good in the shared database, so no other test may use this month
     base = e2e_page._sz_base_url
 
     with psycopg.connect(test_db_url, autocommit=True) as conn:

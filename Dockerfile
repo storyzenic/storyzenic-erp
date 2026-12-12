@@ -26,10 +26,10 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get inst
     && useradd --system --gid appuser --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin appuser
 
 FROM base AS test
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client bash git \
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client bash git libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=test-deps /opt/venv /opt/venv
-# Chromium for tests/e2e, at the version the locked Playwright expects. Not part of the runtime image.
+# Chromium for tests/e2e, at the version the locked Playwright expects (its Node driver needs libatomic1). Not part of the runtime image.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN python -m playwright install --with-deps --only-shell chromium
 COPY . .

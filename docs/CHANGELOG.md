@@ -12,6 +12,7 @@ Migrations `062_payroll_void_integrity.sql` to `065_points_go_live.sql`; decisio
 - **Entity access (M1):** each entity type has an explicit rule and an unknown type is refused.
 - **Webhooks (L3):** a ClickUp binding can only touch links of its own list, and a webhook secret needs at least 16 characters.
 - **Public site (L5):** values in the JSON-LD block are escaped as JSON.
+- **HSTS (L8):** the public marketing domain no longer sends `includeSubDomains`, so other hosts under it are not forced to HTTPS. The ERP domain keeps it.
 
 ### Fixed
 - **Payroll void (H1, N1):** voiding a run releases its late penalties and cancels its payout holds. The void is refused when a hold was already paid or a later run already refunded the penalty.

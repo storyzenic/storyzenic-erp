@@ -21,7 +21,6 @@
 (transport_headers) {
 	header {
 		defer
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		Cross-Origin-Opener-Policy "same-origin"
@@ -54,10 +53,19 @@
 	}
 }
 
+# HSTS is set per site. The public marketing domain must not force HTTPS on every other host under it.
 {$APP_DOMAIN} {
 	import site_common
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
 }
 
 {$PUBLIC_SITE_DOMAIN}, www.{$PUBLIC_SITE_DOMAIN} {
 	import site_common
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000"
+	}
 }

@@ -80,3 +80,13 @@ def test_override_files_follow_the_root_ownership_rule(deploy):
     conf.chmod(0o666)
     proc, calls = run()
     assert proc.returncode != 0 and "ratelimit.caddy" in proc.stderr and calls == []
+
+
+def test_hsts_covers_subdomains_on_the_erp_domain_only():
+    # L8: includeSubDomains on the public marketing domain would force HTTPS on every other host under it.
+    caddy = (Path(__file__).resolve().parents[1] / "Caddyfile").read_text(encoding="utf-8")
+    shared, rest = caddy.split("\n{$APP_DOMAIN} {", 1)
+    erp, public = rest.split("\n{$PUBLIC_SITE_DOMAIN}, www.{$PUBLIC_SITE_DOMAIN} {", 1)
+    assert "Strict-Transport-Security" not in shared
+    assert 'Strict-Transport-Security "max-age=31536000; includeSubDomains"' in erp
+    assert 'Strict-Transport-Security "max-age=31536000"' in public and "includeSubDomains" not in public
