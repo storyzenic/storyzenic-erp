@@ -229,7 +229,7 @@ def test_encrypted_integrations_hub_plugins_and_mcp_rbac(app, client):
     r_save = client.post(
         "/integrations/api/connections/slack",
         headers={"X-CSRF-Token": csrf},
-        json={"is_enabled": True, "sandbox_mode": True, "config_json": {"default_channel": "#ops"}, "secrets": {"bot_token": secret_val}},
+        json={"is_enabled": True, "sandbox_mode": True, "config_json": {"default_channel": "#ops"}, "secrets": {"bot_token": secret_val}, "confirm_password": "StoryZenic!2026"},  # an earlier test may have left Slack live
     )
     assert r_save.status_code == 200
     assert secret_val not in r_save.get_data(as_text=True)
