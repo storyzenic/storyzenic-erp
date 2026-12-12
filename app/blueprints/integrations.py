@@ -171,12 +171,51 @@ def _allow_mock_oauth() -> bool:
     return bool(current_app.config.get("TESTING"))
 
 
+def _is_live_connection(existing: dict | None) -> bool:
+    return existing is not None and not bool(existing["sandbox_mode"])
+
+
+def _live_change_refusal(password: Any):
+    """Going live, or touching a connection that is live, is for the Owner and needs the password again."""
+    from app.rbac import is_superadmin_user
+
+    if not is_superadmin_user(g.current_user):
+        return jsonify({"error": "Only the owner can switch to or modify a live (non-sandbox) integration"}), 403
+    reauth = verify_reauth_password(g.current_user, password or "")
+    if reauth == "limited":
+        return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
+    if reauth != "ok":
+        return jsonify({"error": "confirm_password is required to enable or modify live mode", "confirm_password_required": True}), 403
+    return None
+
+
+def _live_oauth_refusal():
+    """Same rule for the OAuth redirects, which are GET requests: Owner plus a recent password proof."""
+    from app.auth import recent_auth_ok, step_up_required_response
+    from app.rbac import is_superadmin_user
+
+    if not is_superadmin_user(g.current_user):
+        return jsonify({"error": "Only the owner can connect or replace a live (non-sandbox) integration"}), 403
+    return None if recent_auth_ok() else step_up_required_response()
+
+
 @integrations_bp.route("/integrations/oauth/<provider>/start", methods=["GET"])
 @require_module("integrations", "edit")
 def oauth_start(provider: str):
     meta = PROVIDER_META.get(provider)
     if not meta or meta.get("auth_type") != "oauth2":
         abort(404)
+    conn = get_connection_raw(provider)
+    cfg = (conn.get("config_json") or {}) if conn else {}
+    client_id = (cfg.get("client_id") or cfg.get("app_key") or os.environ.get(f"{provider.upper()}_CLIENT_ID", "")).strip()
+    live_redirect = bool(client_id and request.args.get("mode") == "live" and meta.get("auth_url"))
+    if live_redirect or _is_live_connection(conn):
+        refusal = _live_oauth_refusal()
+        if refusal:
+            return refusal
+    if request.args.get("check") == "1":
+        return jsonify({"ok": True})
+
     state = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -186,11 +225,7 @@ def oauth_start(provider: str):
             (state, provider, g.current_user["id"], verifier),
         )
 
-    conn = get_connection_raw(provider)
-    cfg = (conn.get("config_json") or {}) if conn else {}
-    client_id = (cfg.get("client_id") or cfg.get("app_key") or os.environ.get(f"{provider.upper()}_CLIENT_ID", "")).strip()
-
-    if client_id and request.args.get("mode") == "live" and meta.get("auth_url"):
+    if live_redirect:
         cb_url = url_for("integrations.oauth_callback", provider=provider, _external=True)
         params = {
             "response_type": "code",
@@ -237,6 +272,12 @@ def oauth_callback(provider: str):
     code = (request.args.get("code") or "").strip()
     if not meta or not state or not code:
         return jsonify({"error": "Missing OAuth code or state"}), 400
+    simulated = code.startswith("szcode_") and _allow_mock_oauth()
+    existing = get_connection_raw(provider)
+    if not simulated or _is_live_connection(existing):
+        refusal = _live_oauth_refusal()
+        if refusal:
+            return refusal
 
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -247,7 +288,6 @@ def oauth_callback(provider: str):
     if not st_row:
         return jsonify({"error": "OAuth CSRF state mismatch or expired"}), 403
 
-    existing = get_connection_raw(provider)
     cfg = (existing.get("config_json") or {}) if existing else {}
     try:
         sec = decrypt_credentials_strict(existing["credentials_encrypted"]) if existing else {}
@@ -256,7 +296,7 @@ def oauth_callback(provider: str):
     account_label = clean_text(request.args.get("account_label") or g.current_user["email"], 200, keep_newlines=False)
     scope_val = meta.get("scopes", "")
 
-    if code.startswith("szcode_") and _allow_mock_oauth():
+    if simulated:
         access_token = f"szoauth_{provider}_{secrets.token_urlsafe(18)}"
         refresh_token = f"szref_{provider}_{secrets.token_urlsafe(18)}"
         is_sandbox = True
@@ -336,18 +376,15 @@ def api_save_connection(provider: str):
     existing = get_connection_raw(provider)
     going_live = (not want_sandbox) and (existing is None or bool(existing["sandbox_mode"]))
     want_enabled = bool(data.get("is_enabled", False))
-    existing_live = existing is not None and not bool(existing["sandbox_mode"])
+    existing_live = _is_live_connection(existing)
     kill_switch = (not want_enabled) and not new_secrets and config_json == ((existing.get("config_json") or {}) if existing else {})
-    if going_live or (existing_live and not want_sandbox and not kill_switch):
-        from app.rbac import is_superadmin_user
-
-        if not is_superadmin_user(g.current_user):
-            return jsonify({"error": "Only the owner can switch to or modify a live (non-sandbox) integration"}), 403
-        reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
-        if reauth == "limited":
-            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
-        if reauth != "ok":
-            return jsonify({"error": "confirm_password is required to enable or modify live mode"}), 403
+    if existing_live and kill_switch:
+        # Switching off stays password-free for every editor, but must not double as a downgrade to sandbox.
+        want_sandbox = False
+    elif going_live or existing_live:
+        refusal = _live_change_refusal(data.get("confirm_password"))
+        if refusal:
+            return refusal
     saved = upsert_connection(
         provider=provider,
         is_enabled=want_enabled,
@@ -1609,18 +1646,10 @@ def api_calendly_connect():
     existing = get_connection_raw("calendly")
     want_sandbox = bool(data.get("sandbox_mode", True))
     want_enabled = bool(data.get("is_enabled", True))
-    going_live = (not want_sandbox) and (existing is None or bool(existing["sandbox_mode"]))
-    existing_live = existing is not None and not bool(existing["sandbox_mode"])
-    if going_live or (existing_live and not want_sandbox):
-        from app.rbac import is_superadmin_user
-
-        if not is_superadmin_user(g.current_user):
-            return jsonify({"error": "Only the owner can switch Calendly to live mode"}), 403
-        reauth = verify_reauth_password(g.current_user, data.get("confirm_password") or "")
-        if reauth == "limited":
-            return jsonify({"error": "Too many failed verification attempts. Try again later."}), 429
-        if reauth != "ok":
-            return jsonify({"error": "confirm_password is required to enable or modify live mode"}), 403
+    if not want_sandbox or _is_live_connection(existing):
+        refusal = _live_change_refusal(data.get("confirm_password"))
+        if refusal:
+            return refusal
 
     saved = upsert_connection(
         provider="calendly",
