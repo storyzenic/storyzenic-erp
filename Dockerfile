@@ -29,6 +29,9 @@ FROM base AS test
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client bash git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=test-deps /opt/venv /opt/venv
+# Chromium for tests/e2e, at the version the locked Playwright expects. Not part of the runtime image.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN python -m playwright install --with-deps --only-shell chromium
 COPY . .
 # The suite writes agent queue files under the checkout. This stage is not the production image.
 RUN chmod -R a+rwX /app

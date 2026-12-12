@@ -59,6 +59,9 @@ jobs:
           python -m pip install --upgrade "pip==25.1.1"
           pip install --require-hashes -r requirements-dev.lock
 
+      - name: Install Chromium for the browser tests (version pinned by the Playwright lock)
+        run: python -m playwright install --with-deps --only-shell chromium
+
       - name: Lint (ruff) and static security analysis (bandit, new findings fail)
         run: |
           ruff check app worker.py sync_agent scripts tests migrate.py seed.py wsgi.py gunicorn.conf.py
@@ -143,6 +146,9 @@ jobs:
         run: |
           python -m pip install --upgrade "pip==25.1.1"
           pip install --require-hashes -r requirements-dev.lock
+
+      - name: Install Chromium for the browser tests (version pinned by the Playwright lock)
+        run: python -m playwright install --with-deps --only-shell chromium
 
       - name: Run Pytest suite as the DML role
         env:

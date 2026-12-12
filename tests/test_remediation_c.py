@@ -1446,6 +1446,8 @@ def test_c23_ics_override_ignored_outside_testing_and_uids_are_scoped_per_feed(c
 
     fetched = []
     monkeypatch.setattr(cs, "safe_http_request", lambda url, **k: fetched.append(url) or (200, same_uid("Network").encode()))
+    # Outside TESTING a role that requires MFA is confined to enrolment (403) unless this is explicit local development.
+    monkeypatch.setenv("ALLOW_INSECURE_DEV", "1")
     app.config["TESTING"] = False
     app.config["REQUIRE_MFA_DESIGNATIONS"] = ""
     try:
