@@ -1623,13 +1623,18 @@ def test_c27_google_pagination_malformed_events_and_reconciliation(app, monkeypa
         return 200, json.dumps(pages[token.group(1) if token else ""]).encode()
 
     monkeypatch.setattr(cs, "safe_http_request", fake)
-    with app.app_context():
-        res = cs.sync_google_calendar()
-    assert res["synced"] == 3 and res["skipped"] == 1 and res["removed"] == 0 and len(urls) == 2
-    pages["p2"]["items"] = [ev(3)]
-    with app.app_context():
-        res2 = cs.sync_google_calendar()
-    assert res2["synced"] == 3 and res2["removed"] == 1 and not _ext_events(app, external_uid="stale-1")
+    try:
+        with app.app_context():
+            res = cs.sync_google_calendar()
+        assert res["synced"] == 3 and res["skipped"] == 1 and res["removed"] == 0 and len(urls) == 2
+        pages["p2"]["items"] = [ev(3)]
+        with app.app_context():
+            res2 = cs.sync_google_calendar()
+        assert res2["synced"] == 3 and res2["removed"] == 1 and not _ext_events(app, external_uid="stale-1")
+    finally:
+        with app.app_context(), db_cursor(commit=True) as cur:
+            cur.execute("DELETE FROM external_calendar_events WHERE provider = 'google_calendar'")
+            cur.execute("DELETE FROM integration_connections WHERE provider = 'google_calendar'")
 
 
 def test_c27_rate_limit_and_refresh_on_401(app, monkeypatch):
@@ -1664,49 +1669,61 @@ def test_c27_clickup_and_outlook_pagination(app, monkeypatch):
     with app.app_context():
         with db_cursor(commit=True) as cur:
             cur.execute("DELETE FROM external_calendar_events WHERE provider = 'clickup'")
-    with app.app_context():
-        res = cs.sync_clickup_tasks()
-    assert res["synced"] == 3 and res["skipped"] == 1 and res["truncated"] is False
+    try:
+        with app.app_context():
+            res = cs.sync_clickup_tasks()
+        assert res["synced"] == 3 and res["skipped"] == 1 and res["truncated"] is False
 
-    _enable_live(app, "outlook_365")
-    start = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.0000000")
-    item = lambda i: {"id": f"o{i}", "subject": f"O{i}", "start": {"dateTime": start}, "end": {"dateTime": start}}  # noqa: E731
-    seq = [{"value": [item(1)], "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarview?page=2"}, {"value": [item(2)]}]
-    urls = []
+        _enable_live(app, "outlook_365")
+        start = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.0000000")
+        item = lambda i: {"id": f"o{i}", "subject": f"O{i}", "start": {"dateTime": start}, "end": {"dateTime": start}}  # noqa: E731
+        seq = [{"value": [item(1)], "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarview?page=2"}, {"value": [item(2)]}]
+        urls = []
 
-    def graph(url, **kw):
-        urls.append(url)
-        return 200, json.dumps(seq[len(urls) - 1]).encode()
+        def graph(url, **kw):
+            urls.append(url)
+            return 200, json.dumps(seq[len(urls) - 1]).encode()
 
-    monkeypatch.setattr(cs, "safe_http_request", graph)
-    with app.app_context():
-        out = cs.sync_outlook_calendar()
-    assert out["synced"] == 2 and len(urls) == 2 and urls[1].endswith("page=2")
-    seq[0]["@odata.nextLink"] = "https://evil.example/steal"
-    urls.clear()
-    with app.app_context():
-        out2 = cs.sync_outlook_calendar()
-    assert len(urls) == 1 and out2["truncated"] is True
+        monkeypatch.setattr(cs, "safe_http_request", graph)
+        with app.app_context():
+            out = cs.sync_outlook_calendar()
+        assert out["synced"] == 2 and len(urls) == 2 and urls[1].endswith("page=2")
+        seq[0]["@odata.nextLink"] = "https://evil.example/steal"
+        urls.clear()
+        with app.app_context():
+            out2 = cs.sync_outlook_calendar()
+        assert len(urls) == 1 and out2["truncated"] is True
+    finally:
+        with app.app_context(), db_cursor(commit=True) as cur:
+            cur.execute("DELETE FROM external_calendar_events WHERE provider IN ('clickup', 'outlook_365')")
+            cur.execute("DELETE FROM integration_connections WHERE provider IN ('clickup', 'outlook_365')")
 
 
 def test_c28_reconcile_cancelled_inactive_and_status_filter(client, app):
+    with app.app_context(), db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM external_calendar_events WHERE start_at < '2026-12-17T00:00:00Z' AND end_at > '2026-12-14T00:00:00Z'")
     fid = _mk_feed(app, "C28 Feed", "https://c28.example.org/f.ics")
-    csrf = login_as(client, *OWNER)
-    two = _ics("UID:c28-a\r\nSUMMARY:C28 Keep\r\nDTSTART:20261215T100000Z\r\n", "UID:c28-b\r\nSUMMARY:C28 Gone\r\nDTSTART:20261215T120000Z\r\n", "UID:c28-c\r\nSUMMARY:C28 Cancelled\r\nDTSTART:20261215T140000Z\r\nSTATUS:CANCELLED\r\n")
-    assert client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": two}).get_json()["synced"] == 3
-    titles = lambda: {e["title"] for e in client.get("/calendar/api/events?start=2026-12-14T00:00:00Z&end=2026-12-17T00:00:00Z&layers=external").get_json()["events"]}  # noqa: E731
-    assert titles() == {"C28 Keep", "C28 Gone"}
-    one = _ics("UID:c28-a\r\nSUMMARY:C28 Keep\r\nDTSTART:20261215T100000Z\r\n")
-    res = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": one}).get_json()
-    assert res["removed"] == 2 and titles() == {"C28 Keep"}
-    bad = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": "not a calendar"})
-    assert bad.status_code == 400 and titles() == {"C28 Keep"}
-    assert client.post(f"/calendar/api/feeds/{fid}/toggle", headers=_hdr(csrf), json={"is_active": False}).status_code == 200
-    assert titles() == set()
-    inactive = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": one})
-    assert inactive.status_code == 400 and "inactive" in inactive.get_json()["error"].lower()
-    client.post(f"/calendar/api/feeds/{fid}/toggle", headers=_hdr(csrf), json={"is_active": True})
-    assert titles() == {"C28 Keep"}
+    try:
+        csrf = login_as(client, *OWNER)
+        two = _ics("UID:c28-a\r\nSUMMARY:C28 Keep\r\nDTSTART:20261215T100000Z\r\n", "UID:c28-b\r\nSUMMARY:C28 Gone\r\nDTSTART:20261215T120000Z\r\n", "UID:c28-c\r\nSUMMARY:C28 Cancelled\r\nDTSTART:20261215T140000Z\r\nSTATUS:CANCELLED\r\n")
+        assert client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": two}).get_json()["synced"] == 3
+        titles = lambda: {e["title"] for e in client.get("/calendar/api/events?start=2026-12-14T00:00:00Z&end=2026-12-17T00:00:00Z&layers=external").get_json()["events"]}  # noqa: E731
+        assert titles() == {"C28 Keep", "C28 Gone"}
+        one = _ics("UID:c28-a\r\nSUMMARY:C28 Keep\r\nDTSTART:20261215T100000Z\r\n")
+        res = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": one}).get_json()
+        assert res["removed"] == 2 and titles() == {"C28 Keep"}
+        bad = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": "not a calendar"})
+        assert bad.status_code == 400 and titles() == {"C28 Keep"}
+        assert client.post(f"/calendar/api/feeds/{fid}/toggle", headers=_hdr(csrf), json={"is_active": False}).status_code == 200
+        assert titles() == set()
+        inactive = client.post(f"/calendar/api/feeds/{fid}/sync", headers=_hdr(csrf), json={"ics_content": one})
+        assert inactive.status_code == 400 and "inactive" in inactive.get_json()["error"].lower()
+        client.post(f"/calendar/api/feeds/{fid}/toggle", headers=_hdr(csrf), json={"is_active": True})
+        assert titles() == {"C28 Keep"}
+    finally:
+        with app.app_context(), db_cursor(commit=True) as cur:
+            cur.execute("DELETE FROM external_calendar_events WHERE feed_id = %s", (fid,))
+            cur.execute("DELETE FROM calendar_external_feeds WHERE id = %s", (fid,))
 
 
 def test_c29_ics_parser_valarm_timezones_and_all_day():
