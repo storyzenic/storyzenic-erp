@@ -55,7 +55,7 @@ from app.safe_input import (
 )
 from app.scheduling_service import calendly_webhooks_enabled, handle_calendly_webhook
 from app.site_urls import is_production, public_site_host, public_site_url
-from app.utils import get_json_object, today_dhaka, utc_now
+from app.utils import DHAKA_TZ, get_json_object, today_dhaka, utc_now
 
 logger = logging.getLogger("storyzenic.integrations")
 
@@ -1109,16 +1109,18 @@ def webhook_telegram_events():
             if not ins:
                 continue
             recorded += 1
-            work_date = ins["occurred_at_utc"].date()
+            local_dt = ins["occurred_at_utc"].astimezone(DHAKA_TZ)
+            work_date = local_dt.date()
             cur.execute(
                 """
                 SELECT i.employee_id, e.preferred_language
                 FROM attendance_channel_identities i
                 JOIN employees e ON e.id = i.employee_id
                 WHERE i.channel_id = %s AND i.is_active = TRUE AND i.external_subject = %s
+                  AND i.valid_from <= %s AND (i.valid_to IS NULL OR %s <= i.valid_to)
                 LIMIT 1
                 """,
-                (chan["id"], ev["external_subject"]),
+                (chan["id"], ev["external_subject"], work_date, work_date),
             )
             ident = cur.fetchone()
             lang = ident["preferred_language"] if ident else "en"
@@ -1136,7 +1138,8 @@ def webhook_telegram_events():
                     """,
                     (ident["employee_id"], work_date, ev["raw_text"], ev["occurred_at_utc"], ins["id"], ident["employee_id"], work_date),
                 )
-            msg = t("att.checked_in" if ev["event_kind"] == "check_in" else "att.checked_out", lang, time=ins["occurred_at_utc"].strftime("%H:%M"), channel="Telegram") if ident else t("att.unlinked", lang, channel="Telegram")
+            reply_key = {"check_in": "att.checked_in", "leave_notice": "att.leave_logged", "wfh_notice": "att.wfh_logged"}.get(ev["event_kind"], "att.checked_out")
+            msg = t(reply_key if ident else "att.unlinked", lang, time=local_dt.strftime("%H:%M"), date=work_date.isoformat(), channel="Telegram")
             cur.execute(
                 """
                 INSERT INTO integration_events (provider, event_type, status, idempotency_key, payload_json)
