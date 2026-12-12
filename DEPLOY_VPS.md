@@ -14,7 +14,9 @@ Run once on a fresh VPS as root (`DEPLOY_USER`, `APP_DIR` and `SWAP_SIZE_GB` can
    Ownership model: `/opt/storyzenic-erp` is a **root-owned checkout** (the deploy user cannot edit it, otherwise `sudo sz-deploy` would run files that user controls).
    The wrapper refuses to run unless the checkout directory is uid 0 and not group/world writable, and `docker-compose.prod.yml` and `Dockerfile` are owned by uid 0 and not group/world writable (the hardening script `chmod 755`s an existing checkout). It optionally fetches and checks out a
    ref (`sudo sz-deploy v1.4.0`, `sudo sz-deploy main`, or `sudo sz-deploy origin/main`; a bare branch name is resolved to `refs/remotes/origin/<name>` after `git fetch`, so a detached HEAD cannot redeploy a stale local branch; the ref is validated), derives `RELEASE` from the checked-out commit (so every deploy has its own
-   image tag and a rollback target) and runs `docker compose -f docker-compose.prod.yml up -d --build --remove-orphans`.
+   image tag and a rollback target), validates the Caddy configuration in a throwaway container (a refused config stops the deploy before anything restarts)
+   and runs `docker compose -f docker-compose.prod.yml up -d --build --remove-orphans`. When `caddy/conf.d/ratelimit.caddy` exists it adds
+   `-f docker-compose.ratelimit.yml` by itself. The wrapper is installed by the hardening script, so **re-run `scripts/vps_hardening.sh` as root after a release that changes it**.
 2. Writes `/etc/ssh/sshd_config.d/00-storyzenic.conf` (`PermitRootLogin no`, `PasswordAuthentication no`). The file is `00-*` on purpose:
    sshd keeps the **first** value of each keyword, so `50-cloud-init.conf` would override a `99-*` file. The script runs `sshd -t`,
    reloads, then asserts the effective values with `sshd -T` and aborts if they are not active. It refuses to touch SSH when the deploy
@@ -172,6 +174,7 @@ Migrations are forward-only (some are lossy, for example `016`), so **rollback m
 - **Rate limiting:** stock Caddy has no per-IP limiter. For `/login`, `/mfa-verify`, `/change-password`, `/api/auth/*`, `/api/public/*` and `/api/v1/*` copy
   `caddy/conf.d/ratelimit.caddy.example` to `caddy/conf.d/ratelimit.caddy` (git-ignored) and start with the override that builds Caddy from `Dockerfile.caddy`
   (digest-pinned bases, plugin pinned by tag): `docker compose -f docker-compose.prod.yml -f docker-compose.ratelimit.yml up -d --build`. CI validates the example with that build.
+  `sz-deploy` adds the override whenever that file exists. A manual `docker compose` command must name both files, because stock Caddy exits on the `rate_limit` directive.
   Server timeouts and a 2 MB body limit are always on.
 - **Container hardening:** `no-new-privileges`, `cap_drop: [ALL]`, read-only root filesystems with a `/tmp` tmpfs, memory/PID limits (`APP_MEM_LIMIT`, `WORKER_MEM_LIMIT`, `POSTGRES_MEM_LIMIT`).
 - **Image hygiene:** base images are digest-pinned; Dependabot proposes refreshes weekly (also for `ci/tools/Dockerfile`, which mirrors the tool-image digests used by `ci.yml`;

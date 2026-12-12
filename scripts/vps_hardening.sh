@@ -64,7 +64,25 @@ fi
 RELEASE="\$(/usr/bin/git rev-parse --short HEAD)"
 export RELEASE
 echo "[sz-deploy] deploying release \$RELEASE (previous images: \$(/usr/bin/docker image ls storyzenic-erp --format '{{.Tag}}' | tr '\\n' ' '))"
-exec /usr/bin/docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
+COMPOSE=(/usr/bin/docker compose -f docker-compose.prod.yml)
+# caddy/conf.d/ratelimit.caddy needs the Caddy build with the rate-limit plugin; stock Caddy exits on it and takes the
+# site down. The file is root-created and git-ignored, so its presence decides whether the override is used.
+if [ -e caddy/conf.d/ratelimit.caddy ]; then
+  for _sz_f in docker-compose.ratelimit.yml Dockerfile.caddy caddy/conf.d/ratelimit.caddy; do
+    if [ ! -f "\$_sz_f" ] || [ "\$(stat -c '%u' "\$_sz_f")" != "0" ] || [ -n "\$(find "\$_sz_f" -maxdepth 0 -perm /022 -print -quit)" ]; then
+      echo "[sz-deploy] ERROR: rate limiting is enabled, but \$_sz_f is missing, not owned by root, or group or world writable." >&2
+      exit 1
+    fi
+  done
+  COMPOSE+=(-f docker-compose.ratelimit.yml)
+  "\${COMPOSE[@]}" build caddy
+fi
+# A broken Caddy config must stop the deploy while the running stack is still untouched.
+if ! "\${COMPOSE[@]}" run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; then
+  echo "[sz-deploy] ERROR: Caddy refused its configuration; nothing was restarted." >&2
+  exit 1
+fi
+exec "\${COMPOSE[@]}" up -d --build --remove-orphans
 WRAP
 chown root:root /usr/local/sbin/sz-deploy
 chmod 755 /usr/local/sbin/sz-deploy
