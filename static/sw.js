@@ -2,12 +2,12 @@
  *
  * Security & privacy contract:
  * - Caches ONLY static shell assets under /static/ (CSS, JS, fonts, icons, manifest).
- * - NEVER caches /api/*, */api/*, non-GET requests (POST/PATCH/PUT/DELETE),
+ * - NEVER caches /api/ paths, non-GET requests (POST/PATCH/PUT/DELETE),
  *   or authenticated HTML pages containing personal or financial data.
  */
 'use strict';
 
-var CACHE_VERSION = 'sz-static-shell-v1';
+var CACHE_VERSION = 'sz-static-shell-v2';
 var PRECACHE_ASSETS = [
   '/static/css/brand.css',
   '/static/css/v3-mobile.css',
@@ -39,6 +39,18 @@ function isNetworkOnlyRequest(request, url) {
   var accept = (request.headers && request.headers.get('accept')) || '';
   if (accept.indexOf('text/html') !== -1) return true;
   return !isStaticShellAsset(url);
+}
+
+/* Store a fresh asset and drop older versions of the same file (other ?v= values), so the cache does not grow. */
+function storeAsset(cache, req, resp) {
+  return cache.put(req, resp).then(function () {
+    return cache.keys();
+  }).then(function (keys) {
+    var path = new URL(req.url).pathname;
+    return Promise.all(keys.filter(function (k) {
+      return k.url !== req.url && new URL(k.url).pathname === path;
+    }).map(function (k) { return cache.delete(k); }));
+  }).catch(function () { return null; });
 }
 
 self.addEventListener('install', function (event) {
@@ -100,7 +112,7 @@ self.addEventListener('fetch', function (event) {
           if (resp && resp.ok && resp.type === 'basic') {
             var ct = (resp.headers.get('content-type') || '').toLowerCase();
             if (ct.indexOf('text/html') === -1) {
-              cache.put(req, resp.clone());
+              storeAsset(cache, req, resp.clone());
             }
           }
           return resp;
