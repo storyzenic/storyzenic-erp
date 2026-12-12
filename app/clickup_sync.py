@@ -8,14 +8,13 @@ import json
 import logging
 from typing import Any
 
-from psycopg.types.json import Jsonb
-
 from app.adapters import record_integration_event, safe_http_request
 from app.automation_engine import trigger_automations
 from app.crypto_vault import decrypt_sensitive_field
 from app.db import db_cursor, query_one
 from app.rate_limit import hit as rate_hit, is_limited
 from app.settings_engine import get_setting
+from app.webhook_receipts import BUSY, DUPLICATE, RETRY, webhook_receipt
 
 logger = logging.getLogger("storyzenic.clickup")
 CLICKUP_CLIENT_RPM = 60
@@ -140,19 +139,18 @@ def handle_clickup_webhook(
     idem_key = f"{webhook_id}:{hist_id}"
     event_name = str(body.get("event") or "taskUpdated")
 
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
-            VALUES ('clickup', %s, %s, %s)
-            ON CONFLICT (provider, idempotency_key) DO NOTHING
-            RETURNING id
-            """,
-            (idem_key, event_name, Jsonb({"body_sha256": hashlib.sha256(raw_body).hexdigest()})),
-        )
-        if not cur.fetchone():
+    with webhook_receipt("clickup", idem_key, event_name, {"body_sha256": hashlib.sha256(raw_body).hexdigest()}) as state:
+        if state == DUPLICATE:
             return {"ok": True, "duplicate": True}, 200
+        if state == BUSY:
+            return {"error": "Event is already being processed; retry later"}, 503
+        return _apply_clickup_event(binding, body, history_items, event_name, idem_key, is_retry=state == RETRY)
 
+
+def _apply_clickup_event(
+    binding: dict[str, Any], body: dict[str, Any], history_items: Any, event_name: str, idem_key: str, *, is_retry: bool
+) -> tuple[dict[str, Any], int]:
+    """Apply one verified, deduplicated ClickUp event. Every step is safe to repeat after a failed attempt."""
     if binding["direction"] in ("push_only", "erp_to_clickup"):
         return {"ok": True, "ignored": binding["direction"]}, 200
 
@@ -160,9 +158,17 @@ def handle_clickup_webhook(
     if not task_id:
         return {"error": "task_id missing"}, 400
 
+    # A binding's webhook may only touch links of its own list: the task itself, or a child of one of its tasks.
     link = query_one(
-        "SELECT * FROM external_object_links WHERE provider = 'clickup' AND external_id = %s",
-        (task_id,),
+        """
+        SELECT l.* FROM external_object_links l
+        WHERE l.provider = 'clickup' AND l.external_id = %s
+          AND (l.external_container_id IN ('', %s)
+               OR EXISTS (SELECT 1 FROM external_object_links parent
+                          WHERE parent.provider = 'clickup' AND parent.external_id = l.external_container_id
+                            AND parent.external_container_id = %s))
+        """,
+        (task_id, binding["clickup_list_id"], binding["clickup_list_id"]),
     )
 
     if event_name == "taskDeleted":
@@ -204,8 +210,8 @@ def handle_clickup_webhook(
 
     remote_sha = compute_sync_sha256(merged_remote)
 
-    # Echo suppression (Step 4)
-    if link and link.get("local_synced_sha256") == remote_sha:
+    # Echo suppression (Step 4). A retry may look like an echo of its own half-finished first attempt, so it runs through.
+    if link and not is_retry and link.get("local_synced_sha256") == remote_sha:
         return {"ok": True, "echo_suppressed": True}, 200
 
     # Conflict check (Step 5)
@@ -274,7 +280,7 @@ def handle_clickup_webhook(
             {
                 "entity_type": "deliverable",
                 "entity_id": drow["id"],
-                "binding_id": binding_id,
+                "binding_id": binding["id"],
                 "external_id": task_id,
                 "stage": merged_remote["stage"],
                 "title": merged_remote["title"],

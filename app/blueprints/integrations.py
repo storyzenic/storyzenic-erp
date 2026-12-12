@@ -1190,7 +1190,9 @@ def api_create_clickup_binding():
     policy = (data.get("conflict_policy") or "erp_wins").strip()
     if policy not in ("erp_wins", "clickup_wins", "manual"):
         return jsonify({"error": "Invalid conflict_policy"}), 400
-    raw_secret = (data.get("webhook_secret") or secrets.token_urlsafe(24)).strip()
+    raw_secret = str(data.get("webhook_secret") or "").strip() or secrets.token_urlsafe(24)
+    if len(raw_secret) < 16:
+        return jsonify({"error": "webhook_secret must be at least 16 characters"}), 400
     enc_secret = encrypt_sensitive_field(raw_secret, force=True)
     with db_cursor(commit=True) as cur:
         cur.execute(
@@ -1528,26 +1530,21 @@ def webhook_generic_inbound(slug: str):
     if schema_err:
         return jsonify({"error": schema_err}), 422
 
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            """
-            INSERT INTO webhook_idempotency_events (provider, idempotency_key, event_type, payload_json)
-            VALUES ('inbound_webhook', %s, 'webhook.received', %s)
-            ON CONFLICT (provider, idempotency_key) DO NOTHING
-            RETURNING id
-            """,
-            (idem_key, Jsonb({"slug": slug})),
-        )
-        if not cur.fetchone():
-            return jsonify({"ok": True, "duplicate": True}), 200
-        cur.execute("UPDATE inbound_webhook_endpoints SET last_received_at = NOW() WHERE id = %s", (ep["id"],))
-
     from app.automation_engine import trigger_automations
-    run_ids = trigger_automations(
-        "webhook.received",
-        {"endpoint_slug": slug, "body": body},
-        idempotency_key_base=idem_key,
-    )
+    from app.webhook_receipts import BUSY, DUPLICATE, webhook_receipt
+
+    with webhook_receipt("inbound_webhook", idem_key, "webhook.received", {"slug": slug}) as state:
+        if state == DUPLICATE:
+            return jsonify({"ok": True, "duplicate": True}), 200
+        if state == BUSY:
+            return jsonify({"error": "Event is already being processed; retry later"}), 503
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE inbound_webhook_endpoints SET last_received_at = NOW() WHERE id = %s", (ep["id"],))
+        run_ids = trigger_automations(
+            "webhook.received",
+            {"endpoint_slug": slug, "body": body},
+            idempotency_key_base=idem_key,
+        )
     return jsonify({"ok": True, "event_id": event_id, "automation_runs": run_ids}), 202
 
 
