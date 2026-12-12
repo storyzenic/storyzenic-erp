@@ -1220,8 +1220,47 @@ def _reverse_entry(cur, entry_id: int, entry_date: date, ref_type: str, ref_id: 
     return post_balanced_journal(cur, entry_date, ref_type, ref_id, description, rev, actor_id, reversed_entry_id=entry_id)
 
 
+def payroll_void_blocker(cur, run_id: int) -> str | None:
+    """Why this run cannot be voided yet: money already moved on top of it would lose its counterpart."""
+    cur.execute("SELECT id, status FROM payroll_payout_holds WHERE payroll_run_id = %s ORDER BY id FOR UPDATE", (run_id,))
+    if any(h["status"] == "paid" for h in cur.fetchall()):
+        return "A held salary of this run was already paid out separately; voiding the run would make it payable twice"
+    cur.execute(
+        """
+        SELECT pr.month_key
+        FROM late_streak_penalties p
+        JOIN payroll_runs pr ON pr.id = p.reversed_in_run_id
+        WHERE p.payroll_run_id = %s AND p.status = 'reversed'
+        ORDER BY pr.month_key LIMIT 1
+        """,
+        (run_id,),
+    )
+    refund = cur.fetchone()
+    if refund:
+        return f"A late penalty deducted by this run was refunded by the {refund['month_key']} run; void that run first"
+    return None
+
+
+def _release_late_penalties_on_void(cur, run_id: int) -> dict[str, int]:
+    """Undo what this run did to late-streak penalties. Needs sz.payroll_void (migration 062)."""
+    cur.execute("SET LOCAL sz.payroll_void = '1'")
+    steps = {
+        # Refunds this run posted are owed again.
+        "refunds_reopened": "UPDATE late_streak_penalties SET status = 'reversal_pending', reversed_in_run_id = NULL WHERE reversed_in_run_id = %s AND status = 'reversed'",
+        # Deductions this run took are charged again by the next run.
+        "penalties_released": "UPDATE late_streak_penalties SET status = 'accrued', payroll_run_id = NULL WHERE payroll_run_id = %s AND status = 'locked'",
+        # Excused after this run deducted them: the void already gives the money back, so no refund is due.
+        "penalties_dropped": "UPDATE late_streak_penalties SET status = 'voided' WHERE payroll_run_id = %s AND status = 'reversal_pending'",
+    }
+    counts = {}
+    for key, sql in steps.items():
+        cur.execute(sql, (run_id,))
+        counts[key] = cur.rowcount
+    return counts
+
+
 def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) -> None:
-    """Reverse accrual (+ disbursement) journals, release pay items and attendance, and mark the run voided."""
+    """Reverse accrual (+ disbursement) journals, release pay items, penalties, holds and attendance, and mark the run voided."""
     cur.execute("SELECT * FROM payroll_runs WHERE id = %s FOR UPDATE", (run_id,))
     run = cur.fetchone()
     if not run:
@@ -1230,6 +1269,9 @@ def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) ->
         raise ValueError("Payroll run is already voided")
     if run["status"] not in ("finalized", "paid"):
         raise ValueError(f"Payroll run in status '{run['status']}' cannot be voided")
+    blocker = payroll_void_blocker(cur, run_id)
+    if blocker:
+        raise ValueError(blocker)
     today = today_dhaka()
     label = f"Void payroll run {run['month_key']}: {reason}"
     if run.get("disbursement_journal_entry_id"):
@@ -1247,6 +1289,9 @@ def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) ->
     from app.gamification import release_awards_on_payroll_void
 
     release_awards_on_payroll_void(cur, run_id, approver_id, reason)
+    released = _release_late_penalties_on_void(cur, run_id)
+    cur.execute("UPDATE payroll_payout_holds SET status = 'voided' WHERE payroll_run_id = %s AND status IN ('held', 'released')", (run_id,))
+    released["holds_voided"] = cur.rowcount
     cur.execute(
         "UPDATE pay_items SET status = 'approved', payroll_run_id = NULL, paid_at = NULL WHERE payroll_run_id = %s AND status IN ('accrued', 'paid')",
         (run_id,),
@@ -1280,7 +1325,7 @@ def execute_payroll_run_void(cur, run_id: int, approver_id: int, reason: str) ->
     log_audit(
         "payroll_run_voided", "payroll_run", run_id,
         old_data={"status": run["status"], "month_key": run["month_key"]},
-        new_data={"status": "voided", "reason": reason, "approver_id": approver_id},
+        new_data={"status": "voided", "reason": reason, "approver_id": approver_id, **released},
         actor_id=approver_id,
         cur=cur,
     )
@@ -1299,6 +1344,10 @@ def api_request_payroll_run_void(run_id: int):
         return jsonify({"error": "Payroll run not found"}), 404
     if run["status"] not in ("finalized", "paid"):
         return jsonify({"error": f"Payroll run in status '{run['status']}' cannot be voided"}), 409
+    with db_cursor(commit=True) as cur:
+        blocker = payroll_void_blocker(cur, run_id)
+    if blocker:
+        return jsonify({"error": blocker}), 409
     approval_id = create_approval_request(
         entity_type="payroll_run_void",
         entity_id=run_id,

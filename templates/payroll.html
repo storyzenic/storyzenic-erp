@@ -251,7 +251,7 @@
           <td>{{ h.full_name }} ({{ h.employee_code }})</td>
           <td class="sz-num"><strong>{{ h.held_net_bdt }}</strong></td>
           <td>{{ h.statutory_deadline }}</td>
-          <td><span class="br-badge {{ 'ok' if h.status == 'paid' else ('accent' if h.status == 'released' else 'warn') }}">{{ h.status.upper() }}</span></td>
+          <td><span class="br-badge {{ 'ok' if h.status == 'paid' else ('accent' if h.status == 'released' else ('warn' if h.status == 'held' else '')) }}">{{ h.status.upper() }}</span></td>
           <td>
             {% if h.status == 'released' %}
             <button type="button" class="br-btn br-btn-primary" data-action="pay-hold" data-id="{{ h.id }}">Disburse Hold</button>
