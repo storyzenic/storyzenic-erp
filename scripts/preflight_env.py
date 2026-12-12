@@ -19,6 +19,17 @@ URL_SAFE_PASSWORD = re.compile(r"^[A-Za-z0-9._~-]+$")
 URL_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 MIN_DB_PASSWORD_LENGTH = 16
 DEV_ONLY_FLAGS = ("ALLOW_MOCK_ATTENDANCE", "ALLOW_INSECURE_DEV", "ALLOW_SEED_HOST", "ZK_ALLOW_LOOPBACK", "ALLOW_MOCK_OAUTH")
+# Each flag falls back to its safe default on an unknown value, so a typo would silently leave a feature off.
+FEATURE_FLAGS = {
+    "RBAC_ENGINE": ("legacy", "dynamic"),
+    "ATTENDANCE_ENGINE": ("legacy", "shadow", "v2"),
+    "PAYROLL_ENGINE": ("legacy", "v2"),
+    "QUICK_WINS_V3": ("off", "on"),
+    "BOARD_STATUS_MODEL": ("legacy", "v3"),
+    "GAMIFICATION_ENGINE": ("off", "shadow", "on"),
+    "CALENDLY_WEBHOOKS": ("off", "on"),
+    "CRM_UI": ("v2", "v3"),
+}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "testserver"}  # noqa: S104 - host names to reject, not a bind address  # nosec B104  # host names to reject, not a bind address
 
 
@@ -48,6 +59,21 @@ def _check_urls_and_hosts(env: dict[str, str], problems: list[str]) -> None:
         parsed = urlparse(origin)
         if parsed.scheme != "https" or (parsed.hostname or "").lower() in LOCAL_HOSTS:
             problems.append(f"ALLOWED_ORIGINS entry {origin!r} must be an https origin of a real host.")
+
+
+def _flag(env: dict[str, str], name: str) -> str:
+    return (env.get(name) or "").strip().lower()
+
+
+def check_flag_combinations(env: dict[str, str] | None = None) -> list[str]:
+    """Flag settings that start fine but probably do not do what the operator expects (printed, never blocking)."""
+    env = dict(os.environ if env is None else env)
+    warnings: list[str] = []
+    if _flag(env, "GAMIFICATION_ENGINE") == "on" and _flag(env, "PAYROLL_ENGINE") != "v2":
+        warnings.append("GAMIFICATION_ENGINE=on pays points only through PAYROLL_ENGINE=v2; with the legacy engine no incentive reaches a payslip.")
+    if _flag(env, "CALENDLY_WEBHOOKS") == "on" and not (env.get("CALENDLY_WEBHOOK_SIGNING_KEY") or "").strip():
+        warnings.append("CALENDLY_WEBHOOKS=on without CALENDLY_WEBHOOK_SIGNING_KEY: save the signing key in Integrations, or every Calendly webhook is refused.")
+    return warnings
 
 
 def check_environment(env: dict[str, str] | None = None) -> list[str]:
@@ -88,6 +114,11 @@ def check_environment(env: dict[str, str] | None = None) -> list[str]:
     if _truthy(env.get("ZKTECO_PULSE_ALLOW_HTTP_KEY")):
         problems.append("ZKTECO_PULSE_ALLOW_HTTP_KEY=1 sends the bridge API key over plain http to public hosts; unset it.")
 
+    for name, allowed in FEATURE_FLAGS.items():
+        value = _flag(env, name)
+        if value and value not in allowed:
+            problems.append(f"{name} must be one of: {', '.join(allowed)}.")
+
     _check_urls_and_hosts(env, problems)
 
     secret_key = (env.get("SECRET_KEY") or "").strip()
@@ -117,6 +148,8 @@ def main() -> int:
         for problem in problems:
             print(f"[preflight] ERROR: {problem}", file=sys.stderr)
         return 1
+    for warning in check_flag_combinations():
+        print(f"[preflight] WARNING: {warning}", file=sys.stderr)
     print("[preflight] Environment OK.")
     return 0
 

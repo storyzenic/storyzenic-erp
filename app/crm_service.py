@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -1148,8 +1149,17 @@ def upsert_scoring_rule(actor_id: int, data: dict[str, Any], rule_id: int | None
         return row
 
 
+LEAD_SCORING_INTERVAL_SECONDS = 600
+_last_lead_scoring: float | None = None
+
+
 def run_lead_scoring(limit: int = 200) -> dict[str, int]:
-    """Worker step: compute/refresh score snapshots for leads lacking current rules_sha256 or new leads."""
+    """Worker step: rescore the most recently updated leads, at most once per LEAD_SCORING_INTERVAL_SECONDS."""
+    global _last_lead_scoring
+    now = time.monotonic()
+    if _last_lead_scoring is not None and now - _last_lead_scoring < LEAD_SCORING_INTERVAL_SECONDS:
+        return {}
+    _last_lead_scoring = now
     leads = query_all("SELECT id FROM leads ORDER BY updated_at DESC, id DESC LIMIT %s", (bounded_int(limit, 1, 1000),))
     scored = 0
     changed = 0

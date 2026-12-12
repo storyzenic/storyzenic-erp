@@ -108,6 +108,22 @@ def test_auto_confirmed_shadow_award_pays_at_first_completion_after_go_live(go):
     assert go.awards(did) == [("shadow", "shadow", "confirmed"), ("on", "on", "confirmed")]
 
 
+def test_shadow_delivery_auto_confirmed_after_go_live_pays_once(go):
+    go.mode("shadow")
+    did = go.make()
+    go.move(did, "delivered")
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE point_awards SET delivered_at = NOW() - INTERVAL '9 days' WHERE deliverable_id = %s", (did,))
+    go.mode("on")
+    before = go.payable()
+    gam.run_gamification_auto_confirm()
+    earned = go.payable() - before
+    assert earned > 0 and go.awards(did) == [("shadow", "on", "confirmed"), ("on", "on", "confirmed")]
+    go.move(did, "completed")
+    gam.run_gamification_auto_confirm()
+    assert go.payable() == before + earned and len(go.awards(did)) == 2
+
+
 def test_forfeited_shadow_award_stays_forfeited(go):
     go.mode("shadow")
     did = go.make()

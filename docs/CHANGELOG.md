@@ -3,6 +3,37 @@
 All notable changes to StoryZenic Digital ERP are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Upgrade instructions for breaking changes: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md). Manual follow-ups: [OPERATIONS_MANUAL_STEPS.md](OPERATIONS_MANUAL_STEPS.md).
 
+## [Unreleased] - ERP v3 Audit Remediation, round 4
+
+Migrations `062_payroll_void_integrity.sql` to `065_points_go_live.sql`; decision `ADR-052`.
+
+### Security
+- **Live integrations (M3):** every change to a live connection needs the Owner and the password, including the save forms and the OAuth start and callback. The kill switch still needs no password.
+- **Entity access (M1):** each entity type has an explicit rule and an unknown type is refused.
+- **Webhooks (L3):** a ClickUp binding can only touch links of its own list, and a webhook secret needs at least 16 characters.
+- **Public site (L5):** values in the JSON-LD block are escaped as JSON.
+
+### Fixed
+- **Payroll void (H1, N1):** voiding a run releases its late penalties and cancels its payout holds. The void is refused when a hold was already paid or a later run already refunded the penalty.
+- **Points go-live (H4):** work delivered in `shadow` and completed after the switch to `on` pays once. Work finished in shadow still never pays.
+- **Open months (H2):** while `GAMIFICATION_ENGINE=on`, a payroll month can be finalized only after it has ended.
+- **Leaderboard (UX1, UX3):** totals and delivery counts use payable confirmations and show the same work once.
+- **Board v3 (H3):** `deliverables.stage` follows `status` in both board models, so SLA alerts, capacity, reports, goals and ClickUp agree. Rejected work no longer counts as delivered.
+- **Chat attendance (M5, N2):** Telegram uses the Dhaka day, `/leave` gets the right reply, and late chat leave notices are kept.
+- **Webhooks (M4):** a ClickUp or generic event that failed halfway is retried instead of being dropped as a duplicate.
+- **Deploy (H5):** `sz-deploy` keeps the rate-limited Caddy build and validates the Caddy configuration before it restarts anything.
+- **Service worker (L4):** `sw.js` threw on load because its header comment ended early, so no browser ever registered it. It now loads, and keeps one version of each static file.
+- **Worker (L9):** lead scores are recalculated every 10 minutes instead of every minute.
+
+### Added
+- Preflight refuses unknown feature flag values and warns about combinations that pay nothing (L7).
+- `scripts/check_points_schemes.py` lists the custom incentive schemes and confirms who owns Sakib's (M6).
+
+### Upgrade notes
+- Run `scripts/vps_hardening.sh` as root once on each server: it installs the new `sz-deploy` wrapper.
+- Run `scripts/setup_dml_role.sql` again after 065 (the `db-roles` service does this on deploy).
+- The static shell cache becomes active in browsers for the first time.
+
 ## [Unreleased] - ERP v3 Audit Remediation (High, Medium and Low findings)
 
 Migrations `059_points_engine_mode.sql`, `060_api_token_hardening.sql`, `061_incentive_scheme_history.sql`; decision `ADR-051`.
