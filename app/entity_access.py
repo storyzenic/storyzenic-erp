@@ -15,9 +15,23 @@ _RECORD_FETCH_SQL: dict[str, tuple[str, str]] = {
     "employee": ("people", "SELECT id, user_id FROM employees WHERE id = %s"),
 }
 
+# These rows carry no owner or assignee, so reaching one needs exactly the module's `view` permission.
+_MODULE_WIDE_ENTITIES = {
+    "contract": "clients",
+    "invoice": "accounting",
+    "vendor": "vendors",
+    "support_ticket": "helpdesk",
+    "ticket": "helpdesk",
+    "asset": "assets",
+    "email_thread": "outreach",
+}
+
 
 def can_access_entity(user: dict[str, Any] | None, entity_type: str, entity_id: int) -> bool:
-    """True when `user` may reach this specific row (module-level permission + v2 data_scope)."""
+    """True when `user` may reach this specific row (module-level permission + v2 data_scope).
+
+    Every entity type needs an explicit rule here: a type without one is refused.
+    """
     if not user:
         return False
 
@@ -112,4 +126,14 @@ def can_access_entity(user: dict[str, Any] | None, entity_type: str, entity_id: 
 
         return goal_visible_to(user, goal)
 
-    return True
+    if entity_type in _MODULE_WIDE_ENTITIES:
+        return decide(user, _MODULE_WIDE_ENTITIES[entity_type], "view").allowed
+
+    # Subjects of a dual-control request (pay_item, system_setting, ...): whoever may decide it or view its module.
+    from app.approvals import APPROVAL_ENTITY_MODULE
+
+    module = APPROVAL_ENTITY_MODULE.get(entity_type)
+    if module is not None:
+        return decide(user, module, "approve").allowed or decide(user, module, "view").allowed
+
+    return False
