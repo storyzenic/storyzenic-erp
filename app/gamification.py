@@ -284,9 +284,9 @@ def on_subtask_done(cur: Any, subtask: dict[str, Any], actor_user_id: int | None
         return None
     if not subtask.get("subtask_type_key") or not subtask.get("assignee_employee_id"):
         return None
-    cur.execute("SELECT id, status, stage FROM deliverables WHERE id = %s", (subtask["deliverable_id"],))
+    cur.execute("SELECT id, status FROM deliverables WHERE id = %s", (subtask["deliverable_id"],))
     deliv = cur.fetchone()
-    if not deliv or (deliv.get("status") != "delivered" and deliv.get("stage") != "client_review"):
+    if not deliv or deliv["status"] != "delivered":
         return None
     cur.execute("SELECT points FROM subtask_types WHERE key = %s", (subtask["subtask_type_key"],))
     st = cur.fetchone()
@@ -516,7 +516,7 @@ def run_gamification_auto_confirm() -> dict[str, int]:
             WHERE pa.state = 'provisional'
               AND pa.delivered_at IS NOT NULL
               AND pa.delivered_at <= NOW() - make_interval(days => %s)
-              AND (d.status = 'delivered' OR d.stage = 'client_review')
+              AND d.status = 'delivered'
             ORDER BY pa.id
             FOR UPDATE OF pa
             """,
@@ -829,9 +829,9 @@ def decide_points_dispute(dispute_id: int, decision: str, actor_user_id: int, no
                 raise PermissionError("Dual-control violation: the PM who set the revision cause cannot decide this dispute")
 
         deliv_id = int(dispute["deliverable_id"])
-        cur.execute("SELECT id, status, stage, title FROM deliverables WHERE id = %s", (deliv_id,))
+        cur.execute("SELECT id, status, title FROM deliverables WHERE id = %s", (deliv_id,))
         deliv = cur.fetchone()
-        is_completed = bool(deliv and (deliv.get("status") == "completed" or deliv.get("stage") == "final_delivery"))
+        is_completed = bool(deliv and deliv["status"] == "completed")
 
         cur.execute(
             """

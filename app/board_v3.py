@@ -48,7 +48,7 @@ def is_board_v3() -> bool:
 
 
 def legacy_stage_for_status(to_status: str, current_stage: str = "footage_received") -> str:
-    """Map a v3 work status to a valid v2 deliverables.stage value while BOARD_STATUS_MODEL=legacy."""
+    """Map a v3 work status to a deliverables.stage value that is stored next to it in both board models."""
     if to_status == "on_hold":
         return current_stage if current_stage in LEGACY_STAGE_TO_V3_STATUS else "footage_received"
     if to_status == "in_progress" and current_stage == "sound_color":

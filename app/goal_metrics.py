@@ -199,12 +199,12 @@ def compute_metric_value(cur: Any, metric_key: str, params: dict[str, Any], star
         dtype = (params or {}).get("deliverable_type")
         if dtype:
             cur.execute(
-                "SELECT COUNT(*) AS v FROM deliverables WHERE stage = 'final_delivery' AND delivered_at::DATE BETWEEN %s AND %s AND deliverable_type = %s",
+                "SELECT COUNT(*) AS v FROM deliverables WHERE stage = 'final_delivery' AND status <> 'rejected' AND delivered_at::DATE BETWEEN %s AND %s AND deliverable_type = %s",
                 (start_on, end_on, dtype),
             )
         else:
             cur.execute(
-                "SELECT COUNT(*) AS v FROM deliverables WHERE stage = 'final_delivery' AND delivered_at::DATE BETWEEN %s AND %s",
+                "SELECT COUNT(*) AS v FROM deliverables WHERE stage = 'final_delivery' AND status <> 'rejected' AND delivered_at::DATE BETWEEN %s AND %s",
                 (start_on, end_on),
             )
         return Decimal(int(cur.fetchone()["v"] or 0))
@@ -214,7 +214,7 @@ def compute_metric_value(cur: Any, metric_key: str, params: dict[str, Any], star
             """
             SELECT COUNT(*) AS tot, COUNT(*) FILTER (WHERE sla_status <> 'overdue') AS on_time
             FROM deliverables
-            WHERE stage = 'final_delivery' AND delivered_at::DATE BETWEEN %s AND %s
+            WHERE stage = 'final_delivery' AND status <> 'rejected' AND delivered_at::DATE BETWEEN %s AND %s
             """,
             (start_on, end_on),
         )
@@ -224,7 +224,7 @@ def compute_metric_value(cur: Any, metric_key: str, params: dict[str, Any], star
 
     if metric_key == "ops.revision_rounds_avg":
         cur.execute(
-            "SELECT COALESCE(AVG(revision_count), 0) AS v FROM deliverables WHERE stage = 'final_delivery' AND delivered_at::DATE BETWEEN %s AND %s",
+            "SELECT COALESCE(AVG(revision_count), 0) AS v FROM deliverables WHERE stage = 'final_delivery' AND status <> 'rejected' AND delivered_at::DATE BETWEEN %s AND %s",
             (start_on, end_on),
         )
         return Decimal(str(cur.fetchone()["v"] or 0)).quantize(Decimal("0.01"))
