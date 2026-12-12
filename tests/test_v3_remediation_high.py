@@ -10,7 +10,7 @@ H4: the weekly CEO report finance block is stripped server-side without accounti
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import psycopg
@@ -85,6 +85,7 @@ def _incentive_lines(plan: dict, emp_id: int) -> list[dict]:
 def test_h1_sub_tier_points_are_stamped_and_never_roll_into_next_month(app, test_db_url, monkeypatch):
     monkeypatch.setenv("PAYROLL_ENGINE", "v2")
     monkeypatch.setenv("GAMIFICATION_ENGINE", "on")
+    monkeypatch.setattr("app.payroll_engine.today_dhaka", lambda: date(2035, 7, 3))  # June 2035 has ended
     emp_id = _mk_paid_employee(test_db_url, "SZ-H1-ROLL", "h1.roll@storyzenic.com")
     # 30 pts in June 2035 and 30 pts in July 2035: each month is below Tier 1 (40). Rolling over would pay 7,000 BDT.
     _seed_award(test_db_url, emp_id, 930001, "30.00", "2035-06-10T10:00:00Z", "on", "on")

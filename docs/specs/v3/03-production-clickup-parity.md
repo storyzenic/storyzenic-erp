@@ -40,7 +40,7 @@ Rough Cut, Sound & Color and Internal QC stop being columns (D2). They become ch
 
 There is no v2 source for `awaiting_assets`, `client_feedback`, `rejected` or `on_hold`. They start empty.
 
-Implementation note: the v2 `stage` column has a DB `CHECK` (migration 003). Add a new `status` column, backfill it from `stage`, keep both in step with a trigger while the flag `BOARD_STATUS_MODEL=legacy|v3` is `legacy`, then stop writing `stage` once v3 is the default. Never drop history rows in `deliverable_stages`; add `from_status`/`to_status` columns beside them.
+Implementation note: the v2 `stage` column has a DB `CHECK` (migration 003). Add a new `status` column, backfill it from `stage`, keep both in step with a trigger while the flag `BOARD_STATUS_MODEL=legacy|v3` is `legacy`, and keep writing `stage` after v3 is the default (ADR-052 reversed the original plan to stop). Never drop history rows in `deliverable_stages`; add `from_status`/`to_status` columns beside them.
 
 ## 3.3 Transitions and the rules that ride on them
 

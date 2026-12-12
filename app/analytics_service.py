@@ -215,8 +215,8 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
         f"""
         SELECT
             COUNT(*) AS total_deliv,
-            COUNT(*) FILTER (WHERE d.stage = 'final_delivery') AS delivered,
-            COUNT(*) FILTER (WHERE d.stage = 'final_delivery' AND (d.delivered_at IS NULL OR d.delivered_at <= d.due_at)) AS on_time,
+            COUNT(*) FILTER (WHERE d.stage = 'final_delivery' AND d.status <> 'rejected') AS delivered,
+            COUNT(*) FILTER (WHERE d.stage = 'final_delivery' AND d.status <> 'rejected' AND (d.delivered_at IS NULL OR d.delivered_at <= d.due_at)) AS on_time,
             COALESCE(AVG(d.revision_count), 0) AS avg_revisions,
             COALESCE(AVG(GREATEST(0, (EXTRACT(EPOCH FROM (d.delivered_at - d.footage_received_at)) - COALESCE(d.sla_paused_seconds, 0)) / 3600.0)) FILTER (WHERE d.delivered_at IS NOT NULL), 0) AS avg_internal_tat,
             COALESCE(AVG(COALESCE(d.sla_paused_seconds, 0) / 3600.0), 0) AS avg_wait_hours
@@ -410,8 +410,8 @@ def compute_bi_analytics(date_range: str = "90d", currency: str = "BDT") -> dict
         """
         SELECT e.id, e.full_name, e.weekly_capacity_hours,
                COUNT(d.id) AS total_assigned,
-               COUNT(d.id) FILTER (WHERE d.stage = 'final_delivery') AS delivered_count,
-               COUNT(d.id) FILTER (WHERE d.stage = 'final_delivery' AND d.revision_count <= d.included_revisions_snapshot) AS clean_pass_count,
+               COUNT(d.id) FILTER (WHERE d.stage = 'final_delivery' AND d.status <> 'rejected') AS delivered_count,
+               COUNT(d.id) FILTER (WHERE d.stage = 'final_delivery' AND d.status <> 'rejected' AND d.revision_count <= d.included_revisions_snapshot) AS clean_pass_count,
                COALESCE(AVG(GREATEST(0, (EXTRACT(EPOCH FROM (d.delivered_at - d.footage_received_at)) - COALESCE(d.sla_paused_seconds, 0)) / 3600.0)) FILTER (WHERE d.delivered_at IS NOT NULL), 0) AS avg_internal_tat,
                COALESCE(AVG(d.revision_count), 0) AS avg_rev,
                COALESCE(SUM(d.estimated_hours) FILTER (WHERE d.stage <> 'final_delivery'), 0) AS active_alloc_hrs

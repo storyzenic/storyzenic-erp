@@ -33,7 +33,7 @@ Follow [DEPLOY_VPS.md](../../../DEPLOY_VPS.md) for full VPS hardening, key escro
 
 ### Step 1: Pre-Deploy Inspection & Encrypted Backup Drill
 
-1. Inspect incoming commits and new migrations (`051` through `061`):
+1. Inspect incoming commits and new migrations (`051` through `065`):
    ```bash
    cd /opt/storyzenic-erp
    git fetch && git log --oneline HEAD..origin/main
@@ -60,9 +60,9 @@ Verify `.env` preserves safe defaults on initial deploy so existing v2 workflows
 - `CRM_UI=v2`
 - Keep external adapters disabled (`INTEGRATION_TELEGRAM_ENABLED=0`, `INTEGRATION_SLACK_ENABLED=0`, `INTEGRATION_EMAIL_ENABLED=0`, `INTEGRATION_GDRIVE_ENABLED=0`, `INTEGRATION_DISCORD_ENABLED=0`, `AI_GATEWAY_ENABLED=0`, `API_V1_PUSH_ENABLED=0`, `ENABLE_DIRECT_K40_WORKER_SYNC=0`) until each integration is explicitly configured and tested.
 
-### Step 3: Deploy, Migrate (`001`–`061`), and Apply Least-Privilege DB Roles
+### Step 3: Deploy, Migrate (`001`–`065`), and Apply Least-Privilege DB Roles
 
-1. Deploy `origin/main` via the hardened root wrapper (or compose build/up as root):
+1. Re-install the deploy wrapper once (`sudo bash scripts/vps_hardening.sh`, see [DEPLOY_VPS.md](../../../DEPLOY_VPS.md)): the older one drops the rate-limited Caddy build. Then deploy `origin/main` via the hardened root wrapper (or compose build/up as root):
    ```bash
    sudo /usr/local/sbin/sz-deploy origin/main
    ```
@@ -70,16 +70,16 @@ Verify `.env` preserves safe defaults on initial deploy so existing v2 workflows
    ```bash
    RELEASE=$(git rev-parse --short HEAD) docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
    ```
-2. Verify `migrate` ran `001` through `061` and check checksums:
+2. Verify `migrate` ran `001` through `065` and check checksums:
    ```bash
    docker compose -f docker-compose.prod.yml run --rm migrate python migrate.py --check
    ```
-3. Verify `db-roles` executed `scripts/setup_dml_role.sql` after migration `061_incentive_scheme_history.sql`, revoking `DELETE` and `TRUNCATE` on `incentive_schemes` and `incentive_tiers` from `APP_DB_USER` (`storyzenic_app`):
+3. Verify `db-roles` executed `scripts/setup_dml_role.sql` after the migrations, revoking `DELETE` and `TRUNCATE` on `incentive_schemes` and `incentive_tiers` from `APP_DB_USER` (`storyzenic_app`):
    ```bash
    docker compose -f docker-compose.prod.yml exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dp incentive_schemes" -c "\dp incentive_tiers"
    ```
 4. **Native / Mobile `/api/v1` Re-Login Notice (`060_api_token_hardening.sql`):** Migration `060` binds `/api/v1` refresh tokens to `session_version`, `mfa_verified`, `auth_at`, and token rotation `family_id`. Any existing `api_refresh_tokens` rows created before `060` lack `session_version` and will stop refreshing; notify native app users to sign in again after the upgrade.
-5. **Gamification Mode Guard (`059_points_engine_mode.sql`):** Migration `059` tags `point_awards` with `created_engine_mode` and `confirmed_engine_mode`. Payroll only pays awards created AND confirmed while `GAMIFICATION_ENGINE=on`; dry-run `shadow` awards never pay out.
+5. **Gamification Mode Guard (`059_points_engine_mode.sql`):** Migration `059` tags `point_awards` with `created_engine_mode` and `confirmed_engine_mode`. Payroll only pays awards created AND confirmed while `GAMIFICATION_ENGINE=on`; dry-run `shadow` awards never pay out. Work delivered in `shadow` but completed after the switch gets one payable award (`065_points_go_live.sql`). While the flag is `on`, a payroll month can be finalized only after it has ended.
 
 ### Step 4: Post-Deploy Smoke Checks
 
@@ -100,6 +100,10 @@ Complete and sign off on all six items below (tracked in [SWARM_HANDOVER_FOR_CLA
 1. **Calendly Paid Plan & Webhook Subscription (Q6):** Confirm the Calendly workspace is on a Standard+ paid plan, register the inbound webhook targeting `<APP_BASE_URL>/api/v1/webhooks/calendly`, and configure `CALENDLY_WEBHOOK_SIGNING_KEY` plus OAuth/PAT credentials in `/integrations` before setting `CALENDLY_WEBHOOKS=on`.
 2. **Live ClickUp API/MCP Token & Parallel Drift Cutover (D1):** Configure live ClickUp API token / MCP credentials in `/integrations`, complete Step A (Inventory) and Step B (Mapping) sign-off, run parallel sync monitoring (`run_clickup_drift_report`) for 2 to 4 weeks, and execute Step F (Cutover) only after 5 consecutive zero-drift days.
 3. **Owner-Set Subtask Point Values (D7):** `subtask_types.points` is seeded to `0`. Set production subtask point values via the dual-control approval workflow before switching `GAMIFICATION_ENGINE=on`.
-4. **Sakib Employee Code Confirmation (`055_points_ledger.sql`):** Confirm Sakib's canonical `employee_code` and verify or apply his custom incentive tier scheme (`200 -> 5000`, `250 -> 10000`) if his employee record was created after migration `055`.
+4. **Sakib Employee Code Confirmation (`055_points_ledger.sql`):** Confirm Sakib's canonical `employee_code` and verify or apply his custom incentive tier scheme (`200 -> 5000`, `250 -> 10000`) if his employee record was created after migration `055`. The migration attached the scheme to the first employee whose name or code contains "sakib", so check the owner with his confirmed code (exit code 1 means it is wrong):
+   ```bash
+   docker compose -f docker-compose.prod.yml run --rm app python scripts/check_points_schemes.py --sakib-code <EMPLOYEE_CODE>
+   ```
+   A scheme on the wrong person is corrected with a new approved scheme for that person that has the default tiers and the same start date.
 5. **HR Policy Rule Values & Dual-Control Approval (ADR-043):** Submit production HR rule values (`late grace` 15 to 20 minutes and `Friday lunch BDT`) and complete second-person approval before generating live payroll.
 6. **Attendance/Payroll Shadow Sign-Off & Gradual Flag Rollout:** Complete a 1-month `ATTENDANCE_ENGINE=shadow` diff review and sign-off before switching `ATTENDANCE_ENGINE=v2` and `PAYROLL_ENGINE=v2`, then enable `QUICK_WINS_V3=on`, `BOARD_STATUS_MODEL=v3`, `GAMIFICATION_ENGINE=shadow` then `on`, `CALENDLY_WEBHOOKS=on`, and `CRM_UI=v3`.

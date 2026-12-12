@@ -220,12 +220,23 @@ def test_phase1_dml_role_privileges(v1_migrated_db):
                 "goal_checkins",
                 "deliverable_qc_overrides",
                 "time_entries",
+                "invoices",
+                "payments",
+                "payroll_runs",
+                "approvals",
+                "expenses",
+                "credit_notes",
+                "journal_entries",
+                "journal_lines",
+                "audit_log",
+                "point_awards",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"DELETE FROM {tbl} WHERE FALSE")  # noqa: S608
             for app_tbl in ("payroll_run_lines", "goal_checkins", "lead_score_snapshots", "lead_stage_history"):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(f"UPDATE {app_tbl} SET id = id WHERE FALSE")  # noqa: S608
+            conn.execute("SELECT 1 FROM v_point_awards_visible LIMIT 1")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 conn.execute("CREATE TABLE public.sz_p1_probe (id INT)")
             with pytest.raises(psycopg.errors.RaiseException):

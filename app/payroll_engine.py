@@ -879,6 +879,11 @@ def finalize_verified_run(
     month_start, month_end = plan["month_start"], plan["month_end"]
     business_today = today_dhaka()
     open_month = month_start <= business_today <= month_end
+    if is_gamification_payroll_enabled() and business_today <= month_end:
+        # Points pay per calendar month (D5): work completed after an early finalize would never reach any payroll.
+        raise PayrollDraftConflict(
+            f"Points are part of payroll, so {run['month_key']} can be finalized only after {month_end.isoformat()}, when its points are complete"
+        )
 
     # Step 2: Lock attendance_days in M
     if open_month:

@@ -10,6 +10,10 @@ regexes = [
   '''ci-test-[a-z-]*-0\d{3}''',
   '''change-me-dev-only-[a-z-]*''',
   '''dev-k40-token-2026''',
+  '''test-calendly-signing-secret-phase3''',
+  '''live-owner-key-0123456789abcdef''',
+  '''replacement-key-0123456789abcdef''',
+  '''sz_grp_collapse_v3''',
 ]
 paths = [
   '''requirements.*\.lock''',

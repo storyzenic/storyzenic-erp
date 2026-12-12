@@ -22,13 +22,13 @@
       {
         "@type": "Organization",
         "name": "StoryZenic Digital",
-        "url": "{{ public_site_url }}",
-        "email": "{{ settings.contact_email }}"
+        "url": {{ public_site_url|tojson }},
+        "email": {{ (settings.contact_email or '')|tojson }}
       },
       {
         "@type": "ProfessionalService",
         "name": "StoryZenic Digital Video Post-Production Studio",
-        "url": "{{ public_site_url }}/site",
+        "url": {{ (public_site_url ~ '/site')|tojson }},
         "areaServed": "Worldwide",
         "serviceType": "Video Editing & Post-Production"
       },

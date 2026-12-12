@@ -1168,7 +1168,9 @@ def test_d09_going_live_requires_owner_password(app, client):
     body = {"is_enabled": True, "sandbox_mode": False, "secrets": {"deploy_hook_url": "https://api.vercel.com/v1/integrations/deploy/x"}}
     assert _post(client, csrf, url, body).status_code == 403
     assert _post(client, csrf, url, {**body, "confirm_password": OWNER[1]}).status_code == 200
-    assert _post(client, csrf, url, {"is_enabled": True, "sandbox_mode": True}).status_code == 200
+    # Leaving live mode is a live change too, so it needs the password as well.
+    assert _post(client, csrf, url, {"is_enabled": True, "sandbox_mode": True}).status_code == 403
+    assert _post(client, csrf, url, {"is_enabled": True, "sandbox_mode": True, "confirm_password": OWNER[1]}).status_code == 200
 
 
 def test_d17_slack_replay_team_binding_and_button_value_whitelist(app, client, monkeypatch):

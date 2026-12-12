@@ -13,7 +13,7 @@
 - `static/` — `brand.css`, `brand.js`, `accounting.css`, `chart.umd.min.js`, `img/subs/` (reused from Loftique demo)
 - `worker.py` — Background loop for SLA alerts (80%/100%), retainer drafts, subscription renewal alerts, and local K40 sync
 - `sync_agent/` — Standalone LAN sync agent (`agent.py`) + shared `zk_pull.py` module + `mock_k40.py`
-- `scripts/` — `backup.sh`, `restore_test.sh`, `vps_hardening.sh`, `create_admin.py`, `setup_dml_role.sql`, `preflight_env.py`, `worker_healthcheck.py`, `keep_erp_live.ps1`
+- `scripts/` — `backup.sh`, `restore_test.sh`, `vps_hardening.sh`, `create_admin.py`, `setup_dml_role.sql`, `preflight_env.py`, `worker_healthcheck.py`, `check_points_schemes.py`, `keep_erp_live.ps1`
 - `docs/sop/en/` & `docs/sop/bn/` — Dual-language 10-point SOPs
 - `tests/` — Pytest unit, integration, financial invariant, and E2E suites
 

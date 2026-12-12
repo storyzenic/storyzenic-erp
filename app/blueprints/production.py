@@ -15,7 +15,6 @@ from app.board_v3 import (
     CLOSED_STATUSES,
     REVISION_CAUSES,
     STOP_TIMER_STATUSES,
-    is_board_v3,
     legacy_stage_for_status,
     load_board_reference_data,
     resolve_user_role_code,
@@ -1669,9 +1668,8 @@ def execute_v3_transition(
             if clean_cause:
                 on_deliverable_revision(cur, deliv_id, rev_id, clean_cause, f_scope, rev_note, actor_user_id)
 
-        # Keep stage synced while BOARD_STATUS_MODEL=legacy
-        new_stage = legacy_stage_for_status(clean_to, from_stage) if not is_board_v3() else from_stage
-        history_to_stage = legacy_stage_for_status(clean_to, from_stage)
+        # Reports, SLA alerts, capacity and ClickUp read stage, so it follows status in both board models (ADR-052).
+        new_stage = legacy_stage_for_status(clean_to, from_stage)
 
         cur.execute(
             """
@@ -1712,7 +1710,7 @@ def execute_v3_transition(
             INSERT INTO deliverable_stages (deliverable_id, from_stage, to_stage, from_status, to_status, changed_by, note)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
-            (deliv_id, from_stage, history_to_stage, from_status, clean_to, actor_user_id, clean_reason or clean_note),
+            (deliv_id, from_stage, new_stage, from_status, clean_to, actor_user_id, clean_reason or clean_note),
         )
 
         if validated_link:

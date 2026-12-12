@@ -169,7 +169,7 @@
       {% if c.auth_type == 'oauth2' %}
       <div style="margin-bottom:10px;padding:10px;border-radius:10px;background:var(--bg-canvas);border:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;gap:8px;">
         <span style="font-size:12px;color:var(--text-secondary);">Live Browser OAuth2</span>
-        <a class="br-btn br-btn-primary" style="height:30px;font-size:12px;" href="/integrations/oauth/{{ c.provider }}/start">Connect {{ c.display_name }}</a>
+        <a class="br-btn br-btn-primary" style="height:30px;font-size:12px;" href="/integrations/oauth/{{ c.provider }}/start" data-action="oauth-connect" data-provider="{{ c.provider }}">Connect {{ c.display_name }}</a>
       </div>
       {% endif %}
 
@@ -398,6 +398,25 @@ document.querySelectorAll('.sz-tab[data-tab]').forEach(function (t) {
   };
 });
 
+// Live connections answer 403 + confirm_password_required: ask once for the password and resend.
+function postLiveAware(url, payload) {
+  return window.szFetch(url, { method: 'POST', body: JSON.stringify(payload) }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || !d.confirm_password_required) return d;
+    var pw = window.prompt('Live (non-sandbox) connection: confirm your password');
+    if (!pw) return d;
+    payload.confirm_password = pw;
+    return window.szFetch(url, { method: 'POST', body: JSON.stringify(payload) }).then(function (r) { return r.json(); });
+  });
+}
+
+function connectOAuth(provider) {
+  var url = '/integrations/oauth/' + provider + '/start';
+  window.szFetch(url + '?check=1').then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) window.location.href = url;
+    else window.szToast((d && d.error) || 'Unable to connect', 'error');
+  });
+}
+
 function saveConn(e, provider) {
   e.preventDefault();
   var f = e.target;
@@ -408,15 +427,7 @@ function saveConn(e, provider) {
     else if (el.name.indexOf('sec_') === 0 && el.value.trim()) sec[el.name.slice(4)] = el.value.trim();
   });
   var payload = { is_enabled: f.is_enabled.checked, sandbox_mode: f.sandbox_mode.checked, config_json: cfg, secrets: sec };
-  if (!f.sandbox_mode.checked) {
-    var pw = window.prompt('Live (non-sandbox) mode: confirm your password');
-    if (!pw) return false;
-    payload.confirm_password = pw;
-  }
-  window.szFetch('/integrations/api/connections/' + provider, {
-    method: 'POST',
-    body: JSON.stringify(payload)
-  }).then(function (r) { return r.json(); }).then(function (d) {
+  postLiveAware('/integrations/api/connections/' + provider, payload).then(function (d) {
     if (d.ok) { window.szToast('Saved encrypted credentials for ' + provider); location.reload(); }
     else window.szToast(d.error || 'Error', 'error');
   });
@@ -502,17 +513,14 @@ function dryRunBridge(bridge) {
 function connectCalendlyWebhook() {
   var f = document.getElementById('calendly-connect-form');
   if (!f) return;
-  window.szFetch('/integrations/api/calendly/connect', {
-    method: 'POST',
-    body: JSON.stringify({
-      scheduling_url: f.scheduling_url.value,
-      organization_uri: f.organization_uri.value,
-      personal_access_token: f.personal_access_token.value,
-      webhook_signing_key: f.webhook_signing_key.value,
-      is_enabled: f.is_enabled.checked,
-      sandbox_mode: f.sandbox_mode.checked
-    })
-  }).then(function (r) { return r.json(); }).then(function (d) {
+  postLiveAware('/integrations/api/calendly/connect', {
+    scheduling_url: f.scheduling_url.value,
+    organization_uri: f.organization_uri.value,
+    personal_access_token: f.personal_access_token.value,
+    webhook_signing_key: f.webhook_signing_key.value,
+    is_enabled: f.is_enabled.checked,
+    sandbox_mode: f.sandbox_mode.checked
+  }).then(function (d) {
     if (d && d.ok) {
       window.szToast('Calendly webhook saved (' + (d.simulated ? 'sandbox' : 'live') + ')');
       f.personal_access_token.value = '';
@@ -561,6 +569,8 @@ function resolveClickUpIssue(issueId) {
 document.addEventListener('click', function (ev) {
   var b = ev.target.closest('[data-action="test-conn"]');
   if (b) testConn(b.dataset.provider);
+  var oa = ev.target.closest('[data-action="oauth-connect"]');
+  if (oa) { ev.preventDefault(); connectOAuth(oa.dataset.provider); }
   var c = ev.target.closest('[data-action="connect-calendly"]');
   if (c) connectCalendlyWebhook();
   var cu = ev.target.closest('[data-action="cu-step"]');

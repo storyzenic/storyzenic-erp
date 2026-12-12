@@ -264,8 +264,8 @@ def compute_overview_summary(user: dict, currency: str = "BDT") -> dict:
 
         del_row = query_one(
             f"""
-            SELECT COUNT(*) FILTER (WHERE (status = 'completed' OR stage = 'final_delivery') AND COALESCE(delivered_at, updated_at) >= %s) AS mtd,
-                   COUNT(*) FILTER (WHERE (status = 'completed' OR stage = 'final_delivery') AND COALESCE(delivered_at, updated_at) >= %s AND COALESCE(delivered_at, updated_at) < %s) AS prev_m
+            SELECT COUNT(*) FILTER (WHERE (status = 'completed' OR (stage = 'final_delivery' AND status <> 'rejected')) AND COALESCE(delivered_at, updated_at) >= %s) AS mtd,
+                   COUNT(*) FILTER (WHERE (status = 'completed' OR (stage = 'final_delivery' AND status <> 'rejected')) AND COALESCE(delivered_at, updated_at) >= %s AND COALESCE(delivered_at, updated_at) < %s) AS prev_m
             FROM deliverables WHERE {scope_pred}
             """,  # nosec B608  # scope_pred is a static literal predicate
             (month_start, prev_month_start, month_start, *scope_arg),
