@@ -100,6 +100,9 @@ def test_rakib_march_worked_example_payroll_on_vs_shadow_pdf_and_void(app, clien
         # Clean stray pending deductions on inactive profiles just like v2 payroll tests
         conn.execute("UPDATE pay_items SET status = 'voided' WHERE status = 'approved' AND payroll_run_id IS NULL AND source_type = 'deduction' AND employee_id NOT IN (SELECT employee_id FROM pay_profiles WHERE status = 'active')")
 
+    # Points payroll finalizes a month only after it has ended.
+    monkeypatch.setattr("app.payroll_engine.today_dhaka", lambda: date(2034, 5, 3))
+
     # Seed Rakib example: 42 confirmed pts in March 2034 + 6 provisional pts delivered Mar 31 (confirmed Apr 2)
     with app.app_context():
         from app.db import db_cursor, query_one

@@ -207,6 +207,49 @@ def _create_provisional_award(
     return aw
 
 
+def _add_payable_copy(cur: Any, dry_run_award_id: int, confirmed_at: datetime, actor_user_id: int | None) -> int | None:
+    """Pay work once when it was delivered in shadow and confirmed after go-live (ADR-052).
+
+    The dry-run award stays as it is and can never pay, so a confirmed copy tagged 'on' is added for the same work.
+    Does nothing outside 'on', for awards already created in 'on', and when the work has a payable award.
+    """
+    if not payable_points_only():
+        return None
+    cur.execute(
+        """
+        INSERT INTO point_awards (
+            employee_id, source_kind, source_id, deliverable_id, work_type_key, points, state,
+            delivered_at, confirmed_at, created_engine_mode, confirmed_engine_mode
+        )
+        SELECT pa.employee_id, pa.source_kind, pa.source_id, pa.deliverable_id, pa.work_type_key, pa.points, 'confirmed',
+               pa.delivered_at, %s, 'on', 'on'
+        FROM point_awards pa
+        WHERE pa.id = %s AND pa.source_kind <> 'adjustment' AND pa.created_engine_mode IS DISTINCT FROM 'on'
+          AND NOT EXISTS (
+              SELECT 1 FROM point_awards live
+              WHERE live.source_kind = pa.source_kind AND live.source_id = pa.source_id AND live.created_engine_mode = 'on'
+          )
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (confirmed_at, dry_run_award_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    _insert_award_event(
+        cur,
+        int(row["id"]),
+        "confirmed",
+        None,
+        "confirmed",
+        actor_user_id=actor_user_id,
+        reason="Delivered during the dry run and completed after go-live",
+        metadata={"dry_run_award_id": dry_run_award_id},
+    )
+    return int(row["id"])
+
+
 def on_deliverable_delivered(
     cur: Any,
     deliv: dict[str, Any],
@@ -497,6 +540,20 @@ def on_deliverable_completed(
             reason="Confirmed on deliverable completion",
         )
         confirmed_ids.append(aid)
+    # An award auto-confirmed in shadow counts too, but only when this is the first completion (delivered_at was set by
+    # this very transaction): reopening work that was finished during the dry run must not make it payable.
+    cur.execute(
+        """
+        SELECT pa.id FROM point_awards pa
+        JOIN deliverables d ON d.id = pa.deliverable_id
+        WHERE pa.deliverable_id = %s AND pa.state = 'confirmed'
+          AND (pa.id = ANY(%s::bigint[]) OR d.delivered_at = NOW())
+        ORDER BY pa.id
+        """,
+        (deliv_id, confirmed_ids),
+    )
+    for row in cur.fetchall():
+        _add_payable_copy(cur, int(row["id"]), ts, actor_user_id)
     return confirmed_ids
 
 
@@ -543,6 +600,7 @@ def run_gamification_auto_confirm() -> dict[str, int]:
                 actor_user_id=None,
                 reason=f"Auto-confirmed after {days} day(s) in delivered without feedback",
             )
+            _add_payable_copy(cur, aid, utc_now(), None)
             log_audit(
                 "point_award_auto_confirmed",
                 "point_award",
@@ -847,6 +905,15 @@ def decide_points_dispute(dispute_id: int, decision: str, actor_user_id: int, no
         reinstated_ids: list[int] = []
         if final_status == "reinstated":
             target_state = "confirmed" if is_completed else "provisional"
+            # Work completed during the dry run stays unpaid; the first payable award marks the go-live.
+            cur.execute(
+                """
+                SELECT d.delivered_at >= (SELECT MIN(created_at) FROM point_awards WHERE created_engine_mode = 'on') AS after_go_live
+                FROM deliverables d WHERE d.id = %s
+                """,
+                (deliv_id,),
+            )
+            pays = is_completed and bool((cur.fetchone() or {}).get("after_go_live"))
             cur.execute("SET LOCAL sz.point_dispute_reinstate = '1'")
             for aw in forfeited:
                 aid = int(aw["id"])
@@ -872,6 +939,8 @@ def decide_points_dispute(dispute_id: int, decision: str, actor_user_id: int, no
                     reason=clean_note or "Dispute reversed: points reinstated",
                     metadata={"dispute_id": dispute_id},
                 )
+                if pays:
+                    _add_payable_copy(cur, aid, utc_now(), actor_user_id)
                 reinstated_ids.append(aid)
         else:
             for aw in forfeited:
@@ -1029,7 +1098,7 @@ def release_awards_on_payroll_void(
     actor_user_id: int | None,
     reason: str,
 ) -> list[int]:
-    """Release point awards when a payroll run is voided so they count in the next run (§4.4)."""
+    """Release point awards when a payroll run is voided, so a replacement run for the same month counts them (§4.4, D5)."""
     cur.execute("SET LOCAL sz.payroll_void = '1'")
     cur.execute(
         """
@@ -1130,14 +1199,15 @@ def get_leaderboard(month_key: str, viewer: dict[str, Any] | None) -> dict[str, 
                    ), 0) AS provisional_pts,
                    COUNT(*) FILTER (
                        WHERE source_kind = 'deliverable'
-                         AND state IN ('provisional', 'confirmed')
+                         AND (state = 'provisional'
+                              OR (state = 'confirmed' AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))))
                          AND COALESCE(confirmed_at, delivered_at) >= %s
                          AND COALESCE(confirmed_at, delivered_at) < %s
                    ) AS deliveries_count
-            FROM point_awards
+            FROM v_point_awards_visible
             GROUP BY employee_id
             """,
-            (start_utc, end_utc, not payable_points_only(), start_utc, end_utc, start_utc, end_utc),
+            (start_utc, end_utc, not payable_points_only(), start_utc, end_utc, not payable_points_only(), start_utc, end_utc),
         )
         agg_map = {int(r["employee_id"]): r for r in cur.fetchall()}
 
@@ -1251,7 +1321,7 @@ def get_employee_points_profile(employee_id: int, viewer: dict[str, Any] | None,
                          AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))
                    ), 0) AS conf,
                    COALESCE(SUM(points) FILTER (WHERE state = 'provisional' AND delivered_at >= %s AND delivered_at < %s), 0) AS prov
-            FROM point_awards
+            FROM v_point_awards_visible
             WHERE employee_id = %s
             """,
             (start_utc, end_utc, not payable_points_only(), start_utc, end_utc, employee_id),
@@ -1289,7 +1359,7 @@ def get_employee_points_profile(employee_id: int, viewer: dict[str, Any] | None,
             cur.execute(
                 """
                 SELECT COALESCE(SUM(points), 0) AS pts
-                FROM point_awards
+                FROM v_point_awards_visible
                 WHERE employee_id = %s AND state = 'confirmed'
                   AND confirmed_at >= %s AND confirmed_at < %s
                   AND (%s OR (created_engine_mode = 'on' AND confirmed_engine_mode = 'on'))
@@ -1330,7 +1400,7 @@ def get_employee_points_profile(employee_id: int, viewer: dict[str, Any] | None,
                    ) AS forfeit_reason,
                    pd.id AS dispute_id,
                    pd.status AS dispute_status
-            FROM point_awards pa
+            FROM v_point_awards_visible pa
             LEFT JOIN deliverables d ON d.id = pa.deliverable_id
             LEFT JOIN clients c ON c.id = d.client_id
             LEFT JOIN work_types wt ON wt.key = pa.work_type_key AND pa.source_kind = 'deliverable'
